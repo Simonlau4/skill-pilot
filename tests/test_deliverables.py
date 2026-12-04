@@ -216,12 +216,38 @@ class DeliverableDashboardTests(unittest.TestCase):
         # The tab holds a frame page of ours; the demo runs inside it and may only load its own files.
         status, headers, body = get(self.b, opened['url'])
         self.assertEqual(status, 200, body)
-        self.assertIn(b'<iframe src="f/index.html"', body)
-        self.assertIn(b'sandbox="allow-scripts"', body)
+        # The frame loads the demo from a loopback address of its own: the demo's pages share an origin with each
+        # other (side-by-side frames work as on the author's computer), never with this dashboard.
+        demo = self.b.demo_files
+        self.assertNotEqual(demo.origin, self.b.origin)
+        files = demo.origin + base
+        self.assertIn(('<iframe src="' + files + 'index.html"').encode(), body)
+        self.assertIn(b'sandbox="allow-scripts allow-same-origin"', body)
+        self.assertNotIn(b'allow-popups', body)
+        self.assertNotIn(b'allow-top-navigation', body)
         frame = headers['Content-Security-Policy']
         self.assertIn("default-src 'none'", frame)
-        self.assertIn('frame-src ' + self.b.origin + base + ';', frame)
+        self.assertIn('frame-src ' + files + ';', frame)
         self.assertIn("frame-ancestors 'none'", frame)
+        status, headers, body = get(demo, base + 'index.html', {'Sec-Fetch-Dest': 'iframe'})
+        self.assertEqual(status, 200, body)
+        self.assertTrue(body.startswith(PAGE), body[:80])
+        self.assertIn(b'window.open=function', body[len(PAGE):])  # same-demo new-tab links stay in the frame
+        policy = headers['Content-Security-Policy']
+        self.assertIn('sandbox allow-scripts allow-same-origin;', policy)
+        for kind in ('connect-src', 'frame-src', 'img-src', 'media-src', 'font-src'):
+            self.assertIn(kind + ' ' + files, policy)
+        self.assertNotIn(self.b.origin, policy)
+        self.assertNotIn('allow-popups', policy)
+        status, headers, body = get(demo, base + 'assets/v.mp4', {'Range': 'bytes=0-9'})
+        self.assertEqual((status, body, headers['Content-Range']), (206, VIDEO[:10], f'bytes 0-9/{len(VIDEO)}'))
+        self.assertEqual(get(demo, base + 'assets/a.png')[2], IMAGE)  # only pages get the helper
+        status, headers, _ = get(demo, base + 'index.html', {'Sec-Fetch-Dest': 'document'})
+        self.assertEqual((status, headers['Location']), (303, self.b.origin + opened['url']))
+        self.assertEqual(get(demo, base + 'index.html', {'Host': 'localhost:' + str(demo.server_port)})[0], 403)
+        self.assertEqual(get(demo, '/d/' + '0' * 32 + base[len('/d/') + 32:] + 'index.html')[0], 404)
+        self.assertEqual(get(demo, opened['url'])[0], 404)
+        self.assertEqual(get(self.a.demo_files, base + 'index.html')[0], 404)
         status, headers, body = get(self.b, base + 'index.html', {'Sec-Fetch-Dest': 'iframe'})
         self.assertEqual((status, body), (200, PAGE), body)
         policy = headers['Content-Security-Policy']
@@ -249,6 +275,7 @@ class DeliverableDashboardTests(unittest.TestCase):
         team.remove_deliverable(self.home, 'demo-one', confirmed=True)
         self.assertEqual(self.ok(self.b, '/api/team/catalog')['deliverables'], [])
         self.assertEqual(get(self.b, base + 'index.html', {'Sec-Fetch-Dest': 'iframe'})[0], 404)
+        self.assertEqual(get(demo, base + 'index.html', {'Sec-Fetch-Dest': 'iframe'})[0], 404)
 
     def test_a_first_upload_of_the_most_files_allowed_goes_through(self):
         # The hub names every missing file on the first try; that list outgrows a 64 KB read past ~1000 files.
@@ -449,6 +476,53 @@ class DeliverableDashboardTests(unittest.TestCase):
         self.assertIn('/control', hits, '浏览器要能打开接收站，这项检查才有意义')
         self.assertLessEqual(expected, set(relayed), '演示页的脚本没有全部运行')
         self.assertEqual([hit for hit in hits if hit != '/favicon.ico'], ['/control'], '演示页不该连到别的网站')
+
+    def test_in_a_real_browser_frames_of_one_demo_read_each_other_and_new_tab_links_stay_in_the_demo(self):
+        # What a showcase needs: a compare page reads the two pages it shows side by side, and "open the full page"
+        # links (target=_blank) open that page of the same demo instead of being silently dropped.
+        browser = find_browser()
+        if not browser:
+            self.skipTest('这台电脑没有 Chrome 或 Edge，跳过真实浏览器检查。')
+        self.configure()
+        root = self.root / 'Side by side'
+        root.mkdir()
+        for name in ('read-ok.txt', 'next-ok.txt'):
+            (root / name).write_text('ok')
+        (root / 'inner.html').write_text('<!doctype html><meta charset="utf-8"><title>inner-page</title><p>inner</p>')
+        (root / 'next.html').write_text('<!doctype html><meta charset="utf-8"><script>fetch("next-ok.txt")</script>')
+        (root / 'index.html').write_text("""<!doctype html><meta charset="utf-8"><title>outer</title>
+<iframe id="side" src="inner.html"></iframe><a id="full" href="next.html" target="_blank">full page</a>
+<script>document.getElementById("side").addEventListener("load", function () {
+  try { if (this.contentDocument.title === "inner-page") fetch("read-ok.txt"); } catch (error) {}
+  setTimeout(function () { document.getElementById("full").click(); }, 200);
+});</script>""")
+        team.publish_deliverable(self.home, root, 'side-by-side', '并排对照', confirmed=True)
+        row = next(r for r in self.ok(self.b, '/api/team/catalog')['deliverables'] if r['id'] == 'side-by-side')
+        relayed = []
+        original = team.open_deliverable_file
+        def recording(home, member, identity, path, byte_range):
+            relayed.append(path)
+            return original(home, member, identity, path, byte_range)
+        expected = {'read-ok.txt', 'next-ok.txt'}
+        with patch.object(team, 'open_deliverable_file', recording):
+            process = subprocess.Popen([browser, '--headless=new', '--disable-gpu', '--no-first-run',
+                                        '--no-default-browser-check', '--no-proxy-server', '--disable-extensions',
+                                        '--disable-background-networking',
+                                        f'--user-data-dir={self.root / "Browser profile side"}', self.b.origin + row['open_url']],
+                                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            try:
+                deadline = time.monotonic() + 90
+                while time.monotonic() < deadline and not expected <= set(relayed):
+                    time.sleep(.1)
+            finally:
+                process.terminate()
+                try:
+                    process.wait(timeout=30)
+                except subprocess.TimeoutExpired:
+                    process.kill()
+                    process.wait()
+        self.assertIn('read-ok.txt', relayed, '同一份演示里并排的页面要能互相读取')
+        self.assertIn('next-ok.txt', relayed, '指向本成品页面的新窗口链接要在演示里打开')
 
 class DeliverableStaticTests(unittest.TestCase):
     def test_team_page_shelf_opens_demos_in_a_separate_tab_and_comes_first(self):
