@@ -169,6 +169,10 @@ python3 -m skill_pilot hub remove-member <成员编号> --data "/srv/Team Hub Da
 
 连接好以后，也可以在对话里让 agent 用命令完成：`skill-pilot team list` 查看商店；`skill-pilot team publish <技能...>` 上架本机在用的技能，可加 `--note 技能=推荐语`；`skill-pilot team unpublish <技能...>` 下架；`skill-pilot team install <技能名或中文名> --agent <编号>` 装上并分配，有重名时加 `--author <上架人>`。讨论区和分享文档也能在对话里处理：`skill-pilot team comments` 列出有留言的技能、成品和分享文档，`team comments <skill|deliverable|doc> <名称或编号>` 看某一处的留言；`team comment <类型> <名称或编号> <内容>` 留言，加 `--reply-to <留言编号>` 回复；`team comment-delete <留言编号>` 删除；`team doc-show <编号>` 阅读分享文档，`team deliverable-list` 列出成品；自己发出的改进建议可用 `team review <编号> --withdraw` 撤回。这些命令不带 `--yes` 只预览：上架预览列出要上传的文件、被拦下的疑似密钥文件、一起上架的所需技能和建议的技能包（不要时加 `--skip-pack <编号>`；想自己指定时加 `--pack <包名>`，这次列出的技能会组成这个包，包名已有时加进去）；带 `--yes` 才执行，上架和下架后会再读一次分享站确认。
 
+技能和成品上架时会列出拦下的文件和原因。看板技能预览可明确选择「省略拦下的文件并上架」，命令行须在 `--yes` 外再加 `--allow-omissions <预览中的核对编号>`。分享站保存后，程序读回文件清单并逐个核对内容编号。全部一致会显示文件数。若有省略、差异或读回失败，命令行返回 1，此时分享站可能已保存。
+
+随时可运行 `skill-pilot team verify <技能名或成品编号> --folder "<本机文件夹>"` 重新核对。重名时加 `--type skill`、`--type deliverable` 或 `--author <上架人>`。预览和核对都会把未上传的系统文件、开发缓存或本机依赖目录列出来，例如 `.DS_Store`、`.git` 和 `node_modules`。只有名称和来源的技能没有线上文件可核对。成品上架和事后核对需要更新到支持返回逐文件清单的分享站。
+
 成套技能可以整理为技能包，默认一起安装，也可以取消个别；前置依赖仍须一起装，装好后本机已有的同包技能会加上包名标签。只整理技能包不会改变技能的上架时间。分享站版本较旧时仍可照常浏览、上架和逐个安装技能，更新分享站后才支持技能包，接口版本仍为 2。
 
 打开团队页时，看板会向分享站上报本机已有且没有在清理页撤下的商店技能（包含本人上架的、状态为“已装”或“有新版”的、“本机有同名技能”及“由外部工具维护”的技能，仅排除明确来自另一个不同公开仓库的同名技能），整份替换本人上次的记录。人数按成员计算，重装和更新不会重复增加，撤下、删除或撤销安装后再读商店会减少；已经上架卡片的成员默认计入，升级看板后按本机实际情况同步；同事只看到人数、看不到是谁装了。只读预览不上报；上报失败仍可浏览，下次读取时重试。旧版分享站不显示人数（或暂不接收本人上架计数），其他功能照常；旧版看板可以继续浏览和安装旧格式的技能，接口版本仍为 2。
@@ -190,7 +194,7 @@ python3 -m skill_pilot hub remove-member <成员编号> --data "/srv/Team Hub Da
 | 操作 | 结果 |
 | --- | --- |
 | `POST /api/join` | 请求体 `{"name":"显示名"}`；开放时返回 `{"service":"skill-pilot-team","api":2,"member":{"id":"成员编号","name":"显示名"},"token":"口令"}`；未开放返回 `403`，不创建成员 |
-| `GET /api/me` | `{"service":"skill-pilot-team","api":2,"member":{"id":"成员编号","name":"显示名"}}`；新版另返回 `"feedback_supported":true`、`"feedback_configured"`（布尔）、`"feedback_attachments_supported":true`、`"skill_file_upload":true` |
+| `GET /api/me` | `{"service":"skill-pilot-team","api":2,"member":{"id":"成员编号","name":"显示名"}}`；新版另返回 `"feedback_supported":true`、`"feedback_configured"`（布尔）、`"feedback_attachments_supported":true`、`"skill_file_upload":true`、`"deliverable_file_manifest":true`（可读回成品文件清单） |
 | `GET /api/catalog` | `{"cards":[{"key":"卡片编号","listings":[...],"ratings":[...],"installs":0}],"my_installs":[...],"my_all_installs":[...],"packs":[...]}`；`installs` 为仍在成员名单中、上报装有此卡片或尚未按新版同步本人记录的上架成员总数（非负整数），`my_installs` 为兼容旧看板的非本人上架记录，`my_all_installs` 为当前分享站对请求者本人计入的卡片编号并排序；卡片和技能包各按更新时间从新到旧，不含文件内容或其他成员的安装记录；新版分享站另有 `deliverables`：成品卡片列表（编号、上架人、名字、版本、说明、技能、文件数、大小、是否有配方、更新时间），不含文件和配方原文，旧看板忽略这一项；新版看板发送 `X-Skill-Pilot-Skill-Files: 1` 以查看逐文件上架的技能 |
 | `PUT /api/installs/me` | `{"keys":["卡片编号",...],"include_mine":true}`；`keys` 必须是文字列表，`include_mine` 为可选布尔值；去重后保留当前目录中存在的卡片（未带 `include_mine:true` 时沿用旧规则过滤本人上架），整份替换本人记录，空列表删除本人条目；返回 `{"keys":[保留的编号，排序]}`，不存在或已下架的编号静默丢弃 |
 | `PUT /api/listings/me` | `{"listings":[...],"packs":[...]}`；整批上架或替换本人的同名技能，可选的 `packs` 整体替换本人的技能包，和上架在同一次保存中生效；不带 `packs` 保留原包。返回每项的名称、卡片编号、时间及文件版本 |
@@ -203,7 +207,7 @@ python3 -m skill_pilot hub remove-member <成员编号> --data "/srv/Team Hub Da
 | `PUT /api/blobs/me/<内容编号>` | 请求体是一个技能或成品文件的原始内容（`Content-Type: application/octet-stream`），内容编号是它的 SHA-256；编号对不上返回 `400`，超过 50 MB 返回 `413` |
 | `PUT /api/deliverables/me/<成品编号>` | `{"title":"成品名字","version":"v1","summary":"一句话说明","skills":["技能名"],"recipe":"复刻配方","files":{"index.html":{"sha256":"…","size":123}}}`；整份替换本人的同名成品。首页必须是 `index.html`；还有文件没上传时返回 `409` 和 `{"missing":["内容编号",…]}`，补传后再提交一次。每份最多 2,000 个文件、合计 200 MB，每人最多 50 份 |
 | `DELETE /api/deliverables/me/<成品编号>` | 下架本人的成品，技能和成品都用不到的文件一起删除；没有这份成品返回 `404` |
-| `GET /api/deliverables/<成员编号>/<成品编号>` | 成品的名字、版本、说明、技能、复刻配方、文件数和大小 |
+| `GET /api/deliverables/<成员编号>/<成品编号>` | 成品的名字、版本、说明、技能、复刻配方、文件数、大小及逐文件内容编号 |
 | `GET /api/deliverables/<成员编号>/<成品编号>/<文件位置>` | 成品里的一个文件，按扩展名给出类型并加 `X-Content-Type-Options: nosniff`；支持单段 `Range` 请求（视频播放和拖动要用） |
 | `POST /api/feedback` | 提交纯文本署名反馈（亦兼容可选截图字段，纯文字部分 ≤ 64 KB）；返回 `{"submitted":true,"duplicate":false,"feedback_id":"留底编号"}` |
 | `POST /api/feedback/with-attachments` | 提交带截图的署名反馈（最多 3 张 PNG/JPEG，单张 ≤ 2 MB、合计 ≤ 5 MB，纯文字部分 ≤ 64 KB；看板支持选择或粘贴 PNG/JPEG/WebP 并自动将 WebP 转为 PNG/JPEG）；旧版分享站返回 `404`，不会误留底或转发纯文本；成功返回 `{"submitted":true,"duplicate":false,"feedback_id":"留底编号","attachments":[...]}` |

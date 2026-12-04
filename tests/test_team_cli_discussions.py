@@ -95,6 +95,40 @@ class TeamDiscussionCliTests(unittest.TestCase):
         self.assertTrue(self.cli(self.alice_home, 'deliverable-list')['deliverables'][0]['mine'])
         self.assertIn('案例一 v1（编号：case-1，Alice 上架', self.cli(self.bob_home, 'deliverable-list', as_json=False))
 
+    def test_verify_skill_and_deliverable_reports_differences_without_writing(self):
+        self.seed()
+        alice, bob = self.alice_home, self.bob_home
+        source = alice / '.skill-pilot/store/demo-skill'
+        folder = Path(self.temp.name) / 'case folder'
+        self.assertIn('和本机一模一样（1 个文件）',
+                      self.cli(bob, 'verify', 'demo-skill', '--folder', str(source), as_json=False, read_only=True))
+        self.assertTrue(self.cli(bob, 'verify', 'case-1', '--folder', str(folder), read_only=True)['matches'])
+        (folder / 'index.html').write_text('<p>changed</p>', encoding='utf-8')
+        (folder / 'local.txt').write_text('not uploaded', encoding='utf-8')
+        with (source / 'SKILL.md').open('a', encoding='utf-8') as stream:
+            stream.write('changed')
+        result = self.cli(bob, 'verify', 'case-1', '--folder', str(folder), '--type', 'deliverable',
+                          '--author', 'Alice', status=1, read_only=True)
+        self.assertEqual(result['changed'], ['index.html'])
+        self.assertEqual(result['missing'], ['local.txt'])
+        self.assertEqual(self.cli(bob, 'verify', 'demo-skill', '--folder', str(source), status=1)['changed'], ['SKILL.md'])
+
+    def test_cli_requires_current_omission_code_and_returns_nonzero_for_partial_publish(self):
+        self.seed()
+        name = 'demo-skill'
+        folder = self.alice_home / '.skill-pilot/store' / name
+        (folder / '.env').write_text('fake local data', encoding='utf-8')
+        args = ('publish', name)
+        check = self.cli(self.alice_home, *args, '--yes', status=2)
+        self.assertTrue(check['needs_confirmation'])
+        self.assertTrue(check['omission_code'])
+        (folder / '.env.local').write_text('more fake local data', encoding='utf-8')
+        stale = self.cli(self.alice_home, *args, '--yes', '--allow-omissions', check['omission_code'], status=2)
+        done = self.cli(self.alice_home, *args, '--yes', '--allow-omissions', stale['omission_code'], status=1)
+        self.assertEqual(done['published'], [name])
+        self.assertFalse(done['matches'])
+        self.assertEqual(done['verification'][0]['missing'], ['.env', '.env.local'])
+
 
 if __name__ == '__main__':
     unittest.main()
