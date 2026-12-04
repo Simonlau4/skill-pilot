@@ -7599,16 +7599,14 @@ function storeReviewHtml(plan) {
       what = `公开技能，仅上传名称与来源${item.download_note ? `。${item.download_note}` : ''}`;
     }
     const blocked = item.files?.blocked || [];
-    const blockedTitle = item.kind === 'github'
-      ? `已拦截 ${blocked.length} 个疑似敏感凭据文件（此技能仅上传名称与来源）`
-      : `已拦截 ${blocked.length} 个疑似敏感凭据文件（不予上传）`;
+    const blockedTitle = `有 ${blocked.length} 个文件或文件夹不会上传`;
     return `<li class="store-review-row">
       <p class="store-review-name"><strong>${escape(item.title || item.name)}</strong>${item.title && item.title !== item.name ? ` <span class="skill-id">${escape(item.name)}</span>` : ''}</p>
       <p class="row-note">${escape(what)}</p>
       <p class="store-review-note">${item.note ? `“${escape(item.note)}”` : `<span class="muted">未填写推荐语，将使用技能自带的简短说明。</span>`}</p>
       ${item.replaces?.length ? `<p class="row-note store-review-replaces">${icon('update-up')} 替代旧技能：${escape(item.replaces.join('、'))}${item.replacement_note ? `（${escape(item.replacement_note)}）` : ''}</p>` : ''}
       ${item.auto?.length ? `<p class="row-note">${icon('link')} ${escape(item.auto.map(name => storeCandidates?.find(row => row.name === name)?.title || name).join('、'))} 依赖此技能，将一并上架</p>` : ''}
-      ${blocked.length ? `<details class="fold fold-inner store-blocked">
+      ${blocked.length ? `<details class="fold fold-inner store-blocked" open>
         <summary>${icon('lock')} ${blockedTitle}</summary>
         <ul class="confirm-items">${blocked.map(file => `<li><span class="mono">${escape(file.path)}</span>：${escape(file.reason)}</li>`).join('')}</ul>
       </details>` : ''}
@@ -7631,7 +7629,7 @@ function updateReviewActions() {
   if (storePick) {
     $('store-publish-apply').disabled = !count || !teamCanWrite() || jobsBlocked() || invalid || storePick.previewing;
   }
-  $('store-publish-apply').textContent = count ? `上架 ${count} 个` : '上架';
+  $('store-publish-apply').textContent = plan?.omission_code ? '省略拦下的文件并上架' : count ? `上架 ${count} 个` : '上架';
 }
 
 /* 重新核对：只更新手上的计划和提交令牌，不重画核对区，免得输入框里的光标跑掉。 */
@@ -7668,13 +7666,14 @@ async function previewStore({initial = false} = {}) {
   try {
     const plan = await api('/api/team/listings/preview', body);
     if (storePick !== pick) return null;
+    const omissionsChanged = plan.omission_code !== pick.plan?.omission_code;
     pick.plan = plan;
     if (initial && $('store-review').hidden) return plan;
     if (initial) {
       pick.packs = (plan.packs || []).map(pack => ({id: pack.id, title: pack.title, note: pack.note || '',
         skills: [...pack.skills], why: pack.why, existing: Boolean(pack.existing), enabled: true, error: ''}));
-      $('store-review').innerHTML = storeReviewHtml(plan);
     }
+    if (initial || omissionsChanged) $('store-review').innerHTML = storeReviewHtml(plan);
     $('store-publish-message').textContent = plan.message || '';
     updateReviewActions();
     return plan;
@@ -7796,24 +7795,31 @@ $('store-publish-back').addEventListener('click', () => {
 
 $('store-publish-apply').addEventListener('click', async event => {
   if (!storePick || storePublishing) return;
+  const previousOmissions = storePick.plan?.omission_code;
   if (storePick.timer) {
     clearTimeout(storePick.timer);
     storePick.timer = null;
     await previewStore();
   }
   const plan = storePick?.plan;
+  if (plan?.omission_code !== previousOmissions) return;
   if (!plan || $('store-publish-apply').disabled) return;
   storePublishing = true;
   $('store-publish-back').disabled = $('store-publish-close').disabled = true;
   await withBusy(event.currentTarget, '正在上架…', async () => {
     try {
-      await api('/api/team/listings/apply', {review: plan.review});
+      const result = await api('/api/team/listings/apply', {review: plan.review, allow_omissions: Boolean(plan.omission_code)});
       storePublishing = false;
-      $('store-publish-dialog').close();
-      toast({text: `已上架 ${plan.listings.length} 个技能，同事现在能看到了。`});
-      forgetCandidates();
+      if (result.matches === false) {
+        storePick.plan = null;
+        $('store-publish-message').textContent = result.message;
+      } else {
+        $('store-publish-dialog').close();
+        toast({text: result.message});
+        forgetCandidates();
+      }
       await loadStore();
-      if (state.storeMine) await loadCandidates().catch(() => {});
+      if (state.storeMine || result.matches === false) await loadCandidates().catch(() => {});
       renderTeam();
     } catch (error) {
       $('store-publish-message').innerHTML = escape(error.message) + feedbackButton(error.error_id);
@@ -7821,6 +7827,7 @@ $('store-publish-apply').addEventListener('click', async event => {
   });
   storePublishing = false;
   $('store-publish-back').disabled = $('store-publish-close').disabled = false;
+  if (storePick) updateReviewActions();
 });
 
 $('store-publish-close').addEventListener('click', () => $('store-publish-dialog').close());

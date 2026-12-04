@@ -2872,7 +2872,7 @@ class Handler(BaseHTTPRequestHandler):
         if not isinstance(identifier, str) or identifier not in reviews:
             raise ValueError('这份预览已失效，请重新预览。')
         review = reviews[identifier]
-        result = team.listings_apply(home, review)
+        result = team.listings_apply(home, review, allow_omissions=body.get('allow_omissions') is True)
         reviews.pop(identifier, None)
         self.server.invalidate_agents()
         self.server.inventory = scan(home)

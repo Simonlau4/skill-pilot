@@ -148,6 +148,14 @@ def main():
     team_deliverable.add_argument('--summary', default='', help='一句话说明')
     team_deliverable.add_argument('--skill', action='append', default=[], help='用到的技能，按使用顺序，可重复')
     team_deliverable.add_argument('--recipe', help='复刻配方文件（Markdown）')
+    team_verify = team_commands.add_parser('verify', help='逐个核对本机文件与分享站的技能或成品')
+    team_verify.add_argument('name', help='技能名称或成品编号')
+    team_verify.add_argument('--folder', required=True, help='要比较的本机文件夹')
+    team_verify.add_argument('--type', choices=('skill', 'deliverable'), help='选技能（skill）或成品（deliverable）')
+    team_verify.add_argument('--author', help='有重名时指定上架人')
+    for command in (team_publish, team_deliverable):
+        command.add_argument('--allow-omissions', default='', metavar='核对编号',
+                             help='接受省略预览列出的文件，填入预览显示的核对编号')
     team_deliverable_remove = team_commands.add_parser('deliverable-remove', help='从分享站下架自己上架的成品')
     team_deliverable_remove.add_argument('id', help='成品编号')
     team_doc = team_commands.add_parser('doc', help='上传或更新一篇团队分享文档（Markdown 及可选配图/附件）')
@@ -186,7 +194,7 @@ def main():
         command.add_argument('--yes', action='store_true')
     for command in (team_list, team_publish, team_unpublish, team_install, team_deliverable, team_deliverable_remove,
                     suggest, suggestions, review, team_doc, team_doc_list, team_doc_remove,
-                    team_doc_show, team_deliverable_list, team_comments, team_comment, team_comment_delete):
+                    team_doc_show, team_deliverable_list, team_verify, team_comments, team_comment, team_comment_delete):
         command.add_argument('--json', action='store_true')
     checking = commands.add_parser('check-updates', help='只读检查技能更新')
     checking.add_argument('--json', action='store_true')
@@ -419,7 +427,8 @@ def main():
                                       args.skip_pack, args.yes, args.pack,
                                       replaces=replaces,
                                       clear_replaces=args.clear_replaces,
-                                      replacement_notes=dict(pairs(args.replacement_note, '--replacement-note')))
+                                      replacement_notes=dict(pairs(args.replacement_note, '--replacement-note')),
+                                      allow_omissions=args.allow_omissions)
             elif args.team_command == 'unpublish':
                 result = team.unpublish(home, args.skills, args.yes,
                                         replaced_by=args.replaced_by,
@@ -427,7 +436,10 @@ def main():
             elif args.team_command == 'deliverable':
                 recipe = Path(args.recipe).expanduser().read_text(encoding='utf-8') if args.recipe else ''
                 result = team.publish_deliverable(home, args.folder, args.id, args.title, args.version,
-                                                  args.summary, args.skill, recipe, args.yes)
+                                                  args.summary, args.skill, recipe, args.yes,
+                                                  allow_omissions=args.allow_omissions)
+            elif args.team_command == 'verify':
+                result = team.verify(home, args.name, args.folder, args.type, args.author)
             elif args.team_command == 'deliverable-remove':
                 result = team.remove_deliverable(home, args.id, args.yes)
             elif args.team_command == 'doc':
@@ -524,6 +536,10 @@ def main():
                 if result.get('action'):
                     print({'accept': '将接受建议并上架新版。', 'reject': '将拒绝这条建议。',
                            'withdraw': '将撤回这条建议，原作者就看不到了。'}[result['action']])
+            elif args.team_command == 'verify':
+                print(result['message'])
+                for item in result['blocked']:
+                    print(f'  未核对 {item["path"]}：{item["reason"]}')
             elif args.team_command in {'deliverable', 'deliverable-remove'}:
                 print(result['message'])
                 for item in result.get('blocked', []):
@@ -652,9 +668,15 @@ def main():
                     print('可以撤销：' + '；'.join('skill-pilot undo ' + i for i in reversed(result['operations'])))
             if result.get('needs_confirmation'):
                 if not args.json:
-                    print('请核对后加 --yes 执行。')
+                    code = result.get('omission_code')
+                    if code:
+                        print(f'如果同意省略这些文件，请加 --yes --allow-omissions {code} 执行。')
+                    elif getattr(args, 'allow_omissions', ''):
+                        print('省略名单已变化。请重新核对，确认后只加 --yes。')
+                    else:
+                        print('请核对后加 --yes 执行。')
                 raise SystemExit(2)
-            if args.team_command == 'publish' and not result['listings']:
+            if result.get('matches') is False or (args.team_command == 'publish' and not result['listings']):
                 raise SystemExit(1)
         except (ValueError, OSError, KeyError, TypeError) as error:
             fail(error)

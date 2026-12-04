@@ -181,8 +181,6 @@ class DeliverableDashboardTests(unittest.TestCase):
         (root / 'index.html').write_bytes(PAGE)
         (root / 'assets/a.png').write_bytes(IMAGE)
         (root / 'assets/v.mp4').write_bytes(VIDEO)
-        (root / '.env').write_text('example private value')
-        (root / '.DS_Store').write_bytes(b'x')
         return root
 
     def publish(self, root, confirmed=True, **extra):
@@ -192,13 +190,30 @@ class DeliverableDashboardTests(unittest.TestCase):
     def test_preview_upload_open_in_isolation_and_remove(self):
         self.configure()
         root = self.folder()
+        (root / '.env').write_text('example private value')
         preview = self.publish(root, confirmed=False)
         self.assertTrue(preview['needs_confirmation'])
         self.assertEqual((preview['file_count'], preview['size']), (3, len(PAGE) + len(IMAGE) + len(VIDEO)))
         self.assertEqual([row['path'] for row in preview['blocked']], ['.env'])
         self.assertEqual(self.ok(self.b, '/api/team/catalog')['deliverables'], [])
-        self.assertEqual(self.publish(root)['uploaded'], 3)
-        self.assertEqual(self.publish(root)['uploaded'], 0)
+        self.assertTrue(self.publish(root)['needs_confirmation'])
+        self.assertEqual(self.ok(self.b, '/api/team/catalog')['deliverables'], [])
+        (root / '.env.local').write_text('another private value')
+        (root / '.DS_Store').write_bytes(b'x')
+        stale = self.publish(root, allow_omissions=preview['omission_code'])
+        self.assertTrue(stale['needs_confirmation'])
+        self.assertEqual(self.ok(self.b, '/api/team/catalog')['deliverables'], [])
+        done = self.publish(root, allow_omissions=stale['omission_code'])
+        self.assertEqual(done['uploaded'], 3)
+        self.assertFalse(done['matches'])
+        self.assertEqual(done['verification']['missing'], ['.DS_Store', '.env', '.env.local'])
+        (root / '.DS_Store').unlink()
+        (root / '.env').unlink()
+        (root / '.env.local').unlink()
+        done = self.publish(root)
+        self.assertEqual(done['uploaded'], 0)
+        self.assertTrue(done['matches'])
+        self.assertIn('和本机一模一样（3 个文件）', done['message'])
 
         catalog = self.ok(self.b, '/api/team/catalog')
         self.assertTrue(catalog['deliverables_supported'])
@@ -249,6 +264,41 @@ class DeliverableDashboardTests(unittest.TestCase):
         team.remove_deliverable(self.home, 'demo-one', confirmed=True)
         self.assertEqual(self.ok(self.b, '/api/team/catalog')['deliverables'], [])
         self.assertEqual(get(self.b, base + 'index.html', {'Sec-Fetch-Dest': 'iframe'})[0], 404)
+
+    def test_files_are_reported_from_saved_manifest_after_upload(self):
+        self.configure()
+        root = self.folder()
+        read = self.hub.store._deliverable
+
+        def altered(*args):
+            saved = read(*args)
+            files = dict(saved['files'])
+            files['assets/extra.png'] = files.pop('assets/a.png')
+            files['assets/v.mp4'] = files['index.html']
+            return {**saved, 'files': files}
+
+        with patch.object(self.hub.store, '_deliverable', side_effect=altered):
+            result = self.publish(root)
+        self.assertFalse(result['matches'])
+        self.assertEqual(result['verification']['missing'], ['assets/a.png'])
+        self.assertEqual(result['verification']['extra'], ['assets/extra.png'])
+        self.assertEqual(result['verification']['changed'], ['assets/v.mp4'])
+        self.assertTrue(team.verify(self.other, 'demo-one', root)['matches'])
+
+    def test_older_hub_rejects_before_upload(self):
+        self.configure()
+        root = self.folder()
+        me = team._me
+
+        def old_me(config, capabilities=False):
+            result = me(config, capabilities)
+            return {**result, 'deliverable_file_manifest': False}
+
+        with patch.object(team, '_me', side_effect=old_me), patch.object(team, '_upload_missing') as upload:
+            with self.assertRaisesRegex(ValueError, '分享站版本较旧'):
+                self.publish(root)
+        upload.assert_not_called()
+        self.assertEqual(self.ok(self.b, '/api/team/catalog')['deliverables'], [])
 
     def test_a_first_upload_of_the_most_files_allowed_goes_through(self):
         # The hub names every missing file on the first try; that list outgrows a 64 KB read past ~1000 files.
@@ -348,8 +398,10 @@ class DeliverableDashboardTests(unittest.TestCase):
         (root / 'index.html').write_bytes(PAGE + b'<link href="https://fonts.example.com/x.css">')
         self.assertEqual(self.publish(root, confirmed=False)['external'], ['fonts.example.com'])
         (root / 'link.png').symlink_to(root / 'assets/a.png')
-        with self.assertRaisesRegex(ValueError, '链接'):
-            self.publish(root, confirmed=False)
+        linked = self.publish(root, confirmed=False)
+        self.assertEqual(linked['blocked'][0]['path'], 'link.png')
+        self.assertIn('链接', linked['blocked'][0]['reason'])
+        self.assertTrue(self.publish(root)['needs_confirmation'])
         (root / 'link.png').unlink()
         with patch.dict(os.environ, {'SKILL_PILOT_READ_ONLY': '1'}):
             with self.assertRaisesRegex(ValueError, '只读'):
@@ -359,15 +411,20 @@ class DeliverableDashboardTests(unittest.TestCase):
         def run(*args):
             return subprocess.run([sys.executable, '-m', 'skill_pilot', 'team', *args], cwd=store.PROJECT, env=env,
                                   capture_output=True, text=True, timeout=60)
-        shown = run('deliverable', str(root), '--id', 'demo-two', '--title', '示例成品二', '--skill', 'acme-other')
+        (root / '.env').write_text('example private value')
+        args = ('deliverable', str(root), '--id', 'demo-two', '--title', '示例成品二', '--skill', 'acme-other')
+        shown = run(*args)
         self.assertEqual(shown.returncode, 2, shown.stdout + shown.stderr)
         self.assertIn('3 个文件', shown.stdout)
         self.assertIn('不上传 .env', shown.stdout)
         self.assertIn('fonts.example.com', shown.stdout)
         self.assertEqual(self.ok(self.b, '/api/team/catalog')['deliverables'], [])
-        done = run('deliverable', str(root), '--id', 'demo-two', '--title', '示例成品二', '--skill', 'acme-other', '--yes')
-        self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
-        self.assertIn('已上架成品', done.stdout)
+        self.assertIn('不上传 .env', run(*args, '--yes').stdout)
+        self.assertEqual(self.ok(self.b, '/api/team/catalog')['deliverables'], [])
+        code = shown.stdout.split('--allow-omissions ')[1].split()[0]
+        done = run(*args, '--yes', '--allow-omissions', code)
+        self.assertEqual(done.returncode, 1, done.stdout + done.stderr)
+        self.assertIn('分享站缺少：.env', done.stdout)
         self.assertEqual([r['id'] for r in self.ok(self.b, '/api/team/catalog')['deliverables']], ['demo-two'])
         removed = run('deliverable-remove', 'demo-two', '--yes')
         self.assertEqual(removed.returncode, 0, removed.stdout + removed.stderr)
