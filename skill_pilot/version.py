@@ -18,7 +18,6 @@ from .store import PROJECT
 
 APP_VERSION = '1.0.0'
 RECORD = '.skill-pilot-install.json'
-BUNDLE_DIRS = ('skill_pilot', 'scripts', 'assets', 'docs', 'skill', 'tests', '.github')
 OFFICIAL_DIRS = ('skill_pilot', 'scripts', 'assets', 'skill', 'tests', '.github')
 ROOT_FILES = (
     '.gitignore',
@@ -210,26 +209,34 @@ def _git_env():
     return env
 
 
-def _git_tracked_paths(project):
+def _run_git(project, args, *, timeout=3, text=True, input=None, no_replace=False):
+    cmd = ['git', *(['--no-replace-objects'] if no_replace else []), '-C', str(project), *args]
+    kwargs = {'env': _git_env(), 'capture_output': True, 'timeout': timeout,
+              'creationflags': getattr(subprocess, 'CREATE_NO_WINDOW', 0)}
+    if input is None:
+        kwargs['stdin'] = subprocess.DEVNULL
+    else:
+        kwargs['input'] = input
+    if text:
+        kwargs.update(text=True, errors='replace')
     try:
-        result = subprocess.run(
-            ['git', '-C', str(project), 'ls-files', '-z'],
-            env=_git_env(), stdin=subprocess.DEVNULL, capture_output=True, timeout=3,
-            text=True, errors='replace',
-            creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0),
-        )
+        result = subprocess.run(cmd, **kwargs)
     except (OSError, subprocess.SubprocessError):
         return None
-    if result.returncode != 0:
+    return result.stdout if result.returncode == 0 else None
+
+
+def _git_tracked_paths(project):
+    stdout = _run_git(project, ['ls-files', '-z'])
+    if stdout is None:
         return None
     items = {}
-    for name in result.stdout.split('\0'):
+    for name in stdout.split('\0'):
         if not name or not is_official_path(name):
             continue
         path = _safe_project_file(project, name)
-        if path is None:
-            continue
-        items[path.relative_to(project).as_posix()] = path
+        if path is not None:
+            items[path.relative_to(project).as_posix()] = path
     return sorted(items.items())
 
 
@@ -314,18 +321,10 @@ def _read_manifest(project):
 
 
 def _read_git_head(project):
-    try:
-        result = subprocess.run(
-            ['git', '-C', str(project), 'show', '-s', '--format=%H%n%cI', 'HEAD'],
-            env=_git_env(), stdin=subprocess.DEVNULL, capture_output=True, timeout=3,
-            text=True, errors='replace',
-            creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0),
-        )
-    except (OSError, subprocess.SubprocessError):
+    stdout = _run_git(project, ['show', '-s', '--format=%H%n%cI', 'HEAD'])
+    if stdout is None:
         return '', ''
-    if result.returncode != 0:
-        return '', ''
-    lines = [line.strip() for line in result.stdout.splitlines() if line.strip()]
+    lines = [line.strip() for line in stdout.splitlines() if line.strip()]
     revision = lines[0] if lines and HEX_RE.fullmatch(lines[0]) else ''
     date = lines[1] if len(lines) > 1 else ''
     return revision, date
@@ -336,18 +335,11 @@ def read_git_tree_version(project, revision):
     project = Path(project)
     if not isinstance(revision, str) or not HEX_RE.fullmatch(revision.strip()):
         return ''
-    try:
-        listed = subprocess.run(
-            ['git', '--no-replace-objects', '-C', str(project), 'ls-tree', '-r', '-z', revision.strip()],
-            env=_git_env(), stdin=subprocess.DEVNULL, capture_output=True, timeout=5,
-            creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0),
-        )
-    except (OSError, subprocess.SubprocessError):
-        return ''
-    if listed.returncode != 0:
+    listed = _run_git(project, ['ls-tree', '-r', '-z', revision.strip()], timeout=5, text=False, no_replace=True)
+    if listed is None:
         return ''
     entries = []
-    for raw in listed.stdout.split(b'\0'):
+    for raw in listed.split(b'\0'):
         if not raw or b'\t' not in raw:
             continue
         meta, raw_path = raw.split(b'\t', 1)
@@ -355,24 +347,15 @@ def read_git_tree_version(project, revision):
         if len(parts) != 3 or parts[1] != 'blob' or parts[0] not in ('100644', '100755'):
             continue
         rel = raw_path.decode('utf-8', 'surrogateescape')
-        if not is_official_path(rel):
-            continue
-        entries.append((rel, parts[2]))
+        if is_official_path(rel):
+            entries.append((rel, parts[2]))
     if not entries:
         return ''
     entries.sort(key=lambda item: item[0])
     batch_input = ('\n'.join(oid for _, oid in entries) + '\n').encode('ascii')
-    try:
-        batched = subprocess.run(
-            ['git', '--no-replace-objects', '-C', str(project), 'cat-file', '--batch'],
-            env=_git_env(), input=batch_input, capture_output=True, timeout=10,
-            creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0),
-        )
-    except (OSError, subprocess.SubprocessError):
+    output = _run_git(project, ['cat-file', '--batch'], timeout=10, text=False, input=batch_input, no_replace=True)
+    if output is None:
         return ''
-    if batched.returncode != 0:
-        return ''
-    output = batched.stdout
     pos = 0
     digest = hashlib.sha256()
     base_version = APP_VERSION

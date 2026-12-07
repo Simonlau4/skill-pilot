@@ -4,9 +4,7 @@ from .platform_support import readlink
 import copy
 import hashlib
 import json
-import os
 import re
-import shutil
 from pathlib import Path
 
 from . import operations, profiles, normalization

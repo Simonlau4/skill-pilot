@@ -112,7 +112,6 @@ class Reader:
             return destination
         staging = self.root / ('partial-tree-' + tree)
         if staging.exists():
-            import shutil
             rmtree(staging)
         rows = self.git(checkout, 'ls-tree', '-rz', tree).split('\0')
         entries = []
