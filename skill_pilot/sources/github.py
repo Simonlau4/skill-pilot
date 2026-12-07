@@ -8,7 +8,7 @@ import subprocess
 import tempfile
 import time
 import urllib.parse
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
 from ..scan import content_digest, scan_root
 from ..store import attribution, git_tree
@@ -91,7 +91,7 @@ def inspect(url):
         files = git(checkout, 'ls-tree', '-r', '-z', '--name-only', commit, '--', subpath or '.').split('\0')
         if not any(files):
             raise ValueError('这个仓库里没有找到指定的文件夹。')
-        folders = sorted({Path(p).parent.as_posix() for p in files if Path(p).name == 'SKILL.md'})
+        folders = sorted({PurePosixPath(p).parent.as_posix() for p in files if PurePosixPath(p).name == 'SKILL.md'})
         if not folders:
             return {'id': temporary.name, 'temporary': str(temporary), 'url': url, 'skills': []}
         if '.' not in folders:
@@ -160,6 +160,10 @@ VERIFY_SOURCE_MAX_COMMITS_PER_CANDIDATE = 20
 VERIFY_SOURCE_BUDGET_SECONDS = 25.0
 
 
+def _posix_path(raw):
+    return PurePosixPath(str(raw).replace('\\', '/'))
+
+
 def _clean_repo_name(raw):
     repo = raw.rstrip('.,;:)').removesuffix('.git').rstrip('.')
     owner, _, name = repo.partition('/')
@@ -196,7 +200,7 @@ def verify_source(
 ):
     """Only attribute an identical full skill tree, within a bounded API/time budget."""
     local_tree = git_tree(path)
-    candidates = sorted(search_code(name), key=lambda item: Path(item['path']).parent.name != name)
+    candidates = sorted(search_code(name), key=lambda item: _posix_path(item['path']).parent.name != name)
     # Previously verified source hints and frontmatter repo links only prioritize a candidate;
     # attribution still requires a fresh complete-tree content match.
     fm_repo = _frontmatter_repo_hint(path)
@@ -212,8 +216,8 @@ def verify_source(
     match = re.search(r'https://github\.com/([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)', hint.get('source', ''))
     repo_hint = _clean_repo_name(match[1]) if match else None
     if repo_hint and hint.get('source_path'):
-        path_hint = hint['source_path']
-        manifest_hint = path_hint if path_hint.endswith('SKILL.md') else str(Path(path_hint) / 'SKILL.md')
+        path_hint = _posix_path(hint['source_path'])
+        manifest_hint = path_hint.as_posix() if path_hint.name == 'SKILL.md' else (path_hint / 'SKILL.md').as_posix()
         candidates.insert(0, {'repository': {'full_name': repo_hint}, 'path': manifest_hint})
     visited = set()
     standardized = any(p.name in {'SKILL.md', 'SKILL.example.md'} and p.parent != path for p in path.rglob('*'))
@@ -222,8 +226,9 @@ def verify_source(
     time_exhausted = False
     for item in candidates:
         repo = item['repository']['full_name']
-        manifest = item['path']
-        folder = str(Path(manifest).parent)
+        manifest_path = _posix_path(item['path'])
+        manifest = manifest_path.as_posix()
+        folder = manifest_path.parent.as_posix()
         if (repo, folder) in visited:
             continue
         if len(visited) >= max_candidates:
@@ -269,7 +274,7 @@ def verify_source(
                 upstream = api(f'repos/{repo}/git/commits/{sha}')['tree']['sha']
                 # Walk just the ancestor trees; large unrelated repository trees
                 # cannot truncate the skill's content comparison.
-                for component in (() if folder == '.' else Path(folder).parts):
+                for component in (() if folder == '.' else manifest_path.parent.parts):
                     tree = api(f'repos/{repo}/git/trees/{upstream}')
                     if tree.get('truncated'):
                         raise ValueError('上游文件清单没有读完整，请稍后重新收编。')
