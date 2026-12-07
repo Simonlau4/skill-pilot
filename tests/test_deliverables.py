@@ -712,9 +712,19 @@ fetch(leaked ? "leaked-b.txt" : "clean-b.txt");
         dashboard_cookies = []
         demo_cookies = {}
         relayed = []
+        step1_done = threading.Event()
+        step2_done = threading.Event()
+        step3_done = threading.Event()
         original_open = team.open_deliverable_file
         def recording_open(home, member, identity, path, byte_range):
-            relayed.append(identity + '/' + path)
+            entry = identity + '/' + path
+            relayed.append(entry)
+            if not step1_done.is_set() and entry in {'iso-a/done-a.txt', 'iso-a/storage-fail-a.txt'}:
+                step1_done.set()
+            elif step1_done.is_set() and not step2_done.is_set() and entry in {'iso-b/clean-b.txt', 'iso-b/leaked-b.txt'}:
+                step2_done.set()
+            elif step2_done.is_set() and entry in {'iso-a/persisted-a.txt', 'iso-a/done-a.txt', 'iso-a/storage-fail-a.txt'}:
+                step3_done.set()
             return original_open(home, member, identity, path, byte_range)
 
         from skill_pilot.web import server as web_server
@@ -729,35 +739,78 @@ fetch(leaked ? "leaked-b.txt" : "clean-b.txt");
                 demo_cookies.setdefault(handler.path.rsplit('/', 1)[-1], []).append(handler.headers.get('Cookie'))
             return original_demo_get(handler)
 
-        profile = self.root / 'Browser profile isolation'
-        def open_and_wait(url, target_files):
-            process = subprocess.Popen([browser, '--headless=new', '--disable-gpu', '--no-first-run',
-                                        '--no-default-browser-check', '--no-proxy-server', '--disable-extensions',
-                                        '--disable-background-networking',
-                                        f'--user-data-dir={profile}', url],
-                                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-            try:
-                deadline = time.monotonic() + 90
-                while time.monotonic() < deadline and not any(t in relayed for t in target_files):
-                    time.sleep(.1)
-                time.sleep(.4)
-            finally:
-                process.terminate()
-                try:
-                    process.wait(timeout=30)
-                except subprocess.TimeoutExpired:
-                    process.kill()
-                    process.wait()
+        # Run all three tabs inside one browser process so in-memory cookies and localStorage stay live
+        # across tabs without depending on TerminateProcess() flushing Chrome's LevelDB writer on Windows.
+        iso_a_url = self.b.origin + rows['iso-a']['open_url']
+        iso_b_url = self.b.origin + rows['iso-b']['open_url']
+        coord_html = (
+            '<!doctype html><meta charset="utf-8"><script>'
+            f'var urlA={json.dumps(iso_a_url)},urlB={json.dumps(iso_b_url)};'
+            'window.open(urlA,"_blank","noopener");'
+            'fetch("/after-a").then(function(){'
+            'window.open(urlB,"_blank","noopener");'
+            'return fetch("/after-b");'
+            '}).then(function(){'
+            'window.open(urlA,"_blank","noopener");'
+            '});</script>'
+        ).encode()
 
-        with patch.object(team, 'open_deliverable_file', recording_open), \
-                patch.object(web_server.Handler, 'do_GET', wrapped_dash_get), \
-                patch.object(web_server.DemoHandler, 'do_GET', wrapped_demo_get):
-            open_and_wait(self.b.origin + rows['iso-a']['open_url'], {'iso-a/done-a.txt', 'iso-a/storage-fail-a.txt'})
-            open_and_wait(self.b.origin + rows['iso-b']['open_url'], {'iso-b/clean-b.txt', 'iso-b/leaked-b.txt'})
-            open_and_wait(self.b.origin + rows['iso-a']['open_url'], {'iso-a/persisted-a.txt'})
+        class Coordinator(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                if self.path == '/':
+                    body, ctype = coord_html, 'text/html; charset=utf-8'
+                elif self.path == '/after-a':
+                    step1_done.wait(timeout=60)
+                    body, ctype = b'ok', 'text/plain'
+                elif self.path == '/after-b':
+                    step2_done.wait(timeout=60)
+                    body, ctype = b'ok', 'text/plain'
+                else:
+                    self.send_response(204)
+                    self.end_headers()
+                    return
+                self.send_response(200)
+                self.send_header('Content-Type', ctype)
+                self.send_header('Content-Length', str(len(body)))
+                self.send_header('Cache-Control', 'no-store')
+                self.end_headers()
+                self.wfile.write(body)
+            def log_message(self, *args):
+                pass
+
+        coord = http.server.ThreadingHTTPServer(('127.0.0.1', 0), Coordinator)
+        coord.daemon_threads = True
+        threading.Thread(target=coord.serve_forever, daemon=True).start()
+        coord_url = f'http://127.0.0.1:{coord.server_port}/'
+        profile = self.root / 'Browser profile isolation'
+        try:
+            with patch.object(team, 'open_deliverable_file', recording_open), \
+                    patch.object(web_server.Handler, 'do_GET', wrapped_dash_get), \
+                    patch.object(web_server.DemoHandler, 'do_GET', wrapped_demo_get):
+                process = subprocess.Popen([browser, '--headless=new', '--disable-gpu', '--no-first-run',
+                                            '--no-default-browser-check', '--no-proxy-server', '--disable-extensions',
+                                            '--disable-background-networking', '--disable-popup-blocking',
+                                            f'--user-data-dir={profile}', coord_url],
+                                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                try:
+                    step3_done.wait(timeout=90)
+                finally:
+                    step1_done.set()
+                    step2_done.set()
+                    process.terminate()
+                    try:
+                        process.wait(timeout=30)
+                    except subprocess.TimeoutExpired:
+                        process.kill()
+                        process.wait()
+        finally:
+            step1_done.set()
+            step2_done.set()
+            coord.shutdown()
+            coord.server_close()
 
         self.assertIn('iso-a/done-a.txt', relayed, '成品甲应在自有域名下正常读写 localStorage')
-        self.assertIn('iso-a/persisted-a.txt', relayed, '同一浏览器配置下成品甲自身的存储应可持久读回，证明隔离检查有效')
+        self.assertIn('iso-a/persisted-a.txt', relayed, '同一浏览器内重开成品甲应能读回自身存储，证明隔离检查有效')
         self.assertNotIn('iso-a/storage-fail-a.txt', relayed)
         self.assertIn('iso-b/clean-b.txt', relayed, '成品乙不应读到成品甲的 Cookie 或 localStorage')
         self.assertNotIn('iso-b/leaked-b.txt', relayed, '成品乙读到了成品甲的 Cookie 或 localStorage')
