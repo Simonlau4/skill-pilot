@@ -567,13 +567,17 @@ class UpdateCheckTests(unittest.TestCase):
 
     def test_partial_fetch_scope_and_standalone_download_timeout(self):
         from skill_pilot.sources import update_github
+        plain = Reader(self.home.parent / 'plain reader')
+        seeded = Reader(self.home.parent / 'seeded reader', seed_paths=[self.fixture.folder])
         with patch('skill_pilot.sources.update_github._supports_partial_fetch', return_value=True):
-            self.assertTrue(Reader._use_partial({'repository': 'acme/skills', 'path': 'skills/demo'}))
-            self.assertFalse(Reader._use_partial({'repository': 'acme/skills', 'path': '.'}))
-            self.assertFalse(Reader._use_partial({'repository': 'acme/skills', 'path': ''}))
-            self.assertFalse(Reader._use_partial({'repository': 'file:///tmp/repo', 'path': 'skills/demo'}))
+            self.assertTrue(plain._use_partial({'repository': 'acme/skills', 'path': 'skills/demo'}))
+            self.assertFalse(plain._use_partial({'repository': 'acme/skills', 'path': '.'}))
+            self.assertFalse(plain._use_partial({'repository': 'acme/skills', 'path': ''}))
+            self.assertTrue(seeded._use_partial({'repository': 'acme/skills', 'path': '.'}))
+            self.assertFalse(seeded._use_partial({'repository': 'file:///tmp/repo', 'path': 'skills/demo'}))
         with patch('skill_pilot.sources.update_github._supports_partial_fetch', return_value=False):
-            self.assertFalse(Reader._use_partial({'repository': 'acme/skills', 'path': 'skills/demo'}))
+            self.assertFalse(plain._use_partial({'repository': 'acme/skills', 'path': 'skills/demo'}))
+            self.assertFalse(seeded._use_partial({'repository': 'acme/skills', 'path': '.'}))
         for version_text, expected in [('git version 2.24.3 (Apple Git-128)\n', False),
                                        ('git version 2.29.0.windows.1\n', True)]:
             update_github._supports_partial_fetch.cache_clear()
@@ -583,15 +587,93 @@ class UpdateCheckTests(unittest.TestCase):
         update_github._supports_partial_fetch.cache_clear()
         recorded = []
         def fake_current(reader, source, commit=None, tree=None):
-            recorded.append(reader.remaining())
+            recorded.append((reader.remaining(), list(reader.seed_paths)))
             return {'_upstream_path': str(self.fixture.folder)}
-        row = {'source': {'kind': 'github', 'repository': 'acme/skills', 'path': '.'},
+        row = {'name': 'sample', 'source': {'kind': 'github', 'repository': 'acme/skills', 'path': '.'},
                'commit': 'abc', 'tree_sha': 'def'}
         with patch.object(Reader, 'current', fake_current):
             updates._fetch_update(row, self.home, self.home.parent / 'download tmp')
         self.assertEqual(len(recorded), 1)
-        self.assertGreater(recorded[0], updates.REPOSITORY_TIMEOUT)
-        self.assertLessEqual(recorded[0], updates.DOWNLOAD_TIMEOUT)
+        self.assertGreater(recorded[0][0], updates.REPOSITORY_TIMEOUT)
+        self.assertLessEqual(recorded[0][0], updates.DOWNLOAD_TIMEOUT)
+        self.assertIn(self.home / '.skill-pilot/bases/sample', recorded[0][1])
+
+    def test_root_skill_reuses_local_seed_blobs_and_fetches_only_changes(self):
+        root_repo = self.home.parent / 'root skill repo'
+        root_repo.mkdir()
+        (root_repo / 'SKILL.md').write_text('---\nname: root-demo\ndescription: v1\n---\nold\n')
+        (root_repo / 'assets').mkdir()
+        (root_repo / 'assets/heavy.bin').write_bytes(b'H' * (512 * 1024))
+        github.git(root_repo, 'init', '-q')
+        github.git(root_repo, 'add', '.')
+        github.git(root_repo, '-c', 'user.name=Fixture', '-c', 'user.email=fixture@local',
+                   '-c', 'commit.gpgsign=false', 'commit', '-qm', 'v1')
+        seed_dir = self.home.parent / 'local seed copy'
+        shutil.copytree(root_repo, seed_dir, ignore=shutil.ignore_patterns('.git'))
+        (root_repo / 'SKILL.md').write_text('---\nname: root-demo\ndescription: v2\n---\nnew\n')
+        github.git(root_repo, 'add', '.')
+        github.git(root_repo, '-c', 'user.name=Fixture', '-c', 'user.email=fixture@local',
+                   '-c', 'commit.gpgsign=false', 'commit', '-qm', 'v2')
+        commit = github.git(root_repo, 'rev-parse', 'HEAD')
+        heavy_sha = github.git(root_repo, 'rev-parse', f'{commit}:assets/heavy.bin')
+        manifest_sha = github.git(root_repo, 'rev-parse', f'{commit}:SKILL.md')
+        github.git(root_repo, 'config', 'uploadpack.allowFilter', 'true')
+        github.git(root_repo, 'config', 'uploadpack.allowAnySHA1InWant', 'true')
+
+        source = {'repository': 'acme/root-demo', 'path': '.'}
+        reader = Reader(self.home.parent / 'incremental root reader', seed_paths=[seed_dir])
+        calls = []
+        original_git = github.git
+        def record(directory, *args, **kwargs):
+            calls.append((args, kwargs.get('input')))
+            rewritten = tuple(root_repo.as_uri() if arg == 'https://github.com/acme/root-demo.git' else arg
+                              for arg in args)
+            return original_git(directory, *rewritten, **kwargs)
+        with patch('skill_pilot.sources.update_github._supports_partial_fetch', return_value=True), \
+                patch.object(github, 'git', record):
+            result = reader.current(source, commit)
+            checkout, _ = reader.repository(source, commit)
+
+        self.assertEqual(store.git_tree(Path(result['_upstream_path'])),
+                         github.git(root_repo, 'rev-parse', f'{commit}^{{tree}}'))
+        blob_fetches = [inp.decode('ascii').splitlines() for args, inp in calls
+                        if args[:1] == ('fetch',) and '--stdin' in args]
+        self.assertEqual(blob_fetches, [[manifest_sha]])
+        missing = set(github.git(checkout, 'rev-list', '--objects', '--missing=print', commit).splitlines())
+        self.assertIn('?' + heavy_sha, missing)
+
+        # If a previously indexed seed file is replaced by a symlink or altered before snapshot reads it,
+        # fall back to remote fetch cleanly without following the link.
+        outside = self.home.parent / 'outside secret.bin'
+        outside.write_bytes(b'H' * (512 * 1024))
+        reader2 = Reader(self.home.parent / 'tampered seed reader', seed_paths=[seed_dir])
+        with patch('skill_pilot.sources.update_github._supports_partial_fetch', return_value=True), \
+                patch.object(github, 'git', record):
+            checkout2, _ = reader2.repository(source, commit)
+            reader2._seed_blobs(checkout2)
+            (seed_dir / 'assets/heavy.bin').unlink()
+            (seed_dir / 'assets/heavy.bin').symlink_to(outside)
+            calls_before = len(calls)
+            recovered = reader2.snapshot(checkout2, github.git(root_repo, 'rev-parse', f'{commit}^{{tree}}'))
+        self.assertEqual(store.git_tree(recovered), github.git(root_repo, 'rev-parse', f'{commit}^{{tree}}'))
+        fallback_fetches = [inp.decode('ascii').splitlines() for args, inp in calls[calls_before:]
+                            if args[:1] == ('fetch',) and '--stdin' in args]
+        self.assertIn([heavy_sha], fallback_fetches)
+
+    def test_script_only_upstream_update_applies_directly_after_retry_without_review_block(self):
+        # Reset upstream SKILL.md to match local so only scripts/task.py changes.
+        self.fixture.manifest.write_text(self.fixture.original, newline='\n')
+        (self.fixture.folder / 'scripts/task.py').write_text('raise RuntimeError("script only update")\n')
+        self.fixture.commit('script only change')
+        with patch.object(updates, '_fetch_update', side_effect=ValueError('模拟首次超时')):
+            review = self.review()
+        row = next(r for r in review['skills'] if r['name'] == 'sample')
+        self.assertEqual(row['status'], '下载失败')
+        self.assertIs(row['local_modified'], False)
+        result = updates.apply(review, ['sample'], confirmed=True)
+        self.assertEqual(result['updated'], ['sample'])
+        self.assertFalse(result['failed'])
+        self.assertIn('script only update', (self.fixture.local() / 'scripts/task.py').read_text())
 
 
 if __name__ == '__main__':

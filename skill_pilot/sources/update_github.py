@@ -1,4 +1,4 @@
-from ..platform_support import rmtree, create_links
+from ..platform_support import rmtree, create_links, is_junction
 """Pinned upstream trees and full-directory historical baseline calibration."""
 import difflib
 import functools
@@ -6,6 +6,7 @@ import hashlib
 import json
 import os
 import re
+import stat
 import subprocess
 import time
 import urllib.parse
@@ -29,11 +30,81 @@ def _supports_partial_fetch():
     return bool(match and (int(match[1]), int(match[2])) >= (2, 29))
 
 
+def _is_link_or_junction(path):
+    return path.is_symlink() or is_junction(path)
+
+
+def _git_blob_sha(data):
+    return hashlib.sha1(b'blob ' + str(len(data)).encode('ascii') + b'\0' + data).hexdigest()
+
+
+def _file_blob_sha(path, is_symlink):
+    try:
+        if is_symlink:
+            return _git_blob_sha(os.fsencode(os.readlink(path)))
+        if _is_link_or_junction(path):
+            return None
+        flags = os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0) | getattr(os, 'O_BINARY', 0)
+        fd = os.open(path, flags)
+        with os.fdopen(fd, 'rb') as stream:
+            st = os.fstat(stream.fileno())
+            if not stat.S_ISREG(st.st_mode):
+                return None
+            digest = hashlib.sha1(b'blob ' + str(st.st_size).encode('ascii') + b'\0')
+            total = 0
+            while chunk := stream.read(65536):
+                total += len(chunk)
+                digest.update(chunk)
+            return digest.hexdigest() if total == st.st_size else None
+    except OSError:
+        return None
+
+
+def _index_local_blobs(seed_paths):
+    blobs = {}
+    for root in seed_paths:
+        if _is_link_or_junction(root) or not root.is_dir():
+            continue
+        for base, dirs, filenames in os.walk(root, followlinks=False):
+            dirs[:] = [d for d in dirs if d not in SKIP_CONTENT and not _is_link_or_junction(Path(base) / d)]
+            for filename in filenames:
+                if filename in SKIP_CONTENT:
+                    continue
+                child = Path(base) / filename
+                is_link = child.is_symlink()
+                sha = _file_blob_sha(child, is_link)
+                if sha:
+                    blobs.setdefault(sha, (child, is_link))
+    return blobs
+
+
+def _read_verified_blob(path, is_symlink, expected_sha):
+    try:
+        if is_symlink:
+            if not path.is_symlink():
+                return None
+            data = os.fsencode(os.readlink(path))
+        else:
+            if _is_link_or_junction(path):
+                return None
+            flags = os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0) | getattr(os, 'O_BINARY', 0)
+            fd = os.open(path, flags)
+            with os.fdopen(fd, 'rb') as stream:
+                if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
+                    return None
+                data = stream.read()
+    except OSError:
+        return None
+    return data if _git_blob_sha(data) == expected_sha else None
+
+
 class Reader:
-    def __init__(self, temporary, deadline=None):
+    def __init__(self, temporary, deadline=None, seed_paths=()):
         self.root = Path(temporary)
         self.root.mkdir(parents=True, exist_ok=True)
         self.deadline = deadline
+        self.seed_paths = [Path(p) for p in seed_paths]
+        self._local_blobs = None
         self.repos = {}
         self.repo_errors = {}
         self.partial_repos = set()
@@ -50,11 +121,17 @@ class Reader:
     def git(self, directory, *args, input=None):
         return github.git(directory, *args, timeout=self.remaining(), input=input)
 
-    @staticmethod
-    def _use_partial(source):
+    def _use_partial(self, source):
         return (not source['repository'].startswith('file:///') and
-                PurePosixPath(source.get('path') or '.').as_posix() != '.' and
+                (PurePosixPath(source.get('path') or '.').as_posix() != '.' or bool(self.seed_paths)) and
                 _supports_partial_fetch())
+
+    def _seed_blobs(self, checkout):
+        if Path(checkout) not in self.partial_repos or not self.seed_paths:
+            return {}
+        if self._local_blobs is None:
+            self._local_blobs = _index_local_blobs(self.seed_paths)
+        return self._local_blobs
 
     def latest(self, source):
         if source['repository'].startswith('file:///'):
@@ -143,6 +220,28 @@ class Reader:
                  input=''.join(sha + '\n' for sha in missing).encode('ascii'))
         fetched.update(missing)
 
+    def _read_remote_blobs(self, checkout, shas):
+        # Batch blob reads preserve binary contents and avoid one process per file.
+        env = {k: v for k, v in os.environ.items() if not k.startswith('GIT_')}
+        env.update(GIT_CONFIG_NOSYSTEM='1', GIT_CONFIG_GLOBAL=os.devnull, GIT_TERMINAL_PROMPT='0')
+        try:
+            result = subprocess.run(['git', '-c', 'core.hooksPath=/dev/null', '-C', str(checkout), 'cat-file', '--batch'],
+                                    input=''.join(sha + '\n' for sha in shas).encode(),
+                                    capture_output=True, env=env, timeout=self.remaining())
+        except (OSError, subprocess.TimeoutExpired) as error:
+            raise ValueError('上游文件读取超时，请稍后重试。') from error
+        if result.returncode:
+            raise ValueError('上游文件内容没有读完整，请稍后重试。') from subprocess.CalledProcessError(result.returncode, result.args)
+        blobs, offset = {}, 0
+        for sha in shas:
+            end = result.stdout.index(b'\n', offset)
+            header = result.stdout[offset:end].split()
+            if len(header) != 3 or header[1] != b'blob':
+                raise ValueError('上游文件内容没有读完整，请稍后重试。')
+            size = int(header[2]); blobs[sha] = result.stdout[end + 1:end + 1 + size]
+            offset = end + 2 + size
+        return blobs
+
     def snapshot(self, checkout, tree):
         self.remaining()
         destination = self.root / ('tree-' + tree)
@@ -161,42 +260,49 @@ class Reader:
             if kind != 'blob':
                 raise ValueError('这个技能包含外部仓库，无法完整读取。')
             entries.append((mode, sha, name))
-        self._fetch_blobs(checkout, entries)
-        # Batch blob reads preserve binary contents and avoid one process per file.
-        env = {k: v for k, v in os.environ.items() if not k.startswith('GIT_')}
-        env.update(GIT_CONFIG_NOSYSTEM='1', GIT_CONFIG_GLOBAL=os.devnull, GIT_TERMINAL_PROMPT='0')
-        try:
-            result = subprocess.run(['git', '-c', 'core.hooksPath=/dev/null', '-C', str(checkout), 'cat-file', '--batch'],
-                                    input=''.join(sha + '\n' for _, sha, _ in entries).encode(),
-                                    capture_output=True, env=env, timeout=self.remaining())
-        except (OSError, subprocess.TimeoutExpired) as error:
-            raise ValueError('上游文件读取超时，请稍后重试。') from error
-        if result.returncode:
-            raise ValueError('上游文件内容没有读完整，请稍后重试。') from subprocess.CalledProcessError(result.returncode, result.args)
+        local_blobs = self._seed_blobs(checkout)
+        remote_entries = [(mode, sha, name) for mode, sha, name in entries if sha not in local_blobs]
+        remote_shas = list(dict.fromkeys(sha for _, sha, _ in remote_entries))
+        remote_data = {}
+        if remote_shas or not entries:
+            self._fetch_blobs(checkout, remote_entries)
+            remote_data = self._read_remote_blobs(checkout, remote_shas)
         staging.mkdir()
-        offset = 0
         links = []
-        for mode, sha, name in entries:
-            end = result.stdout.index(b'\n', offset)
-            header = result.stdout[offset:end].split()
-            if len(header) != 3 or header[1] != b'blob':
-                raise ValueError('上游文件内容没有读完整，请稍后重试。')
-            size = int(header[2]); data = result.stdout[end + 1:end + 1 + size]
-            offset = end + 2 + size
-            path = staging / name
-            path.parent.mkdir(parents=True, exist_ok=True)
-            if mode == '120000':
-                links.append((path, os.fsdecode(data)))
-            else:
-                path.write_bytes(data); path.chmod(0o755 if mode == '100755' else 0o644)
-        create_links(links)
-        # Compare link text; installation checks boundaries before any home write.
-        if (staging / 'SKILL.md').is_symlink() or not (staging / 'SKILL.md').is_file():
-            raise ValueError('上游这一版没有完整的技能说明，请核对来源。')
-        processing = normalization.apply(staging)
-        (self.root / ('normalization-'+tree+'.json')).write_text(json.dumps(processing))
-        staging.rename(destination)
+        try:
+            # Write every entry in original ls-tree order so seed reuse cannot alter disk output.
+            for mode, sha, name in entries:
+                if sha in remote_data:
+                    data = remote_data[sha]
+                else:
+                    seed = local_blobs.get(sha)
+                    data = _read_verified_blob(seed[0], seed[1], sha) if seed is not None else None
+                    if data is None:
+                        local_blobs.pop(sha, None)
+                        self._fetch_blobs(checkout, [(mode, sha, name)])
+                        data = self._read_remote_blobs(checkout, [sha])[sha]
+                        remote_data[sha] = data
+                self._write_blob(staging, links, mode, name, data)
+            create_links(links)
+            # Compare link text; installation checks boundaries before any home write.
+            if (staging / 'SKILL.md').is_symlink() or not (staging / 'SKILL.md').is_file():
+                raise ValueError('上游这一版没有完整的技能说明，请核对来源。')
+            processing = normalization.apply(staging)
+            (self.root / ('normalization-'+tree+'.json')).write_text(json.dumps(processing))
+            staging.rename(destination)
+        except Exception:
+            rmtree(staging, ignore_errors=True)
+            raise
         return destination
+
+    @staticmethod
+    def _write_blob(staging, links, mode, name, data):
+        path = staging / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        if mode == '120000':
+            links.append((path, os.fsdecode(data)))
+        else:
+            path.write_bytes(data); path.chmod(0o755 if mode == '100755' else 0o644)
 
     def current(self, source, commit=None, tree=None):
         # The review pins the exact commit. A retry must work even if the

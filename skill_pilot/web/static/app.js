@@ -10853,9 +10853,9 @@ const updateRow = name => {
   return row?.has_update ? row : null;
 };
 
-/* 简单的更新：本机没改过、没有脚本变化、不是飞书、没被卡住。
+/* 简单的更新：本机没改过、不是飞书、没被卡住。
    拿不准你改没改过时 local_modified 是空值，也不算简单。 */
-const isSimpleUpdate = row => row.local_modified === false && !row.script_files?.length
+const isSimpleUpdate = row => row.local_modified === false
   && row.source?.kind !== 'lark' && !row.blocked_reason && !row.download_error && !row.needs_review;
 
 const updatesWritable = () => Boolean(state.table?.write_allowed && updateState.review?.write_allowed) && !jobsBlocked();
@@ -11246,7 +11246,7 @@ async function applyUpdates(names, button = null) {
           ? mergeIds[name] ? '用已核对的合并结果' : '合并结果尚未确认，本次会跳过'
           : row.local_modified ? '已有本地修改，将替换为新版' : row.baseline_uncertain ? '本地修改状态未确认，将替换为新版' : '',
         row.script_files?.length ? '脚本有变化' : '',
-        row.download_error ? '会先重试下载，有脚本或本地改动的技能需另行核对' : '',
+        row.download_error ? '会先重试下载，有本地改动的技能需另行核对' : '',
         row.source?.kind === 'lark' ? '飞书技能，整组一起更新' : '',
       ].filter(Boolean);
       return {name, note: notes.join('；')};
