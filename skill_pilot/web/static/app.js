@@ -11,6 +11,32 @@ const headers = {'X-Skill-Pilot-Token': token};
 const $ = id => document.getElementById(id);
 const escape = value => String(value ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 const clone = value => JSON.parse(JSON.stringify(value));
+const zhCollator = new Intl.Collator('zh-CN');
+const compareZh = (a, b) => zhCollator.compare(a, b);
+
+function debounceInput(input, fn, ms = 100) {
+  let timer = null;
+  const run = () => { clearTimeout(timer); timer = null; fn(); };
+  input.addEventListener('input', () => {
+    clearTimeout(timer);
+    if (!input.value) { timer = null; fn(); return; }
+    timer = setTimeout(run, ms);
+  });
+  input.addEventListener('keydown', event => {
+    if (event.key === 'Escape' && timer) run();
+  });
+}
+
+function downloadTextFile(filename, content, type = 'application/json') {
+  const url = URL.createObjectURL(new Blob([content], {type}));
+  const link = document.createElement('a');
+  link.href = url;
+  link.download = filename;
+  document.body.append(link);
+  link.click();
+  link.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
 
 /* 更新同一组按钮时保留节点，让按压、选中底色和焦点连续过渡。 */
 function renderButtons(container, markup, key) {
@@ -556,8 +582,32 @@ function latestActiveJob(predicate) {
   return jobs.length ? jobs[jobs.length - 1] : null;
 }
 
+const activeJobsCache = new WeakMap();
+
+function activeJobsIndex(items) {
+  if (!Array.isArray(items) || !items.length) return null;
+  let index = activeJobsCache.get(items);
+  if (index) return index;
+  index = {assignment: new Map(), cleanup: new Map(), update: new Map()};
+  for (const job of items) {
+    if (!jobActive(job)) continue;
+    if (job.kind === 'assignment') {
+      for (const change of job.changes || []) index.assignment.set(change.skill + '|' + change.agent, job);
+    } else if (CLEANUP_JOB_KINDS.has(job.kind)) {
+      for (const name of job.skills || []) index.cleanup.set(name, job);
+    } else if (job.kind === 'update') {
+      for (const name of job.skills || []) index.update.set(name, job);
+    }
+  }
+  activeJobsCache.set(items, index);
+  return index;
+}
+
 /* 分配用 changes 精确到技能和 Agent；清理和更新用 skills。 */
 function assignmentJobAt(skill, agent) {
+  if (typeof activeJobsIndex === 'function') {
+    return activeJobsIndex(state.jobs)?.assignment.get(skill + '|' + agent) || null;
+  }
   return latestActiveJob(job => job.kind === 'assignment'
     && (job.changes || []).some(change => change.skill === skill && change.agent === agent));
 }
@@ -566,9 +616,8 @@ function assignmentJobChange(job, skill, agent) {
   return (job?.changes || []).find(change => change.skill === skill && change.agent === agent) || null;
 }
 
-const cleanupJobFor = name => latestActiveJob(job => CLEANUP_JOB_KINDS.has(job.kind)
-  && (job.skills || []).includes(name));
-const updateJobFor = name => latestActiveJob(job => job.kind === 'update' && (job.skills || []).includes(name));
+const cleanupJobFor = name => typeof activeJobsIndex === 'function' ? activeJobsIndex(state.jobs)?.cleanup.get(name) || null : latestActiveJob(job => CLEANUP_JOB_KINDS.has(job.kind) && (job.skills || []).includes(name));
+const updateJobFor = name => typeof activeJobsIndex === 'function' ? activeJobsIndex(state.jobs)?.update.get(name) || null : latestActiveJob(job => job.kind === 'update' && (job.skills || []).includes(name));
 
 const jobStatusInfo = job => (job.completed?.length || job.updated?.length) && ['failed', 'attention'].includes(job.status)
   ? {tone: 'tag-warn', label: '部分完成'} : ({
@@ -1515,17 +1564,26 @@ function homePath() {
   return state.table?.home || state.inventory?.home || '';
 }
 
+let homeVariantsCache = {table: undefined, inventory: undefined, list: []};
+
 /* 同一个位置在 macOS 上可能写成 /var/… 也可能写成 /private/var/…，
    两个接口给的 home 写法不一定一样，所以两种都匹配。 */
 function homeVariants() {
+  const tableHome = state.table?.home;
+  const inventoryHome = state.inventory?.home;
+  if (homeVariantsCache.table === tableHome && homeVariantsCache.inventory === inventoryHome) {
+    return homeVariantsCache.list;
+  }
   const variants = new Set();
-  for (const home of [state.table?.home, state.inventory?.home]) {
+  for (const home of [tableHome, inventoryHome]) {
     if (!home) continue;
     variants.add(home);
     if (home.startsWith('/private/')) variants.add(home.slice('/private'.length));
     else if (home.startsWith('/var/') || home.startsWith('/tmp/')) variants.add('/private' + home);
   }
-  return [...variants].sort((a, b) => b.length - a.length);
+  const list = [...variants].sort((a, b) => b.length - a.length);
+  homeVariantsCache = {table: tableHome, inventory: inventoryHome, list};
+  return list;
 }
 
 /* 技能目录在接口里是相对 home 的，先拼上 home 再缩写成 ~/…。
@@ -1610,7 +1668,10 @@ function showPage(page) {
   }
   renderActionBar();
   window.scrollTo({top: 0, behavior: 'auto'});
-  if (page === 'skills') fitFilterRail();
+  if (page === 'skills') {
+    if (typeof skillsDirty !== 'undefined' && skillsDirty && typeof renderSkillTable === 'function') renderSkillTable();
+    fitFilterRail();
+  }
   if (page === 'home') requestAnimationFrame(() => refreshHomeScroll());
 }
 
@@ -1746,9 +1807,15 @@ let previewTimer = null;
 
 /* agent 的颜色：按表里的顺序从一组颜色里取，全页同一个 agent 用同一种颜色。 */
 const AGENT_COLORS = ['#2F5BD3', '#C4552B', '#6D4BC2', '#0F7C6E', '#93650A', '#B0346B', '#3D7A1F', '#5B6B85'];
+const agentColorCache = new WeakMap();
 function agentColor(id) {
-  const index = state.agents.findIndex(agent => agent.id === id);
-  return AGENT_COLORS[(index < 0 ? state.agents.length : index) % AGENT_COLORS.length];
+  let map = agentColorCache.get(state.agents);
+  if (!map) {
+    map = new Map();
+    for (let i = 0; i < state.agents.length; i++) map.set(state.agents[i].id, AGENT_COLORS[i % AGENT_COLORS.length]);
+    agentColorCache.set(state.agents, map);
+  }
+  return map.get(id) || AGENT_COLORS[state.agents.length % AGENT_COLORS.length];
 }
 const swatch = id => `<span class="swatch" style="--c:${agentColor(id)}" aria-hidden="true"></span>`;
 
@@ -1764,20 +1831,50 @@ const matchesQuery = (skill, query) => !query || [skill.name, skill.title, skill
 const assignedNow = (name, agentId) => (state.saved[name] || []).includes(agentId);
 const assignedAfter = (name, agentId) => (state.draft[name] || []).includes(agentId);
 
+let draftVersion = 0;
+let agentLoadsCache = {table: null, agents: null, saved: null, draft: null, version: -1, loads: null, max: 2000};
+
+/* 一次遍历算出全部 agent 的 Token 占用，供左栏、标题区和首页共用。 */
+function allAgentLoads() {
+  if (agentLoadsCache.table === state.table && agentLoadsCache.agents === state.agents
+      && agentLoadsCache.saved === state.saved && agentLoadsCache.draft === state.draft
+      && agentLoadsCache.version === draftVersion && agentLoadsCache.loads) {
+    return agentLoadsCache;
+  }
+  const loads = {};
+  for (const agent of state.agents) {
+    loads[agent.id] = {groups: new Map(), now: 0, after: 0, plus: 0, minus: 0, countNow: 0, countAfter: 0};
+  }
+  for (const skill of state.table?.skills || []) {
+    const cost = skill.description_tokens || 0;
+    const saved = state.saved[skill.name] || [];
+    const draft = state.draft[skill.name] || [];
+    if (!saved.length && !draft.length) continue;
+    const group = groupOf(skill.name);
+    for (const id of saved) {
+      const load = loads[id];
+      if (!load) continue;
+      load.now += cost;
+      load.countNow++;
+      if (draft.includes(id)) load.groups.set(group, (load.groups.get(group) || 0) + cost);
+      else load.minus += cost;
+    }
+    for (const id of draft) {
+      const load = loads[id];
+      if (!load) continue;
+      load.after += cost;
+      load.countAfter++;
+      if (!saved.includes(id)) load.plus += cost;
+    }
+  }
+  const max = loadMax(loads);
+  agentLoadsCache = {table: state.table, agents: state.agents, saved: state.saved, draft: state.draft, version: draftVersion, loads, max};
+  return agentLoadsCache;
+}
+
 /* 每个 agent 每次新对话占用的 Token：现在的（已应用）和应用后的（草稿），已应用部分按分组分段。 */
 function agentLoad(agentId) {
-  const groups = new Map();
-  let now = 0, after = 0, plus = 0, minus = 0, countNow = 0, countAfter = 0;
-  for (const skill of state.table?.skills || []) {
-    const was = assignedNow(skill.name, agentId), will = assignedAfter(skill.name, agentId);
-    const cost = skill.description_tokens || 0;
-    if (was) { now += cost; countNow++; }
-    if (will) { after += cost; countAfter++; }
-    if (was && will) groups.set(groupOf(skill.name), (groups.get(groupOf(skill.name)) || 0) + cost);
-    if (!was && will) plus += cost;
-    if (was && !will) minus += cost;
-  }
-  return {groups, now, after, plus, minus, countNow, countAfter};
+  return allAgentLoads().loads[agentId] || {groups: new Map(), now: 0, after: 0, plus: 0, minus: 0, countNow: 0, countAfter: 0};
 }
 
 const TOKEN_HINT = 'Agent 启动新对话时会加载已分配技能的说明。Token 按说明长度估算，用于比较上下文占用。';
@@ -1812,8 +1909,7 @@ function renderAgentSummary() {
     rail.innerHTML = '<p class="item-note">正在读取 Agent…</p>';
     return;
   }
-  const loads = Object.fromEntries(state.agents.map(agent => [agent.id, agentLoad(agent.id)]));
-  const max = loadMax(loads);
+  const {loads, max} = allAgentLoads();
   const current = currentAgent()?.id;
   renderButtons(rail, state.agents.map(agent => {
     const load = loads[agent.id];
@@ -1962,7 +2058,7 @@ function usedTags() {
       list.push(tag);
     }
   }
-  return list.sort((a, b) => a.localeCompare(b, 'zh-CN'));
+  return list.sort(compareZh);
 }
 
 function renderUsedTags() {
@@ -2171,7 +2267,7 @@ function groupedRows(rows) {
     if (!groups.has(name)) groups.set(name, []);
     groups.get(name).push(skill);
   }
-  return [...groups].map(([name, skills]) => ({name, skills: skills.sort((a, b) => titleOf(a.name).localeCompare(titleOf(b.name), 'zh-CN'))}))
+  return [...groups].map(([name, skills]) => ({name, skills: skills.sort((a, b) => compareZh(titleOf(a.name), titleOf(b.name)))}))
     .sort((a, b) => (a.name === '未分组') - (b.name === '未分组') || b.skills.length - a.skills.length);
 }
 
@@ -2203,7 +2299,7 @@ function filtersHtml({skills, inTab, withUpdate, scope, hasTag, inChip}) {
     <h3 id="filter-tags-title">标签</h3>
     <div class="filter-tag-list" data-filter-list="tags" role="group" aria-label="按标签看">
       ${option('data-tag-chip', '', '不限标签', scope.filter(inChip).length, !state.tag, ' filter-tag-option')}
-      ${[...tags].sort(([a, x], [b, y]) => y - x || a.localeCompare(b, 'zh-CN')).map(([name, n]) => option('data-tag-chip', name, name, n, state.tag === name, ' filter-tag-option')).join('')}
+      ${[...tags].sort(([a, x], [b, y]) => y - x || compareZh(a, b)).map(([name, n]) => option('data-tag-chip', name, name, n, state.tag === name, ' filter-tag-option')).join('')}
     </div>
     <p id="filter-tags-empty" class="filter-empty" role="status" hidden>没有可选标签</p>
   </section>` : '';
@@ -2233,15 +2329,27 @@ function renderFilterLayout() {
   }
 }
 
+let lastFilterSpace = '';
+let filterRailFitQueued = false;
+
 function fitFilterRail() {
   const slot = $('skills-filter-slot');
   if (slot.hidden || state.page !== 'skills') return;
   const top = Math.max(16, slot.getBoundingClientRect().top);
-  slot.style.setProperty('--filter-space', `${Math.max(0, innerHeight - top - 16)}px`);
+  const next = `${Math.max(0, innerHeight - top - 16)}px`;
+  if (next === lastFilterSpace) return;
+  lastFilterSpace = next;
+  slot.style.setProperty('--filter-space', next);
 }
 
-addEventListener('scroll', fitFilterRail, {passive: true});
-addEventListener('resize', fitFilterRail);
+function scheduleFilterRailFit() {
+  if (filterRailFitQueued || state.page !== 'skills') return;
+  filterRailFitQueued = true;
+  requestAnimationFrame(() => { filterRailFitQueued = false; fitFilterRail(); });
+}
+
+addEventListener('scroll', scheduleFilterRailFit, {passive: true});
+addEventListener('resize', scheduleFilterRailFit);
 
 /* 重画筛选时保留焦点和目录滚动位置。 */
 function renderSkillFilters(options) {
@@ -2258,8 +2366,10 @@ function renderSkillFilters(options) {
       const list = filters.querySelector(`[data-filter-list="${next.dataset.filterList}"]`);
       renderButtons(list, next.innerHTML, next.dataset.filterList === 'groups' ? 'data-chip' : 'data-tag-chip');
     }
-  } else filters.replaceChildren(template.content);
-  for (const list of filters.querySelectorAll('[data-filter-list]')) glideSelection(list);
+  } else {
+    filters.replaceChildren(template.content);
+    for (const list of filters.querySelectorAll('[data-filter-list]')) glideSelection(list);
+  }
   const empty = $('filter-tags-empty');
   if (empty) empty.hidden = Boolean(filters.querySelector('[data-tag-chip]:not([data-tag-chip=""])'));
   renderFilterLayout();
@@ -2289,24 +2399,59 @@ function animateSkillResults(agent) {
 }
 
 /* 同一批技能只更新变动的格子，保留开关节点，滑块才能走完过渡。 */
-function renderSkillList(markup) {
+function renderSkillList(markup, rowEntries = null) {
   const list = $('skills-list');
+  const current = [...list.children];
+  if (rowEntries && rowEntries.length === current.length
+      && current.every((node, index) => node._rowKey === rowEntries[index].key)) {
+    for (let index = 0; index < current.length; index++) {
+      const row = current[index];
+      const entry = rowEntries[index];
+      if (row._rowMarkup === entry.html) continue;
+      const template = document.createElement('template');
+      template.innerHTML = entry.html;
+      const updated = template.content.firstElementChild;
+      row.className = updated.className;
+      if (!row.dataset.row) {
+        if (row.innerHTML !== updated.innerHTML) row.innerHTML = updated.innerHTML;
+      } else {
+        for (let cell = 0; cell < 3; cell++) {
+          if (row.children[cell].innerHTML !== updated.children[cell].innerHTML) row.children[cell].innerHTML = updated.children[cell].innerHTML;
+        }
+        renderButtons(row.querySelector('.row-end'), updated.querySelector('.row-end').innerHTML, 'data-skill');
+      }
+      row._rowMarkup = entry.html;
+    }
+    return;
+  }
   const template = document.createElement('template');
   template.innerHTML = markup;
-  const current = [...list.children], next = [...template.content.children];
+  const next = [...template.content.children];
   const key = node => node.dataset.row ? `skill:${node.dataset.row}` : `group:${node.querySelector('strong')?.textContent}`;
   if (current.length !== next.length || current.some((node, index) => key(node) !== key(next[index]))) {
+    if (rowEntries && rowEntries.length === next.length) {
+      for (let index = 0; index < next.length; index++) {
+        next[index]._rowKey = rowEntries[index].key;
+        next[index]._rowMarkup = rowEntries[index].html;
+      }
+    }
     list.replaceChildren(template.content);
     return;
   }
   current.forEach((row, index) => {
     const updated = next[index];
     row.className = updated.className;
-    if (!row.dataset.row) { if (row.innerHTML !== updated.innerHTML) row.innerHTML = updated.innerHTML; return; }
-    for (let cell = 0; cell < 3; cell++) {
-      if (row.children[cell].innerHTML !== updated.children[cell].innerHTML) row.children[cell].innerHTML = updated.children[cell].innerHTML;
+    if (!row.dataset.row) { if (row.innerHTML !== updated.innerHTML) row.innerHTML = updated.innerHTML; }
+    else {
+      for (let cell = 0; cell < 3; cell++) {
+        if (row.children[cell].innerHTML !== updated.children[cell].innerHTML) row.children[cell].innerHTML = updated.children[cell].innerHTML;
+      }
+      renderButtons(row.querySelector('.row-end'), updated.querySelector('.row-end').innerHTML, 'data-skill');
     }
-    renderButtons(row.querySelector('.row-end'), updated.querySelector('.row-end').innerHTML, 'data-skill');
+    if (rowEntries && rowEntries[index]) {
+      row._rowKey = rowEntries[index].key;
+      row._rowMarkup = rowEntries[index].html;
+    }
   });
 }
 
@@ -2350,7 +2495,7 @@ function shareHtml(names, note) {
 function renderAgentHead() {
   const agent = currentAgent();
   if (!state.table || !agent) { $('agent-head').innerHTML = ''; return; }
-  const loads = Object.fromEntries(state.agents.map(item => [item.id, agentLoad(item.id)]));
+  const {loads, max} = allAgentLoads();
   const load = loads[agent.id];
   const facts = [`${load.countNow} 个技能`, agent.activation_text || ''].filter(Boolean).join(' · ');
   const shared = (state.catalog.get(agent.id)?.shared_with || []).map(nameOf);
@@ -2359,10 +2504,17 @@ function renderAgentHead() {
   const sharing = shareHtml(shared, notes || `${agent.name} 和 ${shared.join('、')} 读的是同一个技能文件夹。`);
   $('agent-head').innerHTML = `<h2>${swatch(agent.id)}${escape(agent.name)}</h2>
     <p><span>${escape(facts)}</span>${sharing}</p>
-    ${loadHtml(agent.id, load, loadMax(loads), true)}`;
+    ${loadHtml(agent.id, load, max, true)}`;
 }
 
+let skillsDirty = false;
+
 function renderSkillTable() {
+  if (state.page !== 'skills') {
+    skillsDirty = true;
+    return;
+  }
+  skillsDirty = false;
   const agent = currentAgent();
   if (!state.table || !agent) {
     $('agent-head').innerHTML = '';
@@ -2409,9 +2561,20 @@ function renderSkillTable() {
     : state.tab === 'on' ? emptyInner('skills', `${agent.name} 暂未启用技能`, '<button class="link-btn" data-empty="off">前往「可添加」</button>')
     : emptyInner('check-circle', '全部技能已在此启用');
   $('skills-list').classList.toggle('is-readonly', !state.table.write_allowed);
-  renderSkillList(groupedRows(rows).map(group =>
-    `<div class="list-group-head"><strong>${escape(group.name)}</strong><span>${group.skills.length} 个</span></div>`
-    + group.skills.map(skill => skillRowHtml(skill, agent)).join('')).join('') || `<div class="empty">${empty}</div>`);
+  const rowEntries = [];
+  for (const group of groupedRows(rows)) {
+    rowEntries.push({
+      key: `group:${group.name}`,
+      html: `<div class="list-group-head"><strong>${escape(group.name)}</strong><span>${group.skills.length} 个</span></div>`,
+    });
+    for (const skill of group.skills) {
+      rowEntries.push({key: `skill:${skill.name}`, html: skillRowHtml(skill, agent)});
+    }
+  }
+  renderSkillList(
+    rowEntries.length ? rowEntries.map(entry => entry.html).join('') : `<div class="empty">${empty}</div>`,
+    rowEntries.length ? rowEntries : null,
+  );
   renderSkillSelection(agent);
   listedSkillNames = rows.filter(skill => !skill.read_only).map(skill => skill.name);
   $('tags-batch').hidden = !state.table.write_allowed || listedSkillNames.length < 2;
@@ -2509,13 +2672,13 @@ function invalidatePreview() {
   return next;
 }
 
-function schedulePreview() {
+function schedulePreview({renderBar = true} = {}) {
   clearTimeout(previewTimer);
   previewProblem = null;
   previewBusy = true;
   state.pending = null;
   previewTimer = setTimeout(runPreview, PREVIEW_DEBOUNCE_MS);
-  if (state.table && state.page === 'skills') renderSkillsActionBar();
+  if (renderBar && state.table && state.page === 'skills') renderSkillsActionBar();
 }
 
 function previewFailure(message) {
@@ -2605,6 +2768,7 @@ function setDraft(name, agentId, enabled) {
   const selected = new Set(state.draft[name] || []);
   if (enabled) selected.add(agentId); else selected.delete(agentId);
   state.draft[name] = [...selected];
+  if (typeof draftVersion === 'number') draftVersion++;
 }
 
 /* 关掉一个技能时，它自动带上的技能也一起退回原样，不留孤零零的依赖。 */
@@ -2649,7 +2813,7 @@ function changeAssignments(names, agentId, enabled) {
     previewBusy = true;
     state.pending = null;
     renderAssignmentViews();
-    schedulePreview();
+    schedulePreview({renderBar: false});
   }
   return true;
 }
@@ -2681,7 +2845,7 @@ function dropSubmittedAssignment(changes) {
   if (state.assignmentIntents.size) {
     invalidatePreview();
     renderAssignmentViews();
-    schedulePreview();
+    schedulePreview({renderBar: false});
   } else {
     discardPending();
   }
@@ -2888,7 +3052,7 @@ $('action-bar').addEventListener('click', event => {
   if (unpick) { cleanupSelection().delete(unpick.dataset.cleanupUnpick); renderCleanup(); }
 });
 
-$('skills-search').addEventListener('input', renderSkillTable);
+debounceInput($('skills-search'), renderSkillTable);
 
 // 重新盘点是只有图标的按钮，所以不换文案，忙碌时图标自己转
 $('skills-refresh').addEventListener('click', event => withBusy(event.currentTarget, '', async () => {
@@ -3466,14 +3630,7 @@ $('config-export').addEventListener('click', async () => {
     await withBusy($('config-export'), '正在导出…', async () => {
       const agent = $('config-agent').value;
       const config = await api('/api/config/export' + (agent ? '?agent=' + encodeURIComponent(agent) : ''));
-      const url = URL.createObjectURL(new Blob([JSON.stringify(config, null, 2) + '\n'], {type: 'application/json'}));
-      const link = document.createElement('a');
-      link.href = url;
-      link.download = 'skill-pilot-config.json';
-      document.body.append(link);
-      link.click();
-      link.remove();
-      setTimeout(() => URL.revokeObjectURL(url), 1000);
+      downloadTextFile('skill-pilot-config.json', JSON.stringify(config, null, 2) + '\n');
       const manual = config.skills.filter(skill => skill.local_modified || skill.source.kind === 'manual').length;
       toast({text: `已导出 ${config.skills.length} 个技能的配置。${manual ? `其中 ${manual} 个需要对方另行补齐，文件里已标明。` : '可将文件交给对方的 Agent 导入。'}`});
     });
@@ -3916,7 +4073,8 @@ function storeFilter(cards, {query = '', group = '', mine = false} = {}) {
 function storeGroups(cards) {
   const counts = new Map();
   for (const card of cards) counts.set(card.group || '-', (counts.get(card.group || '-') || 0) + 1);
-  return [...counts].sort((a, b) => (a[0] === '-') - (b[0] === '-') || b[1] - a[1] || a[0].localeCompare(b[0], 'zh-CN'));
+  const cmp = typeof compareZh === 'function' ? compareZh : (a, b) => a.localeCompare(b, 'zh-CN');
+  return [...counts].sort((a, b) => (a[0] === '-') - (b[0] === '-') || b[1] - a[1] || cmp(a[0], b[0]));
 }
 
 /* 一句话：没整理过中文名的技能没有，就用技能自带说明的第一句。 */
@@ -3963,7 +4121,21 @@ function storeStatusTag(card) {
 
 const sizeText = bytes => bytes < 1024 ? `${bytes} 字节` : bytes < 1024 * 1024 ? `${Math.round(bytes / 1024)} KB` : `${(bytes / 1024 / 1024).toFixed(1)} MB`;
 
-const storePack = key => (state.store?.packs || []).find(pack => pack.key === key) || null;
+const storeIndexCache = new WeakMap();
+function storeIndex(store = state.store) {
+  if (!store || typeof store !== 'object') return null;
+  let idx = storeIndexCache.get(store);
+  if (idx && idx.packs === store.packs && idx.cards === store.cards) return idx;
+  const packMap = new Map();
+  for (const pack of store.packs || []) packMap.set(pack.key, pack);
+  const cardMap = new Map();
+  for (const card of store.cards || []) cardMap.set(card.key, card);
+  idx = {packs: store.packs, cards: store.cards, packMap, cardMap};
+  storeIndexCache.set(store, idx);
+  return idx;
+}
+
+const storePack = key => typeof storeIndex === 'function' ? storeIndex()?.packMap.get(key) || null : (state.store?.packs || []).find(pack => pack.key === key) || null;
 
 /* 卡片属于哪个技能包：目录里通常只有一个。 */
 function storePackOf(card) {
@@ -3973,8 +4145,9 @@ function storePackOf(card) {
 const storePackTime = pack => Date.parse(pack.updated_at) || 0;
 
 function storePackTitles(pack) {
+  const cardMap = typeof storeIndex === 'function' ? storeIndex()?.cardMap : null;
   const cards = state.store?.cards || [];
-  return (pack.cards || []).map(key => cards.find(card => card.key === key)).filter(Boolean).map(storeTitle);
+  return (pack.cards || []).map(key => cardMap ? cardMap.get(key) : cards.find(card => card.key === key)).filter(Boolean).map(storeTitle);
 }
 
 /* 包里前三个技能的中文名，多的用省略号。 */
@@ -4965,7 +5138,8 @@ function storeDocsViewHtml() {
     if (cat) counts.set(cat, (counts.get(cat) || 0) + 1);
     else uncategorized += 1;
   }
-  const categories = [...counts.entries()].sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0], 'zh-CN'));
+  const cmp = typeof compareZh === 'function' ? compareZh : (a, b) => a.localeCompare(b, 'zh-CN');
+  const categories = [...counts.entries()].sort((a, b) => b[1] - a[1] || cmp(a[0], b[0]));
   const active = state.storeDocCategory || '';
   const hasActive = !active || (active === DOC_UNCATEGORIZED ? uncategorized > 0 : counts.has(active));
   const selected = hasActive ? active : '';
@@ -5933,7 +6107,7 @@ $('store-shelves').addEventListener('error', event => {
   box.innerHTML = row ? deliverableFallbackHtml(row) : '';
 }, true);
 
-$('store-search').addEventListener('input', renderTeam);
+debounceInput($('store-search'), renderTeam);
 
 $('store-sort').addEventListener('click', event => {
   const button = event.target.closest('[data-store-sort]');
@@ -6520,7 +6694,7 @@ let storeOpener = null;
 let storeOpenerArea = null;   // store-shelves 或 store-list：卡片重画后按编号在同一处找回
 let storeGet = null;   // 详情里「装上」的状态：{key, error}
 
-const storeCard = key => state.store?.cards.find(card => card.key === key) || null;
+const storeCard = key => typeof storeIndex === 'function' ? storeIndex()?.cardMap.get(key) || null : state.store?.cards.find(card => card.key === key) || null;
 const storeMyListing = card => card.listings.find(item => item.member.id === state.store?.member?.id) || card.listings[0];
 
 function openStoreDetail(key, opener = null) {
@@ -7491,7 +7665,7 @@ function renderPick() {
   $('store-publish-message').textContent = count ? '' : '选择要推荐给同事的技能。';
 }
 
-$('store-pick-search').addEventListener('input', renderPick);
+debounceInput($('store-pick-search'), renderPick);
 
 $('store-pick-list').addEventListener('change', event => {
   const box = event.target.closest('[data-store-pick]');
@@ -7983,9 +8157,12 @@ async function refreshLog() {
 }
 
 async function refreshEverything() {
-  // Agent 名单独立读取，不阻挡写操作的完成提示。
-  await Promise.all([refreshTable(), refreshInventory()]);
-  await Promise.all([refreshLog(), loadCleanup()]);
+  // Agent 名单独立读取，不阻挡写操作的完成提示；盘点数据仅在诊断块打开时即时重读，否则按需懒加载。
+  const tasks = [refreshTable(), refreshLog()];
+  if (state.page === 'settings' && state.settingsBlock === 'diagnostics') tasks.push(refreshInventory());
+  else state.inventory = null;
+  if (state.page === 'cleanup' || homeVisible || state.cleanup) tasks.push(loadCleanup());
+  await Promise.all(tasks);
   refreshAgents().catch(error => toast({error_id: error.error_id, text: error.message, tone: 'error', sticky: true}));
 }
 
@@ -8367,7 +8544,7 @@ function renderDetail(assignmentsOnly = false) {
     .map(s => `<span class="chip chip-solo"><button data-open="${escape(s.name)}">${escape(titleOf(s.name))}</button></span>`).join('');
   const options = (state.table?.skills || [])
     .filter(s => s.name !== skill.name && !skill.requires.includes(s.name))
-    .sort((a, b) => titleOf(a.name).localeCompare(titleOf(b.name), 'zh-CN'))
+    .sort((a, b) => compareZh(titleOf(a.name), titleOf(b.name)))
     .map(s => `<option value="${escape(s.name)}">${escape(s.title ? `${s.title}（${s.name}）` : s.name)}</option>`).join('');
 
   const entries = entriesFor(skill.name).map(({root, skill: entry}) => {
@@ -10856,7 +11033,8 @@ function cleanupVisibleRows() {
   const rows = cleanupTabSkills()
     .filter(skill => matchesQuery(skill, query))
     .filter(cleanupMatchesFilters);
-  const byTitle = (a, b) => titleOf(a.name).localeCompare(titleOf(b.name), 'zh-CN');
+  const cmp = typeof compareZh === 'function' ? compareZh : (a, b) => a.localeCompare(b, 'zh-CN');
+  const byTitle = (a, b) => cmp(titleOf(a.name), titleOf(b.name));
   if (state.cleanupTab === 'on') {
     return rows.sort((a, b) => b.description_tokens - a.description_tokens || byTitle(a, b));
   }
@@ -10891,17 +11069,18 @@ function cleanupFilterOptions(skills) {
 
 function cleanupOptionEntries(key, map) {
   const entries = [...map.entries()].filter(([, count]) => count > 0);
+  const cmp = typeof compareZh === 'function' ? compareZh : (a, b) => a.localeCompare(b, 'zh-CN');
   if (key === 'agent') {
     const order = new Map(state.agents.map((agent, index) => [agent.id, index]));
     entries.sort((a, b) => (order.get(a[0]) ?? 999) - (order.get(b[0]) ?? 999)
-      || nameOf(a[0]).localeCompare(nameOf(b[0]), 'zh-CN'));
+      || cmp(nameOf(a[0]), nameOf(b[0])));
   } else if (key === 'source') {
     const order = Object.keys(CLEANUP_SOURCES);
     entries.sort((a, b) => order.indexOf(a[0]) - order.indexOf(b[0]));
   } else {
     const groupLast = value => key === 'group' && value === '未分组' ? 1 : 0;
     entries.sort((a, b) => groupLast(a[0]) - groupLast(b[0])
-      || b[1] - a[1] || a[0].localeCompare(b[0], 'zh-CN'));
+      || b[1] - a[1] || cmp(a[0], b[0]));
   }
   return entries;
 }
@@ -11201,7 +11380,7 @@ async function applyCleanupRestore(button) {
   if (result) dropCleanupSelection(skills);
 }
 
-$('cleanup-search').addEventListener('input', renderCleanup);
+debounceInput($('cleanup-search'), renderCleanup);
 
 $('cleanup-tabs').addEventListener('click', event => {
   const button = event.target.closest('[data-cleanup-tab]');
@@ -11282,14 +11461,7 @@ $('log-export').addEventListener('click', async () => {
   try {
     await withBusy($('log-export'), '正在导出…', async () => {
       const records = await api('/api/log');
-      const url = URL.createObjectURL(new Blob([JSON.stringify(records, null, 2) + '\n'], {type: 'application/json'}));
-      const link = document.createElement('a');
-      link.href = url;
-      link.download = 'skill-pilot-operations.json';
-      document.body.append(link);
-      link.click();
-      link.remove();
-      setTimeout(() => URL.revokeObjectURL(url), 1000);
+      downloadTextFile('skill-pilot-operations.json', JSON.stringify(records, null, 2) + '\n');
       toast({text: `已导出全部 ${records.length} 条操作记录。`});
     });
   } catch (error) {
@@ -11317,11 +11489,53 @@ function manualOnlyText(skill) {
   return names.length ? `<p class="item-note">${escape(names.join('、') + ' 只允许手动调用')}</p>` : '';
 }
 
+const disabledBySkillCache = new WeakMap();
+
+function disabledAgentsFor(skillName, data = state.inventory) {
+  const disabled = data?.disabled;
+  if (!disabled || typeof disabled !== 'object') return [];
+  let map = disabledBySkillCache.get(disabled);
+  if (!map) {
+    map = new Map();
+    for (const [id, value] of Object.entries(disabled)) {
+      for (const name of value?.names || []) {
+        let list = map.get(name);
+        if (!list) { list = []; map.set(name, list); }
+        list.push(id);
+      }
+    }
+    disabledBySkillCache.set(disabled, map);
+  }
+  return map.get(skillName) || [];
+}
+
 function disabledText(skill, data = state.inventory) {
-  const names = Object.entries(data?.disabled || {})
-    .filter(([, value]) => (value?.names || []).includes(skill.name))
-    .map(([id]) => nameOf(id));
+  const names = disabledAgentsFor(skill.name, data).map(nameOf);
   return names.length ? `<p class="item-note">${escape(names.join('、') + ' 已停用')}</p>` : '';
+}
+
+function renderInventoryRows() {
+  if (state.page !== 'settings' || !state.inventory) return;
+  const data = state.inventory;
+  const search = $('inventory-search')?.value.toLowerCase() || '';
+  const includeReadonly = $('include-readonly').checked;
+  const chosen = $('root-filter').value;
+  const rows = data.roots
+    .filter(root => (!chosen || root.path === chosen) && (includeReadonly || root.category === 'user'))
+    .flatMap(root => (root.skills || []).map(skill => ({skill, root})))
+    .filter(({skill}) => (skill.name + ' ' + skill.description).toLowerCase().includes(search));
+  $('inventory-count').textContent = `显示 ${rows.length} 个目录入口。同一个技能在不同目录里会各列一行。`;
+  $('inventory-rows').innerHTML = rows.map(({skill, root}) => `<tr>
+    <td><div class="skill-line"><strong>${escape(skill.name)}</strong>${skill.name_mismatch ? '<span class="tag tag-quiet">名称与文件夹名称不同</span>' : ''}</div>
+      <p class="skill-desc" title="${escape(skill.description)}">${escape(skill.description)}</p></td>
+    <td><p class="mono">${pathLabel(skill.path)}</p>${skill.link_target ? `<p class="item-note">指向 ${pathLabel(skill.link_target)}</p>` : ''}
+      <p class="item-note">${escape((root.readers || []).map(nameOf).join(' / '))} · ${escape(CATEGORIES[root.category] || root.category)}</p></td>
+    <td>${escape(skill.broken ? '链接已失效' : skill.kind === 'link' ? '链接到另一位置' : '存放完整文件')}
+      ${manualOnlyText(skill)}${disabledText(skill, data)}
+      ${skill.model_invocable === false ? '<p class="item-note">只允许手动调用</p>' : ''}
+      ${skill.warning ? `<p class="item-note">${escape(skill.warning)}</p>` : ''}</td>
+    <td class="col-num">${number(skill.description_chars)}</td>
+  </tr>`).join('') || '<tr><td class="empty" colspan="4">没有符合条件的技能。</td></tr>';
 }
 
 function renderDiagnostics() {
@@ -11344,25 +11558,7 @@ function renderDiagnostics() {
     + data.roots.map(root => `<option value="${escape(root.path)}">${pathLabel(root.path)}（${root.entry_count} 个入口）</option>`).join('');
   rootSelect.value = current;
 
-  const search = $('inventory-search')?.value.toLowerCase() || '';
-  const includeReadonly = $('include-readonly').checked;
-  const chosen = rootSelect.value;
-  const rows = data.roots
-    .filter(root => (!chosen || root.path === chosen) && (includeReadonly || root.category === 'user'))
-    .flatMap(root => (root.skills || []).map(skill => ({skill, root})))
-    .filter(({skill}) => (skill.name + ' ' + skill.description).toLowerCase().includes(search));
-  $('inventory-count').textContent = `显示 ${rows.length} 个目录入口。同一个技能在不同目录里会各列一行。`;
-  $('inventory-rows').innerHTML = rows.map(({skill, root}) => `<tr>
-    <td><div class="skill-line"><strong>${escape(skill.name)}</strong>${skill.name_mismatch ? '<span class="tag tag-quiet">名称与文件夹名称不同</span>' : ''}</div>
-      <p class="skill-desc" title="${escape(skill.description)}">${escape(skill.description)}</p></td>
-    <td><p class="mono">${pathLabel(skill.path)}</p>${skill.link_target ? `<p class="item-note">指向 ${pathLabel(skill.link_target)}</p>` : ''}
-      <p class="item-note">${escape((root.readers || []).map(nameOf).join(' / '))} · ${escape(CATEGORIES[root.category] || root.category)}</p></td>
-    <td>${escape(skill.broken ? '链接已失效' : skill.kind === 'link' ? '链接到另一位置' : '存放完整文件')}
-      ${manualOnlyText(skill)}${disabledText(skill, data)}
-      ${skill.model_invocable === false ? '<p class="item-note">只允许手动调用</p>' : ''}
-      ${skill.warning ? `<p class="item-note">${escape(skill.warning)}</p>` : ''}</td>
-    <td class="col-num">${number(skill.description_chars)}</td>
-  </tr>`).join('') || '<tr><td class="empty" colspan="4">没有符合条件的技能。</td></tr>';
+  renderInventoryRows();
 
   $('root-list').innerHTML = data.roots.map(root => `<tr>
     <td class="mono">${pathLabel(root.path)}${root.exists ? '' : '<p class="item-note">目录还不存在</p>'}
@@ -11397,13 +11593,13 @@ $('include-readonly').addEventListener('change', () => {
     const root = state.inventory.roots.find(r => r.path === $('root-filter').value);
     if (root && root.category !== 'user') $('root-filter').value = '';
   }
-  renderDiagnostics();
+  renderInventoryRows();
 });
-$('inventory-search').addEventListener('input', renderDiagnostics);
+debounceInput($('inventory-search'), renderInventoryRows);
 $('root-filter').addEventListener('change', () => {
   const root = state.inventory?.roots.find(r => r.path === $('root-filter').value);
   if (root && root.category !== 'user') $('include-readonly').checked = true;
-  renderDiagnostics();
+  renderInventoryRows();
 });
 
 /* 整理与还原：还没整理过时，技能页主区域直接显示首次整理（选 agent → 核对保留哪份 → 完成）；
@@ -11679,7 +11875,13 @@ let homeScrollBuilt = false;
 let homeScrollTriggers = [];
 let homeDotSwell = [];
 let homeDots = [];
+let homeDotOffsets = [];
+let homeDotOrigin = [0, 0];
 let homeDotCenters = [];
+let homeMeasureQueued = false;
+let homeMeasureForce = false;
+let homeHeroRect = null;
+let homeCtaRect = null;
 let homeAgents = [];
 let homeAgentCards = [];
 let homeClusters = [];
@@ -12036,7 +12238,7 @@ function renderHome({animate = 'none'} = {}) {
   } else if (animate === 'fade') {
     playHomeFade();
   }
-  requestAnimationFrame(() => { homeMeasureDots(); refreshHomeScroll(); });
+  requestAnimationFrame(() => { homeMeasureDots(true); refreshHomeScroll(); });
 }
 
 /* 这次打开看板后第一次显示首页：播一次总长不到 2 秒的开场。 */
@@ -12186,11 +12388,34 @@ function homePlaceGlow() {
   window.gsap.set(hero, {'--glow': HOME_GLOW});
 }
 
-function homeMeasureDots() {
-  if (!homeDots.length) { homeDotCenters = []; return; }
-  homeDotCenters = homeDots.map(dot => {
-    const rect = dot.getBoundingClientRect();
-    return [rect.left + rect.width / 2, rect.top + rect.height / 2];
+function homeMeasureDots(forceLayout = false) {
+  if (!homeVisible) return;
+  if (!homeDots.length) { homeDotOffsets = []; homeDotCenters = []; return; }
+  const map = $('home-map');
+  if (!map) return;
+  const mapRect = map.getBoundingClientRect();
+  homeDotOrigin = [mapRect.left, mapRect.top];
+  if (forceLayout || homeDotOffsets.length !== homeDots.length) {
+    homeDotOffsets = homeDots.map(dot => {
+      const rect = dot.getBoundingClientRect();
+      return [rect.left + rect.width / 2 - mapRect.left, rect.top + rect.height / 2 - mapRect.top];
+    });
+  }
+  homeDotCenters = homeDotOffsets;
+}
+
+function scheduleHomeMeasure(forceLayout = false) {
+  homeHeroRect = null;
+  homeCtaRect = null;
+  if (!homeVisible) return;
+  if (forceLayout) homeMeasureForce = true;
+  if (homeMeasureQueued) return;
+  homeMeasureQueued = true;
+  requestAnimationFrame(() => {
+    const force = homeMeasureForce;
+    homeMeasureQueued = false;
+    homeMeasureForce = false;
+    homeMeasureDots(force);
   });
 }
 
@@ -12202,10 +12427,17 @@ function bindHomePointer() {
   if (!window.gsap) { homeDotSwell = []; return; }
   const gsap = window.gsap;
   homeDotSwell = homeDots.map(dot => {
-    // quickTo 只认单个属性，scale 要拆成横竖两个。
+    // quickTo 只认单个属性，scale 要拆成横竖两个；静止在 1 的点不再重复触发 tween。
     const scaleX = gsap.quickTo(dot, 'scaleX', {duration: 0.4, ease: 'power3'});
     const scaleY = gsap.quickTo(dot, 'scaleY', {duration: 0.4, ease: 'power3'});
-    return value => { scaleX(value); scaleY(value); };
+    let last = 1;
+    return value => {
+      if (value === 1 && last === 1) return;
+      if (value !== 1 && Math.abs(value - last) < 0.002) return;
+      last = value;
+      scaleX(value);
+      scaleY(value);
+    };
   });
 }
 
@@ -12213,18 +12445,31 @@ function bindHomeAgents() {
   if (!window.gsap) return;
   const gsap = window.gsap;
   for (const card of homeAgentCards) {
+    gsap.set(card, {transformPerspective: 700});
     const rotateX = gsap.quickTo(card, 'rotationX', {duration: 0.5, ease: 'power3'});
     const rotateY = gsap.quickTo(card, 'rotationY', {duration: 0.5, ease: 'power3'});
     const lift = gsap.quickTo(card, 'y', {duration: 0.5, ease: 'power3'});
+    let rect = null;
+    let frame = 0;
+    let lastX = 0, lastY = 0;
+    card.addEventListener('pointerenter', () => { rect = card.getBoundingClientRect(); });
     card.addEventListener('pointermove', event => {
       if (!homeMotionOn || !homeIntroDone) return;
-      const rect = card.getBoundingClientRect();
-      gsap.set(card, {transformPerspective: 700});
-      rotateY(((event.clientX - rect.left) / rect.width - 0.5) * 10);
-      rotateX(-((event.clientY - rect.top) / rect.height - 0.5) * 10);
-      lift(-5);
+      lastX = event.clientX;
+      lastY = event.clientY;
+      if (frame) return;
+      frame = requestAnimationFrame(() => {
+        frame = 0;
+        const box = rect || (rect = card.getBoundingClientRect());
+        if (!box.width || !box.height) return;
+        rotateY(((lastX - box.left) / box.width - 0.5) * 10);
+        rotateX(-((lastY - box.top) / box.height - 0.5) * 10);
+        lift(-5);
+      });
     });
     card.addEventListener('pointerleave', () => {
+      if (frame) { cancelAnimationFrame(frame); frame = 0; }
+      rect = null;
       if (!homeIntroDone) return;
       rotateX(0); rotateY(0); lift(0);
     });
@@ -12415,43 +12660,84 @@ $('home-agents').addEventListener('focusout', event => {
   if (!$('home-agents').contains(event.relatedTarget)) homeFocusAgent(null);
 });
 
-$('home-map-wrap').addEventListener('pointerenter', homeMeasureDots);
+let homeMapPointerFrame = 0;
+let homeMapPointerX = 0;
+let homeMapPointerY = 0;
+
+$('home-map-wrap').addEventListener('pointerenter', () => homeMeasureDots(false));
 $('home-map-wrap').addEventListener('pointermove', event => {
   if (!homeMotionOn || !homeIntroDone) return;
-  if (!homeDotCenters.length) homeMeasureDots();
-  for (let index = 0; index < homeDots.length; index++) {
-    const center = homeDotCenters[index];
-    if (!center) continue;
-    homeDotSwell[index]?.(homeDotField(Math.hypot(event.clientX - center[0], event.clientY - center[1])));
-  }
+  homeMapPointerX = event.clientX;
+  homeMapPointerY = event.clientY;
+  if (homeMapPointerFrame) return;
+  homeMapPointerFrame = requestAnimationFrame(() => {
+    homeMapPointerFrame = 0;
+    if (!homeDotOffsets.length) homeMeasureDots(true);
+    const localX = homeMapPointerX - homeDotOrigin[0];
+    const localY = homeMapPointerY - homeDotOrigin[1];
+    for (let index = 0; index < homeDots.length; index++) {
+      const offset = homeDotOffsets[index];
+      if (!offset) continue;
+      const dx = localX - offset[0];
+      const dy = localY - offset[1];
+      const distSq = dx * dx + dy * dy;
+      homeDotSwell[index]?.(distSq >= 14400 ? 1 : homeDotField(Math.sqrt(distSq)));
+    }
+  });
 });
 $('home-map-wrap').addEventListener('pointerleave', () => {
+  if (homeMapPointerFrame) { cancelAnimationFrame(homeMapPointerFrame); homeMapPointerFrame = 0; }
   if (homeIntroDone) for (const swell of homeDotSwell) swell(1);
 });
-addEventListener('scroll', homeMeasureDots, {passive: true});
-addEventListener('resize', homeMeasureDots);
+addEventListener('scroll', () => scheduleHomeMeasure(false), {passive: true});
+addEventListener('resize', () => scheduleHomeMeasure(true));
 
 if (window.gsap) {
-  const glow = $('home-hero').querySelector('.home-glow');
+  const hero = $('home-hero');
+  const glow = hero.querySelector('.home-glow');
   const glowX = window.gsap.quickTo(glow, 'x', {duration: 1.1, ease: 'power3'});
   const glowY = window.gsap.quickTo(glow, 'y', {duration: 1.1, ease: 'power3'});
-  $('home-hero').addEventListener('pointermove', event => {
+  let heroFrame = 0, heroPtrX = 0, heroPtrY = 0;
+  hero.addEventListener('pointerenter', () => { homeHeroRect = hero.getBoundingClientRect(); });
+  hero.addEventListener('pointermove', event => {
     if (!homeMotionOn) return;
-    const rect = $('home-hero').getBoundingClientRect();
-    glowX(event.clientX - rect.left);
-    glowY(event.clientY - rect.top);
+    heroPtrX = event.clientX;
+    heroPtrY = event.clientY;
+    if (heroFrame) return;
+    heroFrame = requestAnimationFrame(() => {
+      heroFrame = 0;
+      const rect = homeHeroRect || (homeHeroRect = hero.getBoundingClientRect());
+      glowX(heroPtrX - rect.left);
+      glowY(heroPtrY - rect.top);
+    });
+  });
+  hero.addEventListener('pointerleave', () => {
+    if (heroFrame) { cancelAnimationFrame(heroFrame); heroFrame = 0; }
+    homeHeroRect = null;
   });
 
   const cta = $('home-manage');
   const ctaX = window.gsap.quickTo(cta, 'x', {duration: 0.4, ease: 'power3'});
   const ctaY = window.gsap.quickTo(cta, 'y', {duration: 0.4, ease: 'power3'});
+  let ctaFrame = 0, ctaPtrX = 0, ctaPtrY = 0;
+  cta.addEventListener('pointerenter', () => { homeCtaRect = cta.getBoundingClientRect(); });
   cta.addEventListener('pointermove', event => {
     if (!homeMotionOn) return;
-    const rect = cta.getBoundingClientRect();
-    ctaX((event.clientX - rect.left - rect.width / 2) * 0.35);
-    ctaY((event.clientY - rect.top - rect.height / 2) * 0.35);
+    ctaPtrX = event.clientX;
+    ctaPtrY = event.clientY;
+    if (ctaFrame) return;
+    ctaFrame = requestAnimationFrame(() => {
+      ctaFrame = 0;
+      const rect = homeCtaRect || (homeCtaRect = cta.getBoundingClientRect());
+      ctaX((ctaPtrX - rect.left - rect.width / 2) * 0.35);
+      ctaY((ctaPtrY - rect.top - rect.height / 2) * 0.35);
+    });
   });
-  cta.addEventListener('pointerleave', () => { ctaX(0); ctaY(0); });
+  cta.addEventListener('pointerleave', () => {
+    if (ctaFrame) { cancelAnimationFrame(ctaFrame); ctaFrame = 0; }
+    homeCtaRect = null;
+    ctaX(0); ctaY(0);
+  });
 }
 
 /* ==================== 启动 ==================== */
@@ -12501,8 +12787,14 @@ async function start() {
   renderAgentSummary();
   renderSkillTable();
   renderTasks();
-  // 打开页面就读一次 SP 更新进度：有新版时左栏直接提醒，不用进设置里点。
+  // 打开页面即并发读取独立状态：更新进度、日志、后台任务和团队连接互不阻塞。
   refreshProgramUpdate();
+  const logPromise = refreshLog();
+  refreshUpdates();
+  // 打开或刷新看板时读一次后台任务；有等待或处理中的任务再每秒轮询。
+  readJobs({force: true});
+  // 连没连上分享站决定页头有没有「团队」；分享站慢也不挡页面。
+  refreshTeam();
   // 先问 /api/agents：还没整理过时，技能页要显示首次整理，不去读还没有的技能表。
   await refreshAgents().catch(() => {});
   renderFooter();
@@ -12511,13 +12803,8 @@ async function start() {
   } catch (error) {
     toast({error_id: error.error_id, text: '技能清单读取失败：' + error.message + ' 关掉页面重新打开看板再试。', tone: 'error', sticky: true});
   }
-  await refreshLog();
+  await logPromise;
   refreshMigrationStatus();
-  refreshUpdates();
-  // 打开或刷新看板时读一次后台任务；有等待或处理中的任务再每秒轮询。
-  readJobs({force: true});
-  // 连没连上分享站决定页头有没有「团队」；分享站慢也不挡页面。
-  refreshTeam();
   // 打开看板和刷新页面都先到首页，不再看地址栏停在哪一页。
   showPage('home');
 }
@@ -12558,10 +12845,7 @@ $('diag-copy').addEventListener('click', async () => {
   }
 });
 $('diag-export').addEventListener('click', () => {
-  const url = URL.createObjectURL(new Blob([$('diag-text').value], {type: 'application/json;charset=utf-8'}));
-  const link = document.createElement('a');
-  link.href = url; link.download = 'skill-pilot-diagnostics.json'; link.click();
-  setTimeout(() => URL.revokeObjectURL(url), 1000);
+  downloadTextFile('skill-pilot-diagnostics.json', $('diag-text').value, 'application/json;charset=utf-8');
 });
 $('diag-errors-box').addEventListener('toggle', () => { if ($('diag-errors-box').open) refreshErrors(); });
 
@@ -13234,8 +13518,5 @@ $('feedback-copy').addEventListener('click', async () => {
   }
 });
 $('feedback-export').addEventListener('click', () => {
-  const url = URL.createObjectURL(new Blob([$('feedback-text').value], {type: 'application/json;charset=utf-8'}));
-  const link = document.createElement('a');
-  link.href = url; link.download = 'skill-pilot-feedback.json'; link.click();
-  setTimeout(() => URL.revokeObjectURL(url), 1000);
+  downloadTextFile('skill-pilot-feedback.json', $('feedback-text').value, 'application/json;charset=utf-8');
 });
