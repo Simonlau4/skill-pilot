@@ -3174,6 +3174,7 @@ async function refreshInventory() {
       if (!state.inventory) setTask('inventory', {text: '正在读取技能盘点…'});
       state.inventory = await api('/api/scan');
       renderDiagnostics();
+      if (state.detail) renderDetail();
       renderFooter();
     } catch (error) {
       toast({error_id: error.error_id, text: '技能清单读取失败：' + error.message, tone: 'error', sticky: true});
@@ -3216,6 +3217,7 @@ async function refreshTable(preserveDraft = true) {
   renderAgentSummary();
   renderUsedTags();
   renderSkillTable();
+  if (typeof renderUpdateBar === 'function' && typeof updateState !== 'undefined' && updateState?.review) renderUpdateBar();
   if (state.detail) renderDetail();
   renderCleanup();
   renderActionBar();
@@ -8157,9 +8159,10 @@ async function refreshLog() {
 }
 
 async function refreshEverything() {
-  // Agent 名单独立读取，不阻挡写操作的完成提示；盘点数据仅在诊断块打开时即时重读，否则按需懒加载。
+  // Agent 名单独立读取，不阻挡写操作的完成提示；盘点数据仅在诊断块或技能详情打开时即时重读，否则按需懒加载。
   const tasks = [refreshTable(), refreshLog()];
-  if (state.page === 'settings' && state.settingsBlock === 'diagnostics') tasks.push(refreshInventory());
+  const needInventory = (state.page === 'settings' && state.settingsBlock === 'diagnostics') || Boolean(state.detail);
+  if (needInventory) tasks.push(refreshInventory());
   else state.inventory = null;
   if (state.page === 'cleanup' || homeVisible || state.cleanup) tasks.push(loadCleanup());
   await Promise.all(tasks);
@@ -8709,6 +8712,9 @@ function openDetail(name) {
   state.detail = name;
   renderDetail();
   showDetailPanel(() => state.detail === name);
+  if (state.inventory === null && typeof refreshInventory === 'function') {
+    refreshInventory();
+  }
   if (state.team?.configured && !state.store && !state.storeError) {
     loadStore().then(() => { if (state.detail === name) renderDetail(); }).catch(() => {});
   }
