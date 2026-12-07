@@ -5,7 +5,7 @@ import json
 import tempfile
 import unittest
 import urllib.parse
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 from unittest import mock
 
 from tests import set_up_home
@@ -235,6 +235,60 @@ class VerifySourceBudgetTests(unittest.TestCase):
             self.assertEqual(res["source_path"], "skills/cleanup")
             self.assertEqual(res["commit"], "sub123")
             self.assertEqual(len([q for q in queried if "/commits?" in q]), 1)
+
+    def test_verify_source_uses_posix_paths_under_windows_path_semantics(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="sp-verify-posix-") as td:
+            skill_dir = self._make_skill(td)
+            local_sha = git_tree(skill_dir)
+            queried: list[str] = []
+            real_path = Path
+
+            def windows_path_for_remote(raw):
+                if isinstance(raw, real_path) or str(raw) == str(skill_dir):
+                    return real_path(raw)
+                return PureWindowsPath(raw)
+
+            def fake_api(endpoint: str):
+                queried.append(endpoint)
+                self.assertNotIn("\\", endpoint)
+                self.assertNotIn("%5C", endpoint.upper())
+                if endpoint.startswith("repos/example/hinted/commits?"):
+                    self.assertIn("path=nested%2Fcleanup%2FSKILL.md", endpoint)
+                    return []
+                if endpoint.startswith("repos/example/monorepo/commits?"):
+                    self.assertIn("path=a%2Fb%2Fcleanup%2FSKILL.md", endpoint)
+                    return [{"sha": "win123"}]
+                if endpoint == "repos/example/monorepo/git/commits/win123":
+                    return {"tree": {"sha": "root-tree"}}
+                if endpoint == "repos/example/monorepo/git/trees/root-tree":
+                    return {"tree": [{"path": "a", "type": "tree", "sha": "a-tree"}]}
+                if endpoint == "repos/example/monorepo/git/trees/a-tree":
+                    return {"tree": [{"path": "b", "type": "tree", "sha": "b-tree"}]}
+                if endpoint == "repos/example/monorepo/git/trees/b-tree":
+                    return {"tree": [{"path": "cleanup", "type": "tree", "sha": local_sha}]}
+                raise AssertionError(f"unexpected endpoint {endpoint}")
+
+            search_hits = [
+                {"repository": {"full_name": "other/noise"}, "path": "x/y/other/SKILL.md"},
+                {"repository": {"full_name": "example/monorepo"}, "path": "a/b/cleanup/SKILL.md"},
+            ]
+            hint_map = {
+                "cleanup": {
+                    "source": "https://github.com/example/hinted",
+                    "source_path": "nested\\cleanup",
+                }
+            }
+            with mock.patch.object(github, "Path", side_effect=windows_path_for_remote), \
+                 mock.patch.object(github, "search_code", return_value=search_hits), \
+                 mock.patch.object(github, "attribution", return_value=hint_map), \
+                 mock.patch.object(github, "api", side_effect=fake_api):
+                res = github.verify_source(skill_dir, "cleanup")
+
+            self.assertEqual(res["source"], "https://github.com/example/monorepo")
+            self.assertEqual(res["source_path"], "a/b/cleanup")
+            self.assertNotIn("\\", res["source_path"])
+            self.assertEqual(res["commit"], "win123")
+            self.assertTrue(any("repos/example/hinted/commits?" in q for q in queried))
 
     def test_absorb_with_budget_exhausted_does_not_mark_self_made(self) -> None:
         with tempfile.TemporaryDirectory(prefix="skill pilot budget home ") as td:
