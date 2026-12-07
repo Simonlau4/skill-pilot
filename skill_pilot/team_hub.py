@@ -6,6 +6,7 @@ import fnmatch
 from .platform_support import fcntl
 import hashlib
 import hmac
+import io
 import json
 import os
 import re
@@ -138,20 +139,83 @@ GITHUB_REFRESH_MIN_HOURS = 1
 GITHUB_REFRESH_MAX_HOURS = 24 * 30
 
 
+_ISO_TIME_RE = re.compile(r'\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?(?:Z|[+-]\d{2}:\d{2})')
+_UNSAFE_CHARS = frozenset({'Cc', 'Cf', 'Cs', 'Zl', 'Zp'})
+
+
+def _parse_iso_time(value, message, *, to_utc=False):
+    if isinstance(value, str) and _ISO_TIME_RE.fullmatch(value):
+        try:
+            parsed = datetime.fromisoformat(value)
+            if parsed.tzinfo is not None:
+                return parsed.astimezone(timezone.utc) if to_utc else parsed
+        except (ValueError, OverflowError):
+            pass
+    raise ValueError(message)
+
+
+def _check_relative_path(value, message, *, windows_safe=False):
+    if not isinstance(value, str) or not 1 <= len(value) <= 300:
+        raise ValueError(message)
+    parts = value.split('/')
+    if (any(p in {'', '.', '..'} for p in parts) or
+            any(unicodedata.category(c) in _UNSAFE_CHARS for c in value)):
+        raise ValueError(message)
+    if windows_safe:
+        if (any(p.endswith((' ', '.')) or PureWindowsPath(p).is_reserved() for p in parts) or
+                re.search(r'[<>:"\\|?*]', value)):
+            raise ValueError(message)
+    elif '\\' in value:
+        raise ValueError(message)
+    return value
+
+
+def _clean_blob_manifest(files, *, max_file, max_total, path_check, require_executable,
+                         dup_file_msg, dup_dir_msg, entry_msg, conflict_msg, total_msg, total_status=None):
+    checked, folded_paths, directories, sizes, total = {}, set(), {}, {}, 0
+    for path, row in files.items():
+        path_check(path)
+        parts = path.split('/')
+        folded = unicodedata.normalize('NFC', path).casefold()
+        if folded in folded_paths:
+            raise ValueError(dup_file_msg)
+        folded_paths.add(folded)
+        for i in range(1, len(parts)):
+            directory = '/'.join(parts[:i])
+            key = unicodedata.normalize('NFC', directory).casefold()
+            if directories.setdefault(key, directory) != directory:
+                raise ValueError(dup_dir_msg)
+        if (not isinstance(row, dict) or not isinstance(row.get('sha256'), str) or
+                not re.fullmatch(r'[0-9a-f]{64}', row['sha256']) or type(row.get('size')) is not int or
+                not 0 <= row['size'] <= max_file or
+                (require_executable and type(row.get('executable')) is not bool) or
+                sizes.setdefault(row['sha256'], row['size']) != row['size']):
+            raise ValueError(entry_msg)
+        total += row['size']
+        fields = ('sha256', 'size', 'executable') if require_executable else ('sha256', 'size')
+        checked[path] = {k: row[k] for k in fields}
+    if folded_paths.intersection(directories):
+        raise ValueError(conflict_msg)
+    if total > max_total:
+        raise HubError(total_status, total_msg) if total_status is not None else ValueError(total_msg)
+    return checked, total
+
+
+def _record_version_revision(previous_map, prev_version, prev_revision, new_version, new_revision):
+    ver_revs = dict(previous_map or {})
+    if prev_version:
+        ver_revs.setdefault(prev_version, prev_revision)
+    if new_version:
+        ver_revs[new_version] = new_revision
+    return dict(list(ver_revs.items())[-30:]) if len(ver_revs) > 30 else ver_revs
+
+
 def now():
     return datetime.now(timezone.utc).isoformat()
 
 
 def _activity_time(value):
-    if (isinstance(value, str) and re.fullmatch(
-            r'\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?(?:Z|[+-]\d{2}:\d{2})', value)):
-        try:
-            parsed = datetime.fromisoformat(value)
-            if parsed.tzinfo is not None:
-                return parsed.astimezone(timezone.utc)
-        except (ValueError, OverflowError):
-            pass
-    raise ValueError('活跃记录的时间格式不正确。')
+    return _parse_iso_time(value, '活跃记录的时间格式不正确。', to_utc=True)
 
 
 def _valid_activity_date(value):
@@ -188,15 +252,7 @@ def atomic_write(path, data):
 
 
 def _github_time(value):
-    if (isinstance(value, str) and re.fullmatch(
-            r'\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?(?:Z|[+-]\d{2}:\d{2})', value)):
-        try:
-            parsed = datetime.fromisoformat(value)
-            if parsed.tzinfo is not None:
-                return parsed
-        except ValueError:
-            pass
-    raise ValueError('GitHub 最近热门的时间格式不正确。')
+    return _parse_iso_time(value, 'GitHub 最近热门的时间格式不正确。')
 
 
 def github_branch(value):
@@ -207,11 +263,7 @@ def github_branch(value):
 
 
 def github_path(value):
-    if (not isinstance(value, str) or not 1 <= len(value) <= 300 or '\\' in value or
-            any(part in {'', '.', '..'} for part in value.split('/')) or
-            any(unicodedata.category(c) in {'Cc', 'Cf', 'Cs', 'Zl', 'Zp'} for c in value)):
-        raise ValueError('GitHub 仓库的文件位置不正确。')
-    return value
+    return _check_relative_path(value, 'GitHub 仓库的文件位置不正确。')
 
 
 def _github_repo(row):
@@ -428,33 +480,18 @@ def clean_files(files):
 def clean_skill_manifest(files):
     if not isinstance(files, dict) or 'SKILL.md' not in files or len(files) > MAX_FILES:
         raise ValueError(f'每个技能根目录须有 SKILL.md，且最多 {MAX_FILES} 个文件。')
-    checked, paths, directories, sizes, size = {}, set(), {}, {}, 0
-    for path, row in files.items():
-        parts = path.split('/') if isinstance(path, str) else []
-        if (not parts or len(path) > 300 or any(p in {'', '.', '..'} or p.endswith((' ', '.')) or
-                PureWindowsPath(p).is_reserved() for p in parts) or re.search(r'[<>:"\\|?*]', path) or
-                any(unicodedata.category(c) in {'Cc', 'Cf', 'Cs', 'Zl', 'Zp'} for c in path)):
-            raise ValueError('技能文件的位置不安全，请使用文件夹内的相对位置。')
-        folded = unicodedata.normalize('NFC', path).casefold()
-        if folded in paths:
-            raise ValueError('技能有位置重复的文件。')
-        paths.add(folded)
-        for i in range(1, len(parts)):
-            directory = '/'.join(parts[:i])
-            key = unicodedata.normalize('NFC', directory).casefold()
-            if directories.setdefault(key, directory) != directory:
-                raise ValueError('技能有位置重复的文件夹。')
-        if (not isinstance(row, dict) or not isinstance(row.get('sha256'), str) or
-                not re.fullmatch(r'[0-9a-f]{64}', row['sha256']) or type(row.get('size')) is not int or
-                not 0 <= row['size'] <= MAX_BLOB or type(row.get('executable')) is not bool or
-                sizes.setdefault(row['sha256'], row['size']) != row['size']):
-            raise ValueError(f'技能文件的内容编号、执行权限或大小不正确，单个文件最多 {MAX_BLOB // 1024 // 1024} MB。')
-        size += row['size']
-        checked[path] = {k: row[k] for k in ('sha256', 'size', 'executable')}
-    if paths.intersection(directories):
-        raise ValueError('技能文件和文件夹的位置相互冲突。')
-    if size > MAX_SIZE:
-        raise ValueError(f'单个技能的文件合计不能超过 {MAX_SIZE // 1024 // 1024} MB。')
+    checked, _ = _clean_blob_manifest(
+        files,
+        max_file=MAX_BLOB,
+        max_total=MAX_SIZE,
+        path_check=lambda p: _check_relative_path(p, '技能文件的位置不安全，请使用文件夹内的相对位置。', windows_safe=True),
+        require_executable=True,
+        dup_file_msg='技能有位置重复的文件。',
+        dup_dir_msg='技能有位置重复的文件夹。',
+        entry_msg=f'技能文件的内容编号、执行权限或大小不正确，单个文件最多 {MAX_BLOB // 1024 // 1024} MB。',
+        conflict_msg='技能文件和文件夹的位置相互冲突。',
+        total_msg=f'单个技能的文件合计不能超过 {MAX_SIZE // 1024 // 1024} MB。',
+    )
     return checked
 
 
@@ -713,11 +750,7 @@ def clean_packs(rows, listings=None):
 
 
 def deliverable_path(value):
-    if (not isinstance(value, str) or not 1 <= len(value) <= 300 or '\\' in value or
-            any(part in {'', '.', '..'} for part in value.split('/')) or
-            any(unicodedata.category(c) in {'Cc', 'Cf', 'Cs', 'Zl', 'Zp'} for c in value)):
-        raise ValueError('成品文件的位置不安全，请使用文件夹内的相对位置。')
-    return value
+    return _check_relative_path(value, '成品文件的位置不安全，请使用文件夹内的相对位置。')
 
 
 DELIVERABLE_ID = r'[A-Za-z0-9][A-Za-z0-9_.-]{0,63}'
@@ -770,12 +803,7 @@ def clean_deliverable(row):
 
 
 def doc_path(value):
-    parts = value.split('/') if isinstance(value, str) else []
-    if (not parts or len(value) > 300 or any(p in {'', '.', '..'} or p.endswith((' ', '.')) or
-            PureWindowsPath(p).is_reserved() for p in parts) or re.search(r'[<>:"\\|?*]', value) or
-            any(unicodedata.category(c) in {'Cc', 'Cf', 'Cs', 'Zl', 'Zp'} for c in value)):
-        raise ValueError('文档附件的位置不安全，请使用文件夹内的相对位置。')
-    return value
+    return _check_relative_path(value, '文档附件的位置不安全，请使用文件夹内的相对位置。', windows_safe=True)
 
 
 def doc_info(row):
@@ -818,30 +846,19 @@ def clean_doc(row):
         raise ValueError('文档附件清单格式不正确。')
     if len(raw_files) > MAX_DOC_FILES:
         raise HubError(413, f'每篇分享文档最多附带 {MAX_DOC_FILES} 个附件。')
-    checked, folded_paths, directories, sizes, files_size = {}, set(), {}, {}, 0
-    for path, entry in raw_files.items():
-        doc_path(path)
-        parts = path.split('/')
-        folded = unicodedata.normalize('NFC', path).casefold()
-        if folded in folded_paths:
-            raise ValueError('文档有位置重复的附件。')
-        folded_paths.add(folded)
-        for i in range(1, len(parts)):
-            directory = '/'.join(parts[:i])
-            key = unicodedata.normalize('NFC', directory).casefold()
-            if directories.setdefault(key, directory) != directory:
-                raise ValueError('文档有位置重复的附件文件夹。')
-        if (not isinstance(entry, dict) or not isinstance(entry.get('sha256'), str) or
-                not re.fullmatch(r'[0-9a-f]{64}', entry['sha256']) or
-                type(entry.get('size')) is not int or not 0 <= entry['size'] <= MAX_DOC_ATTACHMENT or
-                sizes.setdefault(entry['sha256'], entry['size']) != entry['size']):
-            raise ValueError(f'文档附件的大小或内容编号不正确，单个附件最多 {MAX_DOC_ATTACHMENT // 1024 // 1024} MB。')
-        checked[path] = {'sha256': entry['sha256'], 'size': entry['size']}
-        files_size += entry['size']
-    if folded_paths.intersection(directories):
-        raise ValueError('文档附件和文件夹的位置相互冲突。')
-    if files_size > MAX_DOC_SIZE:
-        raise HubError(413, f'文档附件合计不能超过 {MAX_DOC_SIZE // 1024 // 1024} MB。')
+    checked, files_size = _clean_blob_manifest(
+        raw_files,
+        max_file=MAX_DOC_ATTACHMENT,
+        max_total=MAX_DOC_SIZE,
+        path_check=doc_path,
+        require_executable=False,
+        dup_file_msg='文档有位置重复的附件。',
+        dup_dir_msg='文档有位置重复的附件文件夹。',
+        entry_msg=f'文档附件的大小或内容编号不正确，单个附件最多 {MAX_DOC_ATTACHMENT // 1024 // 1024} MB。',
+        conflict_msg='文档附件和文件夹的位置相互冲突。',
+        total_msg=f'文档附件合计不能超过 {MAX_DOC_SIZE // 1024 // 1024} MB。',
+        total_status=413,
+    )
     return {**result, 'content': content, 'files': checked,
             'file_count': len(checked), 'size': content_bytes + files_size}
 
@@ -1142,28 +1159,26 @@ class HubStore:
         return row, False
 
     def _feedback_attachment_file(self, member_id, row_id, digest):
+        missing = '没有找到这张反馈截图，或已被清理。'
         if not re.fullmatch(r'[0-9a-f]{32}', row_id) or not re.fullmatch(r'[0-9a-f]{64}', digest):
-            raise HubError(404, '没有找到这张反馈截图，或已被清理。')
+            raise HubError(404, missing)
         row = next((item for item in self._feedback()
                     if item.get('id') == row_id and item.get('member_id') == member_id), None)
-        if row is None:
-            raise HubError(404, '没有找到这张反馈截图，或已被清理。')
-        att = next((item for item in row.get('attachments', ())
+        att = next((item for item in (row.get('attachments', ()) if row else ())
                     if isinstance(item, dict) and item.get('sha256') == digest and not item.get('evicted')), None)
         if att is None:
-            raise HubError(404, '没有找到这张反馈截图，或已被清理。')
-        ext = att.get('ext', '')
-        kind = att.get('content_type', '')
+            raise HubError(404, missing)
+        ext, kind = att.get('ext', ''), att.get('content_type', '')
         if ext not in {'png', 'jpg'} or kind not in feedback.IMAGE_TYPES or feedback.IMAGE_TYPES[kind]['ext'] != ext:
-            raise HubError(404, '没有找到这张反馈截图，或已被清理。')
+            raise HubError(404, missing)
         path = self._feedback_attachment_dir() / f'{digest}.{ext}'
         if not path.is_file():
-            raise HubError(404, '没有找到这张反馈截图，或已被清理。')
+            raise HubError(404, missing)
         try:
             with path.open('rb') as stream:
                 raw = stream.read(feedback.MAX_ATTACHMENT_BYTES + 1)
         except FileNotFoundError:
-            raise HubError(404, '没有找到这张反馈截图，或已被清理。') from None
+            raise HubError(404, missing) from None
         if len(raw) > feedback.MAX_ATTACHMENT_BYTES:
             raise HubError(500, '截图留底文件异常，请联系管理员检查。')
         return raw, kind, f'feedback-{row_id[:8]}-{digest[:8]}.{ext}'
@@ -1286,13 +1301,8 @@ class HubStore:
                     removed_ids = {r['id'] for r in rows if r.get('author_id') == member_id}
                     if not removed_ids:
                         continue
-                    kept = []
-                    for r in rows:
-                        if r.get('author_id') == member_id:
-                            continue
-                        if r.get('reply_to_id') in removed_ids:
-                            r = {**r, 'reply_to_author': '', 'reply_to_excerpt': '', 'reply_to_deleted': True}
-                        kept.append(r)
+                    kept = self._mark_deleted_replies(
+                        [r for r in rows if r.get('author_id') != member_id], removed_ids)
                     if kept:
                         discussions[tkey] = kept
                     else:
@@ -1313,6 +1323,13 @@ class HubStore:
                 print('提示：活跃记录文件损坏或无法读取，已保留原文件，请管理员检查 activity.json。',
                       file=sys.stderr, flush=True)
             return {'activity_cleaned': not activity_skipped}
+
+    def _members_stamp(self):
+        try:
+            st = (self.data / 'members.json').stat()
+            return st.st_ino, st.st_mtime_ns, st.st_size
+        except FileNotFoundError:
+            return None
 
     # The HTTP handler holds locked() while authenticating and accessing data.
     def _authenticate(self, authorization):
@@ -1356,8 +1373,8 @@ class HubStore:
                          if p['id'] in previous and clean_pack({'id': p['id'], **previous[p['id']]}) == p
                          else updated_at} for p in checked}
 
-    def _public_packs(self, member):
-        listings = self._listings(member['id'])
+    def _public_packs(self, member, listings=None):
+        listings = self._listings(member['id']) if listings is None else listings
         return [{'key': 'pack:' + member['id'] + ':' + identity, 'id': identity, 'member': member,
                  **pack, 'cards': [listing_key(member['id'], listings[n]) for n in pack['skills'] if n in listings]}
                 for identity, pack in self._packs(member['id']).items()]
@@ -1565,8 +1582,11 @@ class HubStore:
         cards = {}
         members = {m['id']: {k: m[k] for k in ('id', 'name')} for m in self._members()}
         installs, with_mine = self._installs_state()
+        member_listings = {}
         for author_id, member in members.items():
-            for row in self._listings(author_id).values():
+            listings = self._listings(author_id)
+            member_listings[author_id] = listings
+            for row in listings.values():
                 if not skill_files and row['source'].get('file_storage') == 'blobs':
                     continue
                 key = listing_key(author_id, row)
@@ -1594,7 +1614,7 @@ class HubStore:
         stored = set(installs.get(member_id, [])) & cards.keys()
         counted_for_me = stored if member_id in with_mine else (stored | own_cards)
         result = {'cards': sorted(cards.values(), key=lambda c: c['listings'][0]['updated_at'], reverse=True),
-                'packs': sorted([p for m in members.values() for p in self._public_packs(m)],
+                'packs': sorted([p for m in members.values() for p in self._public_packs(m, member_listings[m['id']])],
                                 key=lambda p: p['updated_at'], reverse=True),
                 'my_installs': sorted(stored - own_cards),
                 'my_all_installs': sorted(counted_for_me),
@@ -1738,13 +1758,9 @@ class HubStore:
             revision = previous.get('revision', 1)
             if not preserve and previous and previous['source'].get('version') != source.get('version'):
                 revision += 1
-            ver_revs = dict(previous.get('version_revisions') or {})
-            if previous and previous.get('source', {}).get('version'):
-                ver_revs.setdefault(previous['source']['version'], previous.get('revision', 1))
-            if source.get('version'):
-                ver_revs[source['version']] = revision
-            if len(ver_revs) > 30:
-                ver_revs = dict(list(ver_revs.items())[-30:])
+            ver_revs = _record_version_revision(
+                previous.get('version_revisions'), previous.get('source', {}).get('version') if previous else None,
+                previous.get('revision', 1), source.get('version'), revision)
             extra = {'published_via': previous['published_via']} if (preserve and previous.get('published_via')) else {}
             if ver_revs:
                 extra['version_revisions'] = ver_revs
@@ -1756,23 +1772,7 @@ class HubStore:
             receipts.append(receipt)
         changes[self._listing_path(member_id)] = {'listings': current}
         if replaced_keys:
-            discussions = self._discussions(strict=False)
-            if discussions is not None:
-                disc_changed = False
-                for old_k in replaced_keys:
-                    if old_k not in discussions:
-                        continue
-                    still_present = (
-                        any(listing_key(member_id, r) == old_k for r in current.values()) or
-                        any(listing_key(m['id'], r) == old_k
-                            for m in self._members() if m['id'] != member_id
-                            for r in self._listings(m['id']).values())
-                    )
-                    if not still_present:
-                        del discussions[old_k]
-                        disc_changed = True
-                if disc_changed:
-                    changes[self.data / 'discussions.json'] = self._discussions_payload(discussions)
+            self._drop_discussion_keys(changes, [k for k in replaced_keys if not self._key_still_listed(member_id, current, k)])
         if 'packs' in data:
             changes[self._pack_path(member_id)] = {'packs': self._pack_changes(member_id, data['packs'], current, skill_files)}
         installs, with_mine = self._installs_state()
@@ -1833,17 +1833,8 @@ class HubStore:
                    self._pack_path(member_id): {'packs': packs},
                    self._listing_path(member_id): {'listings': current}}
         removed_key = listing_key(member_id, removed)
-        still_listed = (
-            any(listing_key(member_id, row) == removed_key for row in current.values()) or
-            any(listing_key(m['id'], row) == removed_key
-                for m in self._members() if m['id'] != member_id
-                for row in self._listings(m['id']).values())
-        )
-        if not still_listed:
-            discussions = self._discussions(strict=False)
-            if discussions is not None and removed_key in discussions:
-                del discussions[removed_key]
-                changes[self.data / 'discussions.json'] = self._discussions_payload(discussions)
+        if not self._key_still_listed(member_id, current, removed_key):
+            self._drop_discussion_keys(changes, (removed_key,))
         affected = set()
         for row in self._suggestions():
             if (row['target_member_id'], row['skill_name'], row['status']) == (member_id, name, 'pending'):
@@ -1886,23 +1877,27 @@ class HubStore:
     def _inflight_by_member(self, member_id):
         return getattr(self, '_inflight_member_bytes', {}).get(member_id, 0)
 
+    def _ensure_orphan_quota(self, member_id, incoming_bytes=0, *, protect=()):
+        protected = set(protect)
+        used = (self._used_blobs(member_id) | protected) if protected else None
+        extra_member = (self._inflight_by_member(member_id) + incoming_bytes) if incoming_bytes else 0
+        if self._orphan_blob_bytes(member_id, used) + extra_member > MAX_ORPHAN_BLOBS_BYTES:
+            self._collect_blobs(member_id, min_age=ORPHAN_BLOB_TTL_SECONDS, protect=protected)
+            if self._orphan_blob_bytes(member_id, used) + extra_member > MAX_ORPHAN_BLOBS_BYTES:
+                raise HubError(507, '当前成员未完成的临时上传文件过多，请稍后重试。')
+        if not protected:
+            hub_limit = max(MAX_ORPHAN_BLOBS_BYTES, MAX_SUGGESTION_TOTAL_BYTES)
+            extra_total = (self._inflight_bytes() + incoming_bytes) if incoming_bytes else 0
+            if self._total_orphan_blob_bytes() + extra_total > hub_limit:
+                for member in self._members():
+                    self._collect_blobs(member['id'], min_age=ORPHAN_BLOB_TTL_SECONDS)
+                if self._total_orphan_blob_bytes() + extra_total > hub_limit:
+                    raise HubError(507, '分享站临时上传空间已满，请稍后重试。')
+
     def _reserve_upload(self, member_id, incoming_bytes):
         if incoming_bytes <= 0:
             return
-        member_orphan = self._orphan_blob_bytes(member_id) + self._inflight_by_member(member_id)
-        if member_orphan + incoming_bytes > MAX_ORPHAN_BLOBS_BYTES:
-            self._collect_blobs(member_id, min_age=ORPHAN_BLOB_TTL_SECONDS)
-            member_orphan = self._orphan_blob_bytes(member_id) + self._inflight_by_member(member_id)
-        if member_orphan + incoming_bytes > MAX_ORPHAN_BLOBS_BYTES:
-            raise HubError(507, '当前成员未完成的临时上传文件过多，请稍后重试。')
-        hub_limit = max(MAX_ORPHAN_BLOBS_BYTES, MAX_SUGGESTION_TOTAL_BYTES)
-        total_orphan = self._total_orphan_blob_bytes() + self._inflight_bytes()
-        if total_orphan + incoming_bytes > hub_limit:
-            for member in self._members():
-                self._collect_blobs(member['id'], min_age=ORPHAN_BLOB_TTL_SECONDS)
-            total_orphan = self._total_orphan_blob_bytes() + self._inflight_bytes()
-        if total_orphan + incoming_bytes > hub_limit:
-            raise HubError(507, '分享站临时上传空间已满，请稍后重试。')
+        self._ensure_orphan_quota(member_id, incoming_bytes)
         self._inflight_upload_bytes = self._inflight_bytes() + incoming_bytes
         per = getattr(self, '_inflight_member_bytes', None)
         if per is None:
@@ -1972,23 +1967,7 @@ class HubStore:
         blobs.mkdir(parents=True, exist_ok=True, mode=0o700)
         target = blobs / digest
         if not target.is_file():
-            protected = set(protect)
-            used = self._used_blobs(member_id) | protected
-            orphan = self._orphan_blob_bytes(member_id, used)
-            if orphan > MAX_ORPHAN_BLOBS_BYTES:
-                self._collect_blobs(member_id, min_age=ORPHAN_BLOB_TTL_SECONDS, protect=protected)
-                orphan = self._orphan_blob_bytes(member_id, used)
-            if orphan > MAX_ORPHAN_BLOBS_BYTES:
-                raise HubError(507, '当前成员未完成的临时上传文件过多，请稍后重试。')
-            if not protected:
-                hub_limit = max(MAX_ORPHAN_BLOBS_BYTES, MAX_SUGGESTION_TOTAL_BYTES)
-                total_orphan = self._total_orphan_blob_bytes()
-                if total_orphan > hub_limit:
-                    for member in self._members():
-                        self._collect_blobs(member['id'], min_age=ORPHAN_BLOB_TTL_SECONDS)
-                    total_orphan = self._total_orphan_blob_bytes()
-                if total_orphan > hub_limit:
-                    raise HubError(507, '分享站临时上传空间已满，请稍后重试。')
+            self._ensure_orphan_quota(member_id, protect=protect)
         os.replace(temporary, target)
         return {'sha256': digest, 'size': target.stat().st_size}
 
@@ -2282,11 +2261,8 @@ class HubStore:
         if not use_inline:
             source['file_storage'] = 'blobs'
         new_revision = listing.get('revision', 1) + 1
-        ver_revs = dict(listing.get('version_revisions') or {})
-        ver_revs.setdefault(current, listing.get('revision', 1))
-        ver_revs[version] = new_revision
-        if len(ver_revs) > 30:
-            ver_revs = dict(list(ver_revs.items())[-30:])
+        ver_revs = _record_version_revision(
+            listing.get('version_revisions'), current, listing.get('revision', 1), version, new_revision)
         listing.update(created_at=listing.get('created_at', listing['updated_at']), updated_at=now(),
                        revision=new_revision, published_via='suggestion', version_revisions=ver_revs, source=source)
         try:
@@ -2358,11 +2334,7 @@ class HubStore:
             raise HubError(404, '这个成品还没有上架，或已经下架。')
         path = items_dir / (identity + '.json')
         changes = {path: None}
-        discussions = self._discussions(strict=False)
-        key = 'deliverable:' + member_id + ':' + identity
-        if discussions is not None and key in discussions:
-            del discussions[key]
-            changes[self.data / 'discussions.json'] = self._discussions_payload(discussions)
+        self._drop_discussion_keys(changes, ('deliverable:' + member_id + ':' + identity,))
         self._save(changes)
         self._collect_blobs(member_id)
         return {}
@@ -2511,11 +2483,7 @@ class HubStore:
         index = self._doc_index(member_id)
         index.pop(identity, None)
         changes = {path: None, self._doc_index_path(member_id): {'docs': index}}
-        discussions = self._discussions(strict=False)
-        key = 'doc:' + member_id + ':' + identity
-        if discussions is not None and key in discussions:
-            del discussions[key]
-            changes[self.data / 'discussions.json'] = self._discussions_payload(discussions)
+        self._drop_discussion_keys(changes, ('doc:' + member_id + ':' + identity,))
         self._save(changes)
         self._collect_blobs(member_id)
         return {}
@@ -2591,6 +2559,43 @@ class HubStore:
         raw = self._discussions_raw(strict=strict)
         return None if raw is None else raw['targets']
 
+    def _key_still_listed(self, member_id, current, key):
+        return (any(listing_key(member_id, r) == key for r in current.values()) or
+                any(listing_key(m['id'], r) == key
+                    for m in self._members() if m['id'] != member_id
+                    for r in self._listings(m['id']).values()))
+
+    def _drop_discussion_keys(self, changes, keys):
+        discussions = self._discussions(strict=False)
+        if discussions is None:
+            return
+        removed = False
+        for key in keys:
+            if key in discussions:
+                del discussions[key]
+                removed = True
+        if removed:
+            changes[self.data / 'discussions.json'] = self._discussions_payload(discussions)
+
+    @staticmethod
+    def _mark_deleted_replies(rows, deleted_ids):
+        return [{**r, 'reply_to_author': '', 'reply_to_excerpt': '', 'reply_to_deleted': True}
+                if r.get('reply_to_id') in deleted_ids else r for r in rows]
+
+    @staticmethod
+    def _recent_rate_stamps(stamps, now_utc):
+        kept = []
+        for stamp in stamps:
+            if not isinstance(stamp, str):
+                continue
+            try:
+                parsed = datetime.fromisoformat(stamp.replace('Z', '+00:00'))
+                if 0 <= (now_utc - parsed).total_seconds() < DISCUSSION_RATE_WINDOW:
+                    kept.append(stamp)
+            except ValueError:
+                pass
+        return kept
+
     def _discussions_payload(self, targets, rate=None, remove_rate_member=''):
         if rate is None:
             raw = self._discussions_raw(strict=False)
@@ -2604,16 +2609,7 @@ class HubStore:
         for mid, stamps in rate.items():
             if not isinstance(mid, str) or not isinstance(stamps, list):
                 continue
-            kept = []
-            for stamp in stamps:
-                if not isinstance(stamp, str):
-                    continue
-                try:
-                    parsed = datetime.fromisoformat(stamp.replace('Z', '+00:00'))
-                    if 0 <= (now_utc - parsed).total_seconds() < DISCUSSION_RATE_WINDOW:
-                        kept.append(stamp)
-                except ValueError:
-                    pass
+            kept = self._recent_rate_stamps(stamps, now_utc)
             if kept:
                 cleaned_rate[mid] = kept[-DISCUSSION_RATE_LIMIT:]
         payload = {'targets': targets}
@@ -2720,17 +2716,7 @@ class HubStore:
             self._discussion_rate = rate
         recent = [ts for ts in rate.get(member['id'], ()) if now_mono - ts < DISCUSSION_RATE_WINDOW]
         # Count persisted post timestamps (independent of deletions) so hub restarts cannot reset rate limiting.
-        now_utc = datetime.now(timezone.utc)
-        persisted_stamps = []
-        for stamp in persisted_rate.get(member['id'], ()):
-            if not isinstance(stamp, str):
-                continue
-            try:
-                parsed = datetime.fromisoformat(stamp.replace('Z', '+00:00'))
-                if 0 <= (now_utc - parsed).total_seconds() < DISCUSSION_RATE_WINDOW:
-                    persisted_stamps.append(stamp)
-            except ValueError:
-                pass
+        persisted_stamps = self._recent_rate_stamps(persisted_rate.get(member['id'], ()), datetime.now(timezone.utc))
         if max(len(recent), len(persisted_stamps)) >= DISCUSSION_RATE_LIMIT:
             rate[member['id']] = recent
             raise HubError(429, '发言太快了，请稍等片刻再继续留言。')
@@ -2792,10 +2778,8 @@ class HubStore:
             owners = {}
         if not self._can_delete_discussion(member_id, found_row, owners):
             raise HubError(403, '只有留言本人或内容作者可以删除这条留言。')
-        remaining = [r for i, r in enumerate(discussions[found_key]) if i != found_idx]
-        for idx, r in enumerate(remaining):
-            if r.get('reply_to_id') == comment_id:
-                remaining[idx] = {**r, 'reply_to_author': '', 'reply_to_excerpt': '', 'reply_to_deleted': True}
+        remaining = self._mark_deleted_replies(
+            [r for i, r in enumerate(discussions[found_key]) if i != found_idx], {comment_id})
         if remaining:
             discussions[found_key] = remaining
         else:
@@ -2834,6 +2818,9 @@ class HubStore:
 
 
 class Handler(BaseHTTPRequestHandler):
+    _auth_member = None
+    _auth_stamp = None
+
     def setup(self):
         super().setup()
         self.connection.settimeout(15)
@@ -2855,14 +2842,18 @@ class Handler(BaseHTTPRequestHandler):
         self._json(405 if code == 501 else code, {'error': '请求格式或操作不支持，请核对分享站地址和操作。'})
 
     def parse_request(self):
+        self._auth_member = None
+        self._auth_stamp = None
         if not super().parse_request():
             return False
         # The base parser collapses leading slashes; only the exact target is public.
         if self.command == 'POST' and self.requestline.split()[1] == '/api/join':
             return True
+        store = self.server.store
         try:
-            with self.server.store.locked():
-                self.server.store._authenticate(self.headers.get('Authorization', ''))
+            with store.locked():
+                self._auth_member = store._authenticate(self.headers.get('Authorization', ''))
+                self._auth_stamp = store._members_stamp()
         except HubError as error:
             self._json(error.status, {'error': str(error)})
             return False
@@ -2870,6 +2861,16 @@ class Handler(BaseHTTPRequestHandler):
             self._json(500, {'error': '分享站没能读取数据，请联系管理员检查数据文件夹。'})
             return False
         return True
+
+    def _current_member(self):
+        """Return the authenticated member under store.locked(), re-checking if members.json changed."""
+        store = self.server.store
+        if self._auth_member is not None and self._auth_stamp is not None and store._members_stamp() == self._auth_stamp:
+            return self._auth_member
+        member = store._authenticate(self.headers.get('Authorization', ''))
+        self._auth_member = member
+        self._auth_stamp = store._members_stamp()
+        return member
 
     def _length(self, limit, too_large):
         lengths = self.headers.get_all('Content-Length', [])
@@ -2891,7 +2892,7 @@ class Handler(BaseHTTPRequestHandler):
         length = self._length(MAX_BLOB, f'单个文件不能超过 {MAX_BLOB // 1024 // 1024} MB。')
         store = self.server.store
         with store.locked():
-            member = store._authenticate(self.headers.get('Authorization', ''))
+            member = self._current_member()
             stream, temporary = store.upload_slot(member['id'], incoming_bytes=length)
         try:
             hasher = hashlib.sha256()
@@ -2911,7 +2912,7 @@ class Handler(BaseHTTPRequestHandler):
                 raise HubError(400, '上传的内容和编号对不上，请重新上传。')
             with store.locked():
                 # The member may have been removed while the file was arriving.
-                store._authenticate(self.headers.get('Authorization', ''))
+                self._current_member()
                 return store._put_blob(member['id'], digest, temporary)
         finally:
             temporary.unlink(missing_ok=True)
@@ -2921,14 +2922,14 @@ class Handler(BaseHTTPRequestHandler):
     def _serve_deliverable(self, member_id, identity, path):
         store = self.server.store
         with store.locked():
-            store._authenticate(self.headers.get('Authorization', ''))
+            self._current_member()
             stream, size, kind = store._deliverable_file(member_id, identity, urllib.parse.unquote(path))
         self._send_file(stream, size, kind, self.headers.get('Range'))
 
     def _serve_doc_file(self, member_id, identity, path):
         store = self.server.store
         with store.locked():
-            store._authenticate(self.headers.get('Authorization', ''))
+            self._current_member()
             stream, size, kind, inline, filename = store._doc_file(member_id, identity, urllib.parse.unquote(path))
         self._send_file(stream, size, kind, attachment=not inline, filename=filename if not inline else None,
                         csp="default-src 'none'; sandbox")
@@ -2936,27 +2937,20 @@ class Handler(BaseHTTPRequestHandler):
     def _serve_package_file(self, member_id, name, version, digest):
         store = self.server.store
         with store.locked():
-            store._authenticate(self.headers.get('Authorization', ''))
+            self._current_member()
             stream, size = store._package_file(member_id, name, version, digest)
         self._send_file(stream, size, 'application/octet-stream', attachment=True)
 
     def _serve_feedback_attachment(self, row_id, digest):
         store = self.server.store
         with store.locked():
-            member = store._authenticate(self.headers.get('Authorization', ''))
+            member = self._current_member()
             raw, kind, filename = store._feedback_attachment_file(member['id'], row_id, digest)
         # File handle is already closed before writing to the network so unlinked evicted files free disk immediately.
         try:
-            self.send_response(200)
-            self.send_header('Content-Type', kind)
-            self.send_header('Content-Length', str(len(raw)))
-            self.send_header('Content-Disposition', f'attachment; filename="{filename}"')
-            self.send_header('Cache-Control', 'no-store')
-            self.send_header('X-Content-Type-Options', 'nosniff')
-            self.send_header('Content-Security-Policy', "default-src 'none'; sandbox")
-            self.end_headers()
-            self.wfile.write(raw)
-        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, TimeoutError, OSError):
+            self._send_file(io.BytesIO(raw), len(raw), kind, attachment=True, filename=filename,
+                            csp="default-src 'none'; sandbox")
+        except (ConnectionAbortedError, TimeoutError, OSError):
             return
 
     def _send_file(self, stream, size, kind, range_header=None, attachment=False, filename=None, csp=None):
@@ -2996,7 +2990,8 @@ class Handler(BaseHTTPRequestHandler):
             except (BrokenPipeError, ConnectionResetError):
                 self.close_connection = True  # The viewer cancelled, e.g. a video scrolled away.
 
-    def _read_body(self, limit, too_large=None):
+    def _read_json_body(self, limit, too_large=None, *, incomplete_msg='配置文件没有传完整，请重新上传。',
+                        invalid_msg='配置文件没能读懂，请重新导出。'):
         length = self._length(limit, too_large or ('上架内容超过 20 MB，请分批上架。' if limit == MAX_BODY else
                               '评价内容超过 64 KB，请缩短后重试。' if limit == MAX_RATING_BODY else
                               '加入信息超过 4096 字节，请缩短后重试。'))
@@ -3005,33 +3000,24 @@ class Handler(BaseHTTPRequestHandler):
         except TimeoutError:
             raise HubError(408, '上传等待太久，请重新上传。') from None
         if len(body) != length:
-            raise HubError(400, '配置文件没有传完整，请重新上传。')
+            raise HubError(400, incomplete_msg)
         def invalid_constant(value):
             raise ValueError
         try:
             data = json.loads(body.decode('utf-8'), parse_constant=invalid_constant)
         except (ValueError, UnicodeError, RecursionError):
-            raise HubError(400, '配置文件没能读懂，请重新导出。') from None
+            raise HubError(400, invalid_msg) from None
         if not isinstance(data, dict):
             raise HubError(400, '请求内容格式不正确。')
-        return data
+        return data, length
+
+    def _read_body(self, limit, too_large=None):
+        return self._read_json_body(limit, too_large)[0]
 
     def _read_feedback_body(self):
-        length = self._length(feedback.MAX_UPLOAD_BODY, '反馈内容及截图超过上传上限，请减少截图数量或缩小图片后重试。')
-        try:
-            body = self.rfile.read(length)
-        except TimeoutError:
-            raise HubError(408, '上传等待太久，请重新上传。') from None
-        if len(body) != length:
-            raise HubError(400, '反馈内容没有传完整，请重新提交。')
-        def invalid_constant(value):
-            raise ValueError
-        try:
-            data = json.loads(body.decode('utf-8'), parse_constant=invalid_constant)
-        except (ValueError, UnicodeError, RecursionError):
-            raise HubError(400, '反馈内容格式不正确，请重试。') from None
-        if not isinstance(data, dict):
-            raise HubError(400, '请求内容格式不正确。')
+        data, length = self._read_json_body(
+            feedback.MAX_UPLOAD_BODY, '反馈内容及截图超过上传上限，请减少截图数量或缩小图片后重试。',
+            incomplete_msg='反馈内容没有传完整，请重新提交。', invalid_msg='反馈内容格式不正确，请重试。')
         if not data.get('attachments'):
             if length > feedback.MAX_BODY:
                 raise HubError(413, '反馈内容超过 64 KB，请缩短后重试。')
@@ -3174,7 +3160,7 @@ class Handler(BaseHTTPRequestHandler):
             skill_files = self.headers.get(SKILL_FILE_HEADER) == '1'
             with store.locked():
                 # A member may have been removed while the upload body was arriving.
-                member = store._authenticate(self.headers.get('Authorization', ''))
+                member = self._current_member()
                 if path == '/api/me':
                     result = {'service': 'skill-pilot-team', 'api': 2, 'member': member,
                               'feedback_supported': True, 'feedback_configured': bool(self.server.feedback_webhook),

@@ -3,13 +3,14 @@ from .platform_support import rmtree
 """M3 assignment, installation, absorption and reversible local operations."""
 import copy
 from contextvars import ContextVar
-from .platform_support import fcntl, user_home, user_id, check_directory_links, is_junction
+from .platform_support import fcntl, is_junction
 import hashlib
 import json
 import logging
 import os
 import re
 import shutil
+import threading
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -25,6 +26,9 @@ from . import labels, tags, normalization
 
 DEPENDENCY_DECISIONS = PROJECT / 'docs/dependency-decisions.json'
 operation_batch = ContextVar('operation_batch', default=None)
+_CURATED_LOCK = threading.Lock()
+_CURATED_CACHE = None  # (path_str, mtime_ns, size, tuple_of_(name, frozenset))
+_SKILL_NAME_RE = re.compile(r'[A-Za-z0-9][A-Za-z0-9_.-]*')
 
 
 class RollbackError(ValueError):
@@ -41,12 +45,24 @@ class PreviewSuperseded(Exception):
 
 def curated_dependencies():
     """agent 已判定的依赖（用户不逐条确认）：只读取已确认依赖；正文猜测和否定建议不再参与。"""
-    if not DEPENDENCY_DECISIONS.is_file():
+    global _CURATED_CACHE
+    path = DEPENDENCY_DECISIONS
+    try:
+        st = path.stat()
+    except OSError:
         return {}, {}
-    data = json.loads(DEPENDENCY_DECISIONS.read_text())
+    sig = (os.fspath(path), st.st_mtime_ns, st.st_size)
+    with _CURATED_LOCK:
+        cached = _CURATED_CACHE
+        if cached is not None and cached[:3] == sig:
+            return {name: set(deps) for name, deps in cached[3]}, {}
+    data = json.loads(path.read_text())
     confirmed = {}
     for name, dependency in data.get('confirmed', []):
         confirmed.setdefault(name, set()).add(dependency)
+    frozen = tuple((name, frozenset(deps)) for name, deps in confirmed.items())
+    with _CURATED_LOCK:
+        _CURATED_CACHE = (*sig, frozen)
     return confirmed, {}
 
 
@@ -56,16 +72,33 @@ def load(home=None):
     if not path.is_file():
         raise ValueError('请先完成首次整理，再管理技能分配。')
     registry = json.loads(path.read_text())
-    catalog = profiles.by_id(home)
-    agents = [p['id'] for p in profiles.managed(home)]
-    readonly = profiles.readonly_roots(home)
+    all_profs = profiles.all_profiles(home)
+    catalog = {p['id']: p for p in all_profs}
+    agents_file = home / '.skill-pilot/agents.json'
+    agent_ids = profiles.state(home)['onboarded'] if agents_file.is_file() else [p['id'] for p in profiles.PROFILES]
+    if not set(agent_ids) <= catalog.keys():
+        raise ValueError('有 agent 的接入档案没有读懂，请先核对。')
+    builtin_ids = {p['id'] for p in profiles.PROFILES}
+    managed_profiles = ([p for p in profiles.PROFILES if p['id'] in agent_ids] +
+                        [catalog[a] for a in agent_ids if a not in builtin_ids])
+    agents = [p['id'] for p in managed_profiles]
+    readonly = ({r for p in all_profs for r, _ in p['readonly_roots']} |
+                {r for r, category in profiles.CATALOG['classified_roots'] if category != 'ignored'})
+    readonly_norm = tuple(profiles._norm_rel(r) for r in readonly)
+    readonly_prefixes = tuple(r if r.endswith('/') else r + '/' for r in readonly_norm)
+    readonly_exact = set(readonly_norm)
     for name, skill in registry['skills'].items():
-        if not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_.-]*', name):
+        if not _SKILL_NAME_RE.fullmatch(name):
             raise ValueError('登记表中的技能名称不正确。')
         for entry in skill.get('entries', []):
-            if not any(profiles.reads(catalog[agent], entry) for agent in agents):
+            if not any(profiles.reads(p, entry) for p in managed_profiles):
                 raise ValueError('登记表中有不属于已接入 agent 的技能入口。')
-            if '..' in Path(entry).parts or any(Path(entry).is_relative_to(r) for r in readonly):
+            has_parent_ref = ('..' in entry.split('/') if isinstance(entry, str) and '\\' not in entry
+                              else '..' in Path(entry).parts)
+            if has_parent_ref:
+                raise ValueError('登记表涉及只读目录，已停止操作。')
+            norm_entry = profiles._norm_rel(entry)
+            if norm_entry in readonly_exact or norm_entry.startswith(readonly_prefixes):
                 raise ValueError('登记表涉及只读目录，已停止操作。')
     confirmed, _ = curated_dependencies()
     known = registry['skills'].keys() | registry.get('external_skills', {}).keys()
@@ -91,25 +124,44 @@ def revision(home, agents):
     return hashlib.sha256(json.dumps(state, sort_keys=True).encode()).hexdigest()
 
 
-def external_skills(home, agents, registry=None):
+def _scan_managed_roots(home, agents, *, catalog=None, scanned_roots=None):
+    catalog = profiles.managed(home, agents) if catalog is None else catalog
+    roots = sorted({r for p in catalog for r in p['skill_roots']})
+    inventories = []
+    for root in roots:
+        recursive = bool(profiles.root_nested(root, catalog))
+        cache_key = (root, recursive)
+        if scanned_roots is not None and cache_key in scanned_roots:
+            inventory = scanned_roots[cache_key]
+        else:
+            inventory = scan_root(home / root, recursive,
+                                  excluded=profiles.exclusions(home / root, home), digest=False)
+            if scanned_roots is not None:
+                scanned_roots[cache_key] = inventory
+        if inventory['errors']:
+            raise ValueError('有技能目录没有完整读出，请刷新后再收编。')
+        inventories.append(inventory)
+    return catalog, inventories
+
+
+def external_skills(home, agents, registry=None, *, actual=None, scanned_roots=None):
     registry = load(home)[1] if registry is None else registry
     result = []
     catalog = profiles.managed(home, agents)
-    roots = sorted({r for p in catalog for r in p['skill_roots']})
-    visible = visibility(home)
-    for root in roots:
-        inventory = scan_root(home / root, profiles.root_nested(root, catalog), excluded=profiles.exclusions(home / root, home))
-        if inventory['errors']:
-            raise ValueError('有技能目录没有完整读出，请刷新后再收编。')
+    visible = visibility(home, catalog, digest=False, root_cache=scanned_roots) if actual is None else actual
+    _, inventories = _scan_managed_roots(home, agents, catalog=catalog, scanned_roots=scanned_roots)
+    store_root = (home / '.skill-pilot/store').resolve()
+    external_names = registry.get('external_skills', {})
+    for inventory in inventories:
         for skill in inventory['skills']:
-            path = Path(skill['path'])
-            if skill['name'] in registry.get('external_skills', {}):
+            if skill['name'] in external_names:
                 continue
+            path = Path(skill['path'])
             if not skill['valid'] or path.is_symlink() or not path.is_dir():
                 continue
-            if not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_.-]*', skill['name']):
+            if not _SKILL_NAME_RE.fullmatch(skill['name']):
                 raise ValueError('新装技能的名称不能安全用作文件夹名称，请先核对。')
-            if path.resolve().is_relative_to(home / '.skill-pilot/store'):
+            if Path(skill['resolved_path']).is_relative_to(store_root):
                 continue
             check_links(path, home)
             relative = path.relative_to(home).as_posix()
@@ -117,7 +169,8 @@ def external_skills(home, agents, registry=None):
             registered = skill['name'] in registry['skills']
             same = (normalization.tree(path) == normalization.tree(home / '.skill-pilot/store' / skill['name'])
                     if registered else None)
-            result.append({**skill, 'relative': relative, 'assigned_agents': readers,
+            digest_val = skill['digest'] if skill['digest'] is not None else content_digest(path)
+            result.append({**skill, 'digest': digest_val, 'relative': relative, 'assigned_agents': readers,
                            'registered': registered, 'same_content': same,
                            'manual_only_for': [p['id'] for p in catalog if profiles.reads(p, relative) and profiles.manual_only(skill, p)]})
     return result
@@ -135,57 +188,62 @@ def listing_tokens(name, info):
 def table(home=None):
     home, registry, agents = load(home)
     catalog = profiles.by_id(home)
-    cells = cell_notes(registry, home)
-    active = effective_assignments(registry, home)
-    for name, skill in registry['skills'].items():
-        for agent in set(skill['assigned_agents']) - set(active[name]):
-            cells[name][agent] = catalog[agent]['name'] + ' 中已由你停用，原设置保持不变'
-    # 看板上的中文名和分组只用于显示；没写的技能显示原名。
-    groups = labels.read(home)
-    display = {name: label for group in groups for name, label in group['skills'].items()}
-    user_tags = tags.read(home)
-    blank = {'title': '', 'summary': '', 'description': ''}
-    rows = []
-    for name, skill in sorted(registry['skills'].items()):
-        path = home / '.skill-pilot/store' / name
-        info = metadata((path / 'SKILL.md').read_text()) if (path / 'SKILL.md').is_file() else {}
-        label = display.get(name, blank)
-        try:
-            source = normalize(skill['source'])
-        except ValueError:
-            source = {'kind': 'skip', 'label': '没查清楚'}
-        rows.append({'name': name, 'title': label['title'], 'summary': label['summary'], 'description': info.get('description', ''),
-                     'description_zh': label['description'], 'tags': user_tags.get(name, []),
-                     'description_tokens': listing_tokens(name, info), 'source': skill['source'],
-                     'source_label': source['label'], 'source_kind': source['kind'],
-                     'assigned_agents': active[name], 'requires': skill.get('requires', []),
-                     'withdrawn': bool(skill.get('withdrawn')), 'withdrawn_at': skill.get('withdrawn_at'),
-                     'previous_agents': [a for a in skill.get('withdrawn_agents', []) if a in agents],
-                     'update_watch': skill.get('update_watch') or 'all',
-                     'local_modified': normalization.tree(path) != normalization.tree(home / '.skill-pilot/bases' / name),
-                     'cell_notes': cells[name]})
-    actual = visibility(home, profiles.managed(home, agents))
-    from .external import rows as external_rows
-    for row in external_rows(home, registry, agents, actual):
-        label = display.get(row['name'], blank)
-        rows.append({**row, 'title': label['title'], 'summary': label['summary'],
-                     'description_zh': label['description'], 'tags': user_tags.get(row['name'], [])})
-    external = external_skills(home, agents, registry)
-    return {'home': str(home), 'revision': revision(home, agents), 'write_allowed': write_allowed(home), 'skills': rows,
-            'actual_assignments': {s['name']: [a for a in agents if s['name'] in actual[a]['available']] for s in rows},
-            'agents': [{'id': a, 'name': catalog[a]['name'],
-                        'activation': profiles.activation_note(catalog[a]),
-                        'activation_mode': catalog[a]['activation'],
-                        'activation_text': profiles.activation_text(catalog[a]),
-                        'count': sum(a in s['assigned_agents'] for s in rows),
-                        'description_tokens': sum(s['description_tokens'] for s in rows if a in s['assigned_agents'])}
-                       for a in agents], 'notes': notes(home, agents),
-            'new_skills': [s for s in external if not s['registered']],
-            'changed_skills': [s for s in external if s['registered']],
-            'groups': [{'name': group['name'], 'skills': [n for n in group['skills'] if n in {s['name'] for s in rows}]}
-                       for group in groups if any(n in {s['name'] for s in rows} for n in group['skills'])],
-            'labels_pending': sum(labels.needs_work(display.get(row['name'])) for row in rows if not row.get('read_only')),
-            'llm_configured': bool(labels.settings(home).get('api_key'))}
+    managed = [catalog[a] for a in agents]
+    with reuse_directory_lookups():
+        cells = cell_notes(registry, home, agents)
+        active = effective_assignments(registry, home, catalog=catalog)
+        for name, skill in registry['skills'].items():
+            for agent in set(skill['assigned_agents']) - set(active[name]):
+                cells[name][agent] = catalog[agent]['name'] + ' 中已由你停用，原设置保持不变'
+        # 看板上的中文名和分组只用于显示；没写的技能显示原名。
+        groups = labels.read(home)
+        display = {name: label for group in groups for name, label in group['skills'].items()}
+        user_tags = tags.read(home)
+        blank = {'title': '', 'summary': '', 'description': ''}
+        rows = []
+        for name, skill in sorted(registry['skills'].items()):
+            path = home / '.skill-pilot/store' / name
+            manifest = path / 'SKILL.md'
+            info = metadata(manifest.read_text()) if manifest.is_file() else {}
+            label = display.get(name, blank)
+            try:
+                source = normalize(skill['source'])
+            except ValueError:
+                source = {'kind': 'skip', 'label': '没查清楚'}
+            rows.append({'name': name, 'title': label['title'], 'summary': label['summary'], 'description': info.get('description', ''),
+                         'description_zh': label['description'], 'tags': user_tags.get(name, []),
+                         'description_tokens': listing_tokens(name, info), 'source': skill['source'],
+                         'source_label': source['label'], 'source_kind': source['kind'],
+                         'assigned_agents': active[name], 'requires': skill.get('requires', []),
+                         'withdrawn': bool(skill.get('withdrawn')), 'withdrawn_at': skill.get('withdrawn_at'),
+                         'previous_agents': [a for a in skill.get('withdrawn_agents', []) if a in agents],
+                         'update_watch': skill.get('update_watch') or 'all',
+                         'local_modified': normalization.tree(path) != normalization.tree(home / '.skill-pilot/bases' / name),
+                         'cell_notes': cells[name]})
+        scanned_roots = {}
+        actual = visibility(home, managed, digest=False, root_cache=scanned_roots)
+        from .external import rows as external_rows
+        for row in external_rows(home, registry, agents, actual, scanned_roots=scanned_roots):
+            label = display.get(row['name'], blank)
+            rows.append({**row, 'title': label['title'], 'summary': label['summary'],
+                         'description_zh': label['description'], 'tags': user_tags.get(row['name'], [])})
+        external = external_skills(home, agents, registry, actual=actual, scanned_roots=scanned_roots)
+        row_names = {s['name'] for s in rows}
+        return {'home': str(home), 'revision': revision(home, agents), 'write_allowed': write_allowed(home), 'skills': rows,
+                'actual_assignments': {s['name']: [a for a in agents if s['name'] in actual[a]['available']] for s in rows},
+                'agents': [{'id': a, 'name': catalog[a]['name'],
+                            'activation': profiles.activation_note(catalog[a]),
+                            'activation_mode': catalog[a]['activation'],
+                            'activation_text': profiles.activation_text(catalog[a]),
+                            'count': sum(a in s['assigned_agents'] for s in rows),
+                            'description_tokens': sum(s['description_tokens'] for s in rows if a in s['assigned_agents'])}
+                           for a in agents], 'notes': notes(home, agents),
+                'new_skills': [s for s in external if not s['registered']],
+                'changed_skills': [s for s in external if s['registered']],
+                'groups': [{'name': group['name'], 'skills': [n for n in group['skills'] if n in row_names]}
+                           for group in groups if any(n in row_names for n in group['skills'])],
+                'labels_pending': sum(labels.needs_work(display.get(row['name'])) for row in rows if not row.get('read_only')),
+                'llm_configured': bool(labels.settings(home).get('api_key'))}
 
 
 def history(home=None):
@@ -269,7 +327,7 @@ def assignment_plan(registry, agents, changes, home=None):
     result = copy.deepcopy(registry)
     external = external_disable_rules(registry, home)
     def require_enabled(name, agent):
-        if externally_disabled(name, result['skills'][name], agent, home, external, planned=True):
+        if externally_disabled(name, result['skills'][name], agent, home, external, planned=True, catalog=catalog):
             raise ValueError(f'{catalog[agent]["name"]} 的独立停用设置中，「{name}」已由你停用，原设置已保留。请先在该助手中启用它，或取消给该助手安装。')
     explicit_removals, changed, reasons, auto_added = set(), set(), [], []
     for change in changes:
@@ -286,12 +344,16 @@ def assignment_plan(registry, agents, changes, home=None):
             assigned.discard(agent)
             explicit_removals.add((name, agent))
         result['skills'][name]['assigned_agents'] = sorted(assigned)
+    ext_visibility = None
     def include(name, agent, visiting):
+        nonlocal ext_visibility
         if name in visiting:
             return
         for dependency in result['skills'][name].get('requires', []):
             if dependency in result.get('external_skills', {}):
-                if dependency not in visibility(home, managed)[agent]['available']:
+                if ext_visibility is None:
+                    ext_visibility = visibility(home, managed, digest=False)
+                if dependency not in ext_visibility[agent]['available']:
                     raise ValueError(f'{name} 需要的 {dependency} 由外部工具维护，请先在 {catalog[agent]["name"]} 中启用它。')
                 continue
             if dependency not in result['skills']:
@@ -337,25 +399,26 @@ def _stop_if_superseded(cancelled):
         raise PreviewSuperseded()
 
 
-def _assignment_skill_entries(home, agents):
+def _assignment_skill_entries(home, agents, *, catalog=None, scanned_roots=None):
     """Separate independent copies from live entries pointing at the store."""
-    catalog = profiles.managed(home, agents)
+    _, inventories = _scan_managed_roots(home, agents, catalog=catalog, scanned_roots=scanned_roots)
+    store_root = (home / '.skill-pilot/store').resolve()
     entries, links = {}, {}
-    for root in sorted({r for p in catalog for r in p['skill_roots']}):
-        inventory = scan_root(home / root, profiles.root_nested(root, catalog),
-                              excluded=profiles.exclusions(home / root, home), digest=False)
-        if inventory['errors']:
-            raise ValueError('有技能目录没有完整读出，请刷新后再收编。')
+    for inventory in inventories:
         for skill in inventory['skills']:
-            path = Path(skill['path'])
-            if (skill['valid'] and path.is_symlink() and
-                    path.resolve() == (home / '.skill-pilot/store' / skill['name']).resolve()):
-                links.setdefault(skill['name'], set()).add(path.relative_to(home).as_posix())
-            if not skill['valid'] or path.is_symlink() or not path.is_dir():
+            if not skill['valid']:
                 continue
-            if not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_.-]*', skill['name']):
+            path = Path(skill['path'])
+            resolved = Path(skill['resolved_path'])
+            is_link = skill['kind'] == 'link'
+            if is_link and resolved == store_root / skill['name']:
+                links.setdefault(skill['name'], set()).add(path.relative_to(home).as_posix())
+                continue
+            if is_link or not path.is_dir():
+                continue
+            if not _SKILL_NAME_RE.fullmatch(skill['name']):
                 raise ValueError('新装技能的名称不能安全用作文件夹名称，请先核对。')
-            if path.resolve().is_relative_to(home / '.skill-pilot/store'):
+            if resolved.is_relative_to(store_root):
                 continue
             entries.setdefault(skill['name'], set()).add(path.relative_to(home).as_posix())
     return entries, links
@@ -389,7 +452,9 @@ def _recheck_assignment_body(changes, home, registry, agents, cancelled):
     _stop_if_superseded(cancelled)
     start = revision(home, agents)
     _stop_if_superseded(cancelled)
-    actual = visibility(home, profiles.managed(home, agents))
+    catalog = profiles.managed(home, agents)
+    scanned_roots = {}
+    actual = visibility(home, catalog, digest=False, root_cache=scanned_roots)
     before = {a: actual[a]['available'] for a in agents}
     live = copy.deepcopy(registry)
     for name, skill in live['skills'].items():
@@ -419,8 +484,7 @@ def _recheck_assignment_body(changes, home, registry, agents, cancelled):
         plan = assignment_plan(live, agents, [], home)
     _stop_if_superseded(cancelled)
     # Any external replacement of a selected entry needs a source decision.
-    foreign, live_entries = _assignment_skill_entries(home, agents)
-    catalog = profiles.managed(home, agents)
+    foreign, live_entries = _assignment_skill_entries(home, agents, catalog=catalog, scanned_roots=scanned_roots)
     placements, preserved = {}, {}
     for name in plan['changed']:
         target = home / '.skill-pilot/store' / name
@@ -490,16 +554,17 @@ def _recheck_assignment_body(changes, home, registry, agents, cancelled):
     return result, plan, before
 
 
-def _snapshot(home, agents, checked, extra_paths=None, preserve_paths=None):
+def _snapshot(home, agents, checked, extra_paths=None, preserve_paths=None, *, registry=None, plan_id=None):
     roots = sorted({r for p in profiles.managed(home, agents) for r in p['skill_roots']})
     protected = set(preserve_paths or [])
-    external = load(home)[1].get('external_skills', {})
+    external = (load(home)[1] if registry is None else registry).get('external_skills', {})
     if external:
         from .external import entries
         protected.update(Path(s['path']).relative_to(home).as_posix()
-                         for copies in entries(home, external).values() for s in copies)
+                         for copies in entries(home, external, digest=False).values() for s in copies)
     return backup(home, {'roots': roots + profiles.config_paths(home, agents) + ['.skill-pilot/logs'] + (extra_paths or []),
-                         'plan_id': revision(home, agents), 'before': visibility(home), 'protected': sorted(protected)}, checked, kind='operation')
+                         'plan_id': revision(home, agents) if plan_id is None else plan_id,
+                         'before': visibility(home), 'protected': sorted(protected)}, checked, kind='operation')
 
 
 def _discard_backup(directory, checked):
@@ -591,13 +656,18 @@ def _run(home, registry, agents, expected, message, mutation, undo_of=None, extr
     checked(home / '.skill-pilot')
     with transaction(home) as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
+        current_rev = None
         if callable(expected):
             registry = expected()
-        elif revision(home, agents) != expected:
-            raise ValueError('目录内容已经变了，请刷新后重新核对。')
+        else:
+            current_rev = revision(home, agents)
+            if current_rev != expected:
+                raise ValueError('目录内容已经变了，请刷新后重新核对。')
+        previous_disk = json.loads((home / '.skill-pilot/registry.json').read_text())
         # Selected writes still use guard/check_links. Unrelated app-owned
         # entries are excluded from the backup and preserved on rollback.
-        snapshot = _snapshot(home, agents, checked, extra_paths, preserve_paths)
+        snapshot = _snapshot(home, agents, checked, extra_paths, preserve_paths,
+                             registry=previous_disk, plan_id=current_rev)
         try:
             names, content, result = mutation(registry, checked)
             agents = [p['id'] for p in profiles.managed(home)]
@@ -618,11 +688,8 @@ def _run(home, registry, agents, expected, message, mutation, undo_of=None, extr
                 checked(home / '.skill-pilot/registry.json').write_bytes(original_registry)
             commit = result.pop('_commit', None) or _commit(home, registry, names, content, message)
             agents_changed = result.pop('_agents_changed', False)
-            import tarfile
-            with tarfile.open(home / '.skill-pilot/backups' / snapshot['backup_id'] / 'files.tar') as archive:
-                previous = json.load(archive.extractfile('.skill-pilot/registry.json'))
             involved = sorted({a for n in names for a in registry['skills'].get(n, {}).get('assigned_agents', [])} |
-                              {a for n in names for a in previous['skills'].get(n, {}).get('assigned_agents', [])})
+                              {a for n in names for a in previous_disk['skills'].get(n, {}).get('assigned_agents', [])})
             if agents_changed:
                 involved = sorted(set(involved) | set(result.get('agents', [])) |
                                   ({result['agent']} if result.get('agent') else set()))
@@ -719,6 +786,7 @@ def decide_dependencies(decisions, expected=None, home=None):
     home, registry, agents = load(home)
     guard(home / '.skill-pilot', home)
     names, changes = set(), []
+    actual_ext = None
     for d in decisions:
         name, dependency = d['skill'], d['requires']
         if name not in registry['skills'] or dependency not in registry['skills'].keys() | registry.get('external_skills', {}).keys() or name == dependency or type(d['confirmed']) is not bool:
@@ -729,8 +797,9 @@ def decide_dependencies(decisions, expected=None, home=None):
         (requires.add if d['confirmed'] else requires.discard)(dependency)
         skill['requires'] = sorted(requires)
         if d['confirmed'] and dependency in registry.get('external_skills', {}):
-            actual = visibility(home)
-            if any(dependency not in actual[a]['available'] for a in skill['assigned_agents']):
+            if actual_ext is None:
+                actual_ext = visibility(home, digest=False)
+            if any(dependency not in actual_ext[a]['available'] for a in skill['assigned_agents']):
                 raise ValueError('所需技能由外部工具维护，请先在使用它的 Agent 中启用。')
         elif d['confirmed']:
             changes += [{'skill': dependency, 'agent': a, 'enabled': True} for a in skill['assigned_agents']]

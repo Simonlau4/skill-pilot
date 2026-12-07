@@ -47,6 +47,17 @@ class AttachmentTooLargeError(AttachmentError):
     """Size limit violation for optional feedback screenshots."""
 
 
+_IMG_CORRUPT = '图片内容已损坏，请重新截图或选择有效图片。'
+_IMG_INCOMPLETE = '图片内容不完整，请重新截图或选择有效图片。'
+_IMG_UNSUPPORTED = '图片格式不受支持或已损坏，请重新截图后再试。'
+_IMG_ABNORMAL = '图片内容异常，请重新截图或选择有效图片。'
+
+
+def _require_image(condition, message=_IMG_CORRUPT):
+    if not condition:
+        raise AttachmentError(message)
+
+
 def format_size(size):
     size = max(0, int(size))
     if size < 1024:
@@ -73,202 +84,148 @@ def detect_image(raw):
 
 
 def _sanitize_png(raw):
-    if len(raw) < 33 or raw[:8] != b'\x89PNG\r\n\x1a\n':
-        raise AttachmentError('图片内容不完整，请重新截图或选择有效图片。')
+    _require_image(len(raw) >= 33 and raw[:8] == b'\x89PNG\r\n\x1a\n', _IMG_INCOMPLETE)
     pos, kept, idat_parts = 8, [], []
     ihdr = None
     plte_entries = 0
-    has_trns = False
-    has_srgb = False
-    seen_idat = False
-    ended_idat = False
-    has_iend = False
+    has_trns = has_srgb = seen_idat = ended_idat = has_iend = False
     while pos < len(raw):
-        if pos + 12 > len(raw):
-            raise AttachmentError('图片内容不完整，请重新截图或选择有效图片。')
+        _require_image(pos + 12 <= len(raw), _IMG_INCOMPLETE)
         length = struct.unpack('>I', raw[pos:pos + 4])[0]
         kind = raw[pos + 4:pos + 8]
-        if not all(65 <= b <= 90 or 97 <= b <= 122 for b in kind):
-            raise AttachmentError('图片内容已损坏，请重新截图或选择有效图片。')
+        _require_image(all(65 <= b <= 90 or 97 <= b <= 122 for b in kind))
         end = pos + 12 + length
-        if end > len(raw):
-            raise AttachmentError('图片内容不完整，请重新截图或选择有效图片。')
+        _require_image(end <= len(raw), _IMG_INCOMPLETE)
         data = raw[pos + 8:pos + 8 + length]
         crc = struct.unpack('>I', raw[pos + 8 + length:end])[0]
-        if (zlib.crc32(kind + data) & 0xffffffff) != crc:
-            raise AttachmentError('图片内容已损坏，请重新截图或选择有效图片。')
+        _require_image((zlib.crc32(kind + data) & 0xffffffff) == crc)
         if ihdr is None:
-            if kind != b'IHDR' or length != 13:
-                raise AttachmentError('图片内容已损坏，请重新截图或选择有效图片。')
+            _require_image(kind == b'IHDR' and length == 13)
             width, height, depth, color, comp, filt, interlace = struct.unpack('>IIBBBBB', data)
             _check_dimensions(width, height)
-            if color not in PNG_DEPTHS or depth not in PNG_DEPTHS[color] or comp != 0 or filt != 0 or interlace not in (0, 1):
-                raise AttachmentError('图片格式不受支持或已损坏，请重新截图后再试。')
+            _require_image(color in PNG_DEPTHS and depth in PNG_DEPTHS[color] and comp == 0 and filt == 0 and interlace in (0, 1), _IMG_UNSUPPORTED)
             ihdr = (width, height, depth, color, interlace)
-        elif kind == b'IHDR':
-            raise AttachmentError('图片内容已损坏，请重新截图或选择有效图片。')
+        else:
+            _require_image(kind != b'IHDR')
         if kind != b'IDAT' and seen_idat:
             ended_idat = True
         if kind == b'PLTE':
-            if seen_idat or plte_entries or ihdr[3] in {0, 4} or length == 0 or length % 3 != 0 or length > 768:
-                raise AttachmentError('图片内容已损坏，请重新截图或选择有效图片。')
+            _require_image(not seen_idat and not plte_entries and ihdr[3] not in {0, 4} and 0 < length <= 768 and length % 3 == 0)
             plte_entries = length // 3
         elif kind == b'tRNS':
-            if seen_idat or has_trns or ihdr[3] in {4, 6}:
-                raise AttachmentError('图片内容已损坏，请重新截图或选择有效图片。')
-            if (ihdr[3] == 0 and length != 2) or (ihdr[3] == 2 and length != 6) or (
-                    ihdr[3] == 3 and (not plte_entries or not 1 <= length <= plte_entries)):
-                raise AttachmentError('图片内容已损坏，请重新截图或选择有效图片。')
+            _require_image(not seen_idat and not has_trns and ihdr[3] not in {4, 6})
+            _require_image(not ((ihdr[3] == 0 and length != 2) or (ihdr[3] == 2 and length != 6) or (
+                ihdr[3] == 3 and (not plte_entries or not 1 <= length <= plte_entries))))
             has_trns = True
         elif kind == b'sRGB':
-            if seen_idat or plte_entries or has_srgb or length != 1 or data[0] > 3:
-                raise AttachmentError('图片内容已损坏，请重新截图或选择有效图片。')
+            _require_image(not seen_idat and not plte_entries and not has_srgb and length == 1 and data[0] <= 3)
             has_srgb = True
         elif kind == b'IDAT':
-            if ended_idat:
-                raise AttachmentError('图片内容已损坏，请重新截图或选择有效图片。')
+            _require_image(not ended_idat)
             seen_idat = True
             idat_parts.append(data)
         elif kind == b'IEND':
-            if length != 0 or end != len(raw):
-                raise AttachmentError('图片内容异常，请重新截图或选择有效图片。')
+            _require_image(length == 0 and end == len(raw), _IMG_ABNORMAL)
             kept.append(raw[pos:end])
             has_iend = True
             break
         elif kind != b'IHDR' and (kind[0] & 0x20) == 0:
-            raise AttachmentError('图片格式不受支持或已损坏，请重新截图后再试。')
+            raise AttachmentError(_IMG_UNSUPPORTED)
         if kind in PNG_KEEP_CHUNKS:
             kept.append(raw[pos:end])
         pos = end
-    if ihdr is None or not has_iend or not idat_parts or (ihdr[3] == 3 and not plte_entries):
-        raise AttachmentError('图片内容不完整，请重新截图或选择有效图片。')
+    _require_image(ihdr is not None and has_iend and bool(idat_parts) and not (ihdr[3] == 3 and not plte_entries), _IMG_INCOMPLETE)
     width, height, depth, color, interlace = ihdr
     bpp = PNG_CHANNELS[color] * depth
-    passes = []
-    if interlace == 0:
-        stride = 1 + (width * bpp + 7) // 8
-        passes.append((height, stride))
-    else:
-        for x0, y0, dx, dy in ((0, 0, 8, 8), (4, 0, 8, 8), (0, 4, 4, 8), (2, 0, 4, 4), (0, 2, 2, 4), (1, 0, 2, 2), (0, 1, 1, 2)):
-            pw = (width - x0 + dx - 1) // dx if width > x0 else 0
-            ph = (height - y0 + dy - 1) // dy if height > y0 else 0
-            if pw and ph:
-                passes.append((ph, 1 + (pw * bpp + 7) // 8))
+    passes = [(height, 1 + (width * bpp + 7) // 8)] if interlace == 0 else [
+        (ph, 1 + (pw * bpp + 7) // 8)
+        for x0, y0, dx, dy in ((0, 0, 8, 8), (4, 0, 8, 8), (0, 4, 4, 8), (2, 0, 4, 4), (0, 2, 2, 4), (1, 0, 2, 2), (0, 1, 1, 2))
+        if (pw := (width - x0 + dx - 1) // dx if width > x0 else 0) and (ph := (height - y0 + dy - 1) // dy if height > y0 else 0)
+    ]
     expected = sum(ph * stride for ph, stride in passes)
-    if expected <= 0 or expected > MAX_PNG_DECOMPRESSED_BYTES:
-        raise AttachmentError('图片分辨率或内容超出支持范围，请裁剪或缩小后再试。')
+    _require_image(0 < expected <= MAX_PNG_DECOMPRESSED_BYTES, '图片分辨率或内容超出支持范围，请裁剪或缩小后再试。')
     try:
         decompressor = zlib.decompressobj()
         # Strict upper bound: never call unbounded flush() on untrusted IDAT streams.
         unpacked = decompressor.decompress(b''.join(idat_parts), expected + 1)
     except zlib.error:
-        raise AttachmentError('图片内容已损坏，请重新截图或选择有效图片。') from None
-    if len(unpacked) != expected or not decompressor.eof or decompressor.unconsumed_tail or decompressor.unused_data:
-        raise AttachmentError('图片内容已损坏，请重新截图或选择有效图片。')
+        raise AttachmentError(_IMG_CORRUPT) from None
+    _require_image(len(unpacked) == expected and decompressor.eof and not decompressor.unconsumed_tail and not decompressor.unused_data)
     offset = 0
     for ph, stride in passes:
-        if any(b > 4 for b in unpacked[offset:offset + ph * stride:stride]):
-            raise AttachmentError('图片内容已损坏，请重新截图或选择有效图片。')
+        _require_image(not any(b > 4 for b in unpacked[offset:offset + ph * stride:stride]))
         offset += ph * stride
     return b'\x89PNG\r\n\x1a\n' + b''.join(kept)
 
 
 def _check_jpeg_dqt(seg_data):
-    pos = 0
-    table_ids = set()
-    if not seg_data:
-        raise AttachmentError('图片内容已损坏，请重新截图或选择有效图片。')
+    pos, table_ids = 0, set()
+    _require_image(bool(seg_data))
     while pos < len(seg_data):
-        info = seg_data[pos]
-        pq, tq = info >> 4, info & 0x0f
-        if pq not in (0, 1) or tq > 3:
-            raise AttachmentError('图片内容已损坏，请重新截图或选择有效图片。')
+        pq, tq = seg_data[pos] >> 4, seg_data[pos] & 0x0f
+        _require_image(pq in (0, 1) and tq <= 3)
         size = 1 + (64 if pq == 0 else 128)
-        if pos + size > len(seg_data):
-            raise AttachmentError('图片内容不完整，请重新截图或选择有效图片。')
+        _require_image(pos + size <= len(seg_data), _IMG_INCOMPLETE)
         table_ids.add(tq)
         pos += size
     return table_ids
 
 
 def _check_jpeg_dht(seg_data):
-    pos = 0
-    dc_ids, ac_ids = set(), set()
-    if not seg_data:
-        raise AttachmentError('图片内容已损坏，请重新截图或选择有效图片。')
+    pos, dc_ids, ac_ids = 0, set(), set()
+    _require_image(bool(seg_data))
     while pos < len(seg_data):
-        if pos + 17 > len(seg_data):
-            raise AttachmentError('图片内容不完整，请重新截图或选择有效图片。')
-        info = seg_data[pos]
-        tc, th = info >> 4, info & 0x0f
-        if tc not in (0, 1) or th > 3:
-            raise AttachmentError('图片内容已损坏，请重新截图或选择有效图片。')
+        _require_image(pos + 17 <= len(seg_data), _IMG_INCOMPLETE)
+        tc, th = seg_data[pos] >> 4, seg_data[pos] & 0x0f
+        _require_image(tc in (0, 1) and th <= 3)
         counts = seg_data[pos + 1:pos + 17]
         count = sum(counts)
         kraft = sum(c * (1 << (16 - i)) for i, c in enumerate(counts, 1))
-        if count > 256 or kraft >= (1 << 16) or pos + 17 + count > len(seg_data):
-            raise AttachmentError('图片内容已损坏，请重新截图或选择有效图片。')
+        _require_image(count <= 256 and kraft < (1 << 16) and pos + 17 + count <= len(seg_data))
         (dc_ids if tc == 0 else ac_ids).add(th)
         pos += 17 + count
     return dc_ids, ac_ids
 
 
 def _sanitize_jpeg(raw):
-    if len(raw) < 16 or raw[:2] != b'\xff\xd8':
-        raise AttachmentError('图片内容不完整，请重新截图或选择有效图片。')
-    out = [b'\xff\xd8']
-    pos = 2
-    sof = None
-    sof_marker = None
-    sof_components = {}
-    dqt_ids = set()
-    dc_dht_ids = set()
-    ac_dht_ids = set()
-    has_sos = False
-    has_eoi = False
+    _require_image(len(raw) >= 16 and raw[:2] == b'\xff\xd8', _IMG_INCOMPLETE)
+    out, pos = [b'\xff\xd8'], 2
+    sof = sof_marker = None
+    sof_components, dqt_ids, dc_dht_ids, ac_dht_ids = {}, set(), set(), set()
+    has_sos = has_eoi = False
     while pos < len(raw):
-        if raw[pos] != 0xff:
-            raise AttachmentError('图片内容已损坏，请重新截图或选择有效图片。')
+        _require_image(raw[pos] == 0xff)
         while pos < len(raw) and raw[pos] == 0xff:
             pos += 1
-        if pos >= len(raw):
-            raise AttachmentError('图片内容不完整，请重新截图或选择有效图片。')
+        _require_image(pos < len(raw), _IMG_INCOMPLETE)
         marker = raw[pos]
         pos += 1
-        if marker == 0x00:
-            raise AttachmentError('图片内容已损坏，请重新截图或选择有效图片。')
+        _require_image(marker != 0x00)
         if marker == 0xd9:
-            if pos != len(raw):
-                raise AttachmentError('图片内容异常，请重新截图或选择有效图片。')
+            _require_image(pos == len(raw), _IMG_ABNORMAL)
             out.append(b'\xff\xd9')
             has_eoi = True
             break
         if marker == 0x01 or 0xd0 <= marker <= 0xd7:
             out.append(bytes([0xff, marker]))
             continue
-        if pos + 2 > len(raw):
-            raise AttachmentError('图片内容不完整，请重新截图或选择有效图片。')
+        _require_image(pos + 2 <= len(raw), _IMG_INCOMPLETE)
         seg_len = struct.unpack('>H', raw[pos:pos + 2])[0]
-        if seg_len < 2 or pos + seg_len > len(raw):
-            raise AttachmentError('图片内容不完整，请重新截图或选择有效图片。')
+        _require_image(seg_len >= 2 and pos + seg_len <= len(raw), _IMG_INCOMPLETE)
         seg_data = raw[pos + 2:pos + seg_len]
         segment = bytes([0xff, marker]) + raw[pos:pos + seg_len]
         pos += seg_len
         if marker in JPEG_SOF_MARKERS:
-            if sof is not None or len(seg_data) < 6:
-                raise AttachmentError('图片内容已损坏，请重新截图或选择有效图片。')
+            _require_image(sof is None and len(seg_data) >= 6)
             precision, height, width, components = struct.unpack('>BHHB', seg_data[:6])
             _check_dimensions(width, height)
-            if precision != 8 or components not in {1, 3, 4} or len(seg_data) != 6 + 3 * components:
-                raise AttachmentError('图片格式不受支持或已损坏，请重新截图后再试。')
+            _require_image(precision == 8 and components in {1, 3, 4} and len(seg_data) == 6 + 3 * components, _IMG_UNSUPPORTED)
             for idx in range(components):
                 comp_id, sampling, tq = seg_data[6 + 3 * idx:6 + 3 * idx + 3]
                 h_samp, v_samp = sampling >> 4, sampling & 0x0f
-                if not (1 <= h_samp <= 4 and 1 <= v_samp <= 4) or tq > 3 or comp_id in sof_components:
-                    raise AttachmentError('图片内容已损坏，请重新截图或选择有效图片。')
+                _require_image(1 <= h_samp <= 4 and 1 <= v_samp <= 4 and tq <= 3 and comp_id not in sof_components)
                 sof_components[comp_id] = tq
-            sof = (width, height, components)
-            sof_marker = marker
+            sof, sof_marker = (width, height, components), marker
             out.append(segment)
         elif marker == 0xdb:
             dqt_ids.update(_check_jpeg_dqt(seg_data))
@@ -279,8 +236,7 @@ def _sanitize_jpeg(raw):
             ac_dht_ids.update(ac_ids)
             out.append(segment)
         elif marker == 0xdd:
-            if len(seg_data) != 2:
-                raise AttachmentError('图片内容已损坏，请重新截图或选择有效图片。')
+            _require_image(len(seg_data) == 2)
             out.append(segment)
         elif marker == 0xe0:
             # Keep only a clean 14-byte JFIF header without embedded thumbnails.
@@ -293,65 +249,49 @@ def _sanitize_jpeg(raw):
             # Strip EXIF, XMP, IPTC, ICC profiles and comments.
             continue
         elif marker == 0xda:
-            if sof is None or not dqt_ids or not (dc_dht_ids or ac_dht_ids) or len(seg_data) < 4:
-                raise AttachmentError('图片内容已损坏，请重新截图或选择有效图片。')
+            _require_image(sof is not None and bool(dqt_ids) and bool(dc_dht_ids or ac_dht_ids) and len(seg_data) >= 4)
             ns = seg_data[0]
-            if not 1 <= ns <= sof[2] or len(seg_data) != 1 + 2 * ns + 3:
-                raise AttachmentError('图片内容已损坏，请重新截图或选择有效图片。')
+            _require_image(1 <= ns <= sof[2] and len(seg_data) == 1 + 2 * ns + 3)
             ss, se, ah_al = seg_data[1 + 2 * ns:1 + 2 * ns + 3]
             ah, al = ah_al >> 4, ah_al & 0x0f
             if sof_marker in {0xc0, 0xc1}:
-                if ss != 0 or se != 63 or ah != 0 or al != 0:
-                    raise AttachmentError('图片内容已损坏，请重新截图或选择有效图片。')
+                _require_image(ss == 0 and se == 63 and ah == 0 and al == 0)
             else:
-                if ss > se or se > 63 or ah > 13 or al > 13 or (ss == 0 and se != 0) or (ss > 0 and ns != 1):
-                    raise AttachmentError('图片内容已损坏，请重新截图或选择有效图片。')
+                _require_image(not (ss > se or se > 63 or ah > 13 or al > 13 or (ss == 0 and se != 0) or (ss > 0 and ns != 1)))
             seen_cs = set()
             for idx in range(ns):
-                cs = seg_data[1 + 2 * idx]
-                td_ta = seg_data[2 + 2 * idx]
+                cs, td_ta = seg_data[1 + 2 * idx], seg_data[2 + 2 * idx]
                 td, ta = td_ta >> 4, td_ta & 0x0f
-                if cs not in sof_components or cs in seen_cs or sof_components[cs] not in dqt_ids or td > 3 or ta > 3:
-                    raise AttachmentError('图片内容已损坏，请重新截图或选择有效图片。')
+                _require_image(cs in sof_components and cs not in seen_cs and sof_components[cs] in dqt_ids and td <= 3 and ta <= 3)
                 if sof_marker in {0xc0, 0xc1}:
-                    if td not in dc_dht_ids or ta not in ac_dht_ids:
-                        raise AttachmentError('图片内容已损坏，请重新截图或选择有效图片。')
+                    _require_image(td in dc_dht_ids and ta in ac_dht_ids)
                 else:
-                    if ss == 0 and ah == 0 and td not in dc_dht_ids:
-                        raise AttachmentError('图片内容已损坏，请重新截图或选择有效图片。')
-                    if se > 0 and ta not in ac_dht_ids:
-                        raise AttachmentError('图片内容已损坏，请重新截图或选择有效图片。')
+                    _require_image(not (ss == 0 and ah == 0 and td not in dc_dht_ids))
+                    _require_image(not (se > 0 and ta not in ac_dht_ids))
                 seen_cs.add(cs)
             has_sos = True
             out.append(segment)
-            scan_start = pos
-            found_next = False
+            scan_start, found_next = pos, False
             while pos < len(raw):
                 ff = raw.find(b'\xff', pos)
-                if ff == -1:
-                    raise AttachmentError('图片内容不完整，请重新截图或选择有效图片。')
+                _require_image(ff != -1, _IMG_INCOMPLETE)
                 next_pos = ff + 1
                 while next_pos < len(raw) and raw[next_pos] == 0xff:
                     next_pos += 1
-                if next_pos >= len(raw):
-                    raise AttachmentError('图片内容不完整，请重新截图或选择有效图片。')
+                _require_image(next_pos < len(raw), _IMG_INCOMPLETE)
                 nxt = raw[next_pos]
                 if nxt == 0x00 or 0xd0 <= nxt <= 0xd7:
                     pos = next_pos + 1
                     continue
-                if ff <= scan_start:
-                    raise AttachmentError('图片内容不完整，请重新截图或选择有效图片。')
+                _require_image(ff > scan_start, _IMG_INCOMPLETE)
                 out.append(raw[scan_start:ff])
-                pos = ff
-                found_next = True
+                pos, found_next = ff, True
                 break
-            if not found_next:
-                raise AttachmentError('图片内容不完整，请重新截图或选择有效图片。')
+            _require_image(found_next, _IMG_INCOMPLETE)
         else:
             raise AttachmentError('图片格式不受支持或已损坏，请重新截图或转为 PNG 后再试。')
-    if (sof is None or not dqt_ids or not (dc_dht_ids or ac_dht_ids) or not has_sos or not has_eoi or
-            any(tq not in dqt_ids for tq in sof_components.values())):
-        raise AttachmentError('图片内容不完整，请重新截图或选择有效图片。')
+    _require_image(sof is not None and bool(dqt_ids) and bool(dc_dht_ids or ac_dht_ids) and has_sos and has_eoi and
+                   not any(tq not in dqt_ids for tq in sof_components.values()), _IMG_INCOMPLETE)
     return b''.join(out)
 
 
@@ -415,21 +355,13 @@ def parse_attachments(items):
 def summarize_attachments(attachments, row_id=''):
     if not attachments:
         return ''
-    if row_id:
-        lines = [f'已附 {len(attachments)} 张截图（留底编号 {row_id}，位于分享站 feedback-attachments/）：']
-        for index, item in enumerate(attachments, 1):
-            filename = item.get('file') or f"{item['sha256']}.{item['ext']}"
-            lines.append(
-                f"{index}. {filename}（{item['label']}，{format_size(item['size'])}，"
-                f"接口 /api/feedback/{row_id}/attachments/{item['sha256']}）"
-            )
-    else:
-        lines = [f'已附 {len(attachments)} 张截图（已清除隐藏的拍摄和文件信息，不含本机路径）：']
-        for index, item in enumerate(attachments, 1):
-            filename = item.get('file') or f"{item['sha256']}.{item['ext']}"
-            lines.append(
-                f"{index}. {filename}（{item['label']}，{format_size(item['size'])}）"
-            )
+    header = (f'已附 {len(attachments)} 张截图（留底编号 {row_id}，位于分享站 feedback-attachments/）：'
+              if row_id else f'已附 {len(attachments)} 张截图（已清除隐藏的拍摄和文件信息，不含本机路径）：')
+    lines = [header]
+    for index, item in enumerate(attachments, 1):
+        filename = item.get('file') or f"{item['sha256']}.{item['ext']}"
+        extra = f"，接口 /api/feedback/{row_id}/attachments/{item['sha256']}" if row_id else ''
+        lines.append(f"{index}. {filename}（{item['label']}，{format_size(item['size'])}{extra}）")
     return text('\n'.join(lines), LIMITS['attachments_summary'])
 
 
