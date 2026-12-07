@@ -16,7 +16,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from . import profiles
-from .scan import SKIP_CONTENT, cached_file_digest, content_digest, scan_root
+from .scan import SKIP_CONTENT, cached_file_digest, content_digest, entry_lstat, scan_root
 from .sync import reconcile, visibility
 
 PROJECT = Path(__file__).resolve().parents[1]
@@ -74,7 +74,7 @@ def physical_state(path, include_times=False):
             with os.scandir(path_str) as it:
                 children = sorted(it, key=lambda e: os.path.normcase(e.name))
             for child in children:
-                visit(child.path, relative + "/" + child.name, child.stat(follow_symlinks=False))
+                visit(child.path, relative + "/" + child.name, entry_lstat(child))
         else:
             rows.append((relative, "file", mode, cached_file_digest(path_str, info, 'sha256').hex()))
 
@@ -99,7 +99,7 @@ def git_tree(path):
         for child in it:
             if child.name in SKIP_CONTENT:
                 continue
-            st = child.stat(follow_symlinks=False)
+            st = entry_lstat(child)
             st_mode = st.st_mode
             if stat.S_ISLNK(st_mode):
                 mode, digest, suffix = "120000", git_object("blob", os.fsencode(readlink(Path(child.path)))), ""

@@ -19,6 +19,12 @@ _HASH_CACHE_LOCK = threading.Lock()
 _HASH_CACHE = {}
 _HASH_CACHE_MAX = 16384
 _RACY_NS = 2_000_000_000
+_IS_NT = os.name == 'nt'
+
+
+def entry_lstat(entry):
+    """Return lstat result for a DirEntry; bypass stale WIN32_FIND_DATA metadata on Windows."""
+    return os.lstat(entry.path) if _IS_NT else entry.stat(follow_symlinks=False)
 
 
 def _file_stat_sig(st):
@@ -34,7 +40,7 @@ def _is_cacheable_stat(st, now_ns):
 def cached_file_digest(path, st=None, algo='sha256'):
     """Return raw digest bytes for a regular file, reusing a stat-validated cache when safe."""
     path_str = os.fspath(path)
-    if st is None:
+    if st is None or (_IS_NT and st.st_ino == 0):
         st = os.stat(path_str)
     now_ns = time.time_ns()
     cacheable = _is_cacheable_stat(st, now_ns)
@@ -179,7 +185,7 @@ def content_digest(directory):
                     visit_dir(child_str, os.path.join(real_str, entry.name), child_rel, next_ancestors)
                 elif entry.is_file(follow_symlinks=False):
                     digest.update(("F\0" + child_rel + "\0").encode())
-                    digest.update(cached_file_digest(child_str, entry.stat(follow_symlinks=False), 'sha256'))
+                    digest.update(cached_file_digest(child_str, entry_lstat(entry), 'sha256'))
                 continue
             child_path = Path(child_str)
             child_real = str(child_path.resolve())

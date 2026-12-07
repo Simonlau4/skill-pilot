@@ -277,6 +277,103 @@ class CorePerfCacheTests(unittest.TestCase):
             expected.append(clean)
         self.assertEqual(actual, expected)
 
+    def test_windows_bypasses_direntry_stat_and_zero_ino_cache_sig(self):
+        folder = self._make_skill('win-skill', 'win-skill', extra={'references/doc.md': 'hello\n'})
+        sample = folder / 'references/doc.md'
+        baseline_ps = store.physical_state(folder, include_times=True)
+        baseline_gt = store.git_tree(folder)
+        baseline_cd = scan.content_digest(folder)
+        baseline_nt = normalization.tree(folder)
+
+        real_scandir = os.scandir
+
+        class _NoEntryStat:
+            def __init__(self, entry):
+                self._entry = entry
+                self.name = entry.name
+                self.path = entry.path
+
+            def is_symlink(self):
+                return self._entry.is_symlink()
+
+            def is_dir(self, *, follow_symlinks=True):
+                return self._entry.is_dir(follow_symlinks=follow_symlinks)
+
+            def is_file(self, *, follow_symlinks=True):
+                return self._entry.is_file(follow_symlinks=follow_symlinks)
+
+            def stat(self, *, follow_symlinks=True):
+                raise AssertionError('DirEntry.stat() must not be used on Windows')
+
+        class _WrappedScandir:
+            def __init__(self, path):
+                self._cm = real_scandir(path)
+
+            def __enter__(self):
+                self._it = self._cm.__enter__()
+                return (_NoEntryStat(e) for e in self._it)
+
+            def __exit__(self, *exc):
+                return self._cm.__exit__(*exc)
+
+        with patch.object(scan, '_IS_NT', True), patch.object(os, 'scandir', _WrappedScandir):
+            self.assertEqual(store.physical_state(folder, include_times=True), baseline_ps)
+            self.assertEqual(store.git_tree(folder), baseline_gt)
+            self.assertEqual(scan.content_digest(folder), baseline_cd)
+            self.assertEqual(normalization.tree(folder), baseline_nt)
+
+        # On Windows, a WIN32_FIND_DATA-like stat with st_ino == 0 and stale mtime must re-stat
+        # via os.stat() so cached_file_digest uses the real inode/mtime signature and shares cache
+        # entries with callers passing st=None.
+        real_st = os.stat(sample)
+        stale_win_st = os.stat_result((
+            real_st.st_mode, 0, 0, real_st.st_nlink, real_st.st_uid, real_st.st_gid,
+            real_st.st_size, 1, 1, 1,
+        ))
+        aged_now = max(real_st.st_mtime_ns, real_st.st_ctime_ns) + 10_000_000_000
+        sample_key = (os.fspath(sample), 'sha256')
+        with scan._HASH_CACHE_LOCK:
+            scan._HASH_CACHE.pop(sample_key, None)
+
+        reads = {'n': 0}
+        real_read_bytes = Path.read_bytes
+
+        def counting_read_bytes(candidate):
+            if os.fspath(candidate) == os.fspath(sample):
+                reads['n'] += 1
+            return real_read_bytes(candidate)
+
+        with (
+            patch.object(scan, '_IS_NT', True),
+            patch.object(scan.time, 'time_ns', return_value=aged_now),
+            patch.object(Path, 'read_bytes', counting_read_bytes),
+        ):
+            d_from_zero_ino = scan.cached_file_digest(sample, stale_win_st, 'sha256')
+            d_from_none = scan.cached_file_digest(sample, None, 'sha256')
+        self.assertEqual(d_from_zero_ino, d_from_none)
+        self.assertEqual(reads['n'], 1)
+        with scan._HASH_CACHE_LOCK:
+            cached_sig = scan._HASH_CACHE[sample_key][0]
+        self.assertEqual(cached_sig, scan._file_stat_sig(real_st))
+        self.assertNotEqual(cached_sig[0], 0)
+
+        # On POSIX, entry_lstat uses DirEntry.stat(follow_symlinks=False) directly.
+        calls = []
+
+        class _PosixEntry:
+            path = os.fspath(sample)
+
+            def stat(self, *, follow_symlinks=True):
+                calls.append(follow_symlinks)
+                return real_st
+
+        with (
+            patch.object(scan, '_IS_NT', False),
+            patch.object(os, 'lstat', side_effect=AssertionError('os.lstat should not run on POSIX')),
+        ):
+            self.assertIs(scan.entry_lstat(_PosixEntry()), real_st)
+        self.assertEqual(calls, [False])
+
 
 if __name__ == '__main__':
     unittest.main()

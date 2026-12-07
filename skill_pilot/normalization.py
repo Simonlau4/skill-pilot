@@ -5,7 +5,7 @@ import re
 import stat
 from pathlib import Path
 
-from .scan import SKIP_CONTENT, cached_file_digest
+from .scan import SKIP_CONTENT, cached_file_digest, entry_lstat
 
 _SKILL_REF_RE = re.compile(r'(?:[A-Za-z0-9_.-]+/)+SKILL\.md|(?<![A-Za-z0-9_.-])SKILL\.md')
 
@@ -24,7 +24,7 @@ def _fast_plain_tree(folder_str, depth, git_object):
                 continue
             if depth > 0 and (name == 'SKILL.md' or name == 'SKILL.example.md'):
                 raise _NeedsNormalize()
-            st = child.stat(follow_symlinks=False)
+            st = entry_lstat(child)
             st_mode = st.st_mode
             if stat.S_ISLNK(st_mode):
                 mode, digest, suffix = '120000', git_object('blob', os.fsencode(readlink(Path(child.path)))), ''
