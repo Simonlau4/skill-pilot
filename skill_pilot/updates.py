@@ -56,7 +56,8 @@ def comparison(left, right):
             'changed_files': changed, 'script_files': scripts, 'risk_hits': risks, 'comparison': '\n'.join(details)}
 
 
-REPOSITORY_TIMEOUT = 60
+REPOSITORY_TIMEOUT = 120
+DOWNLOAD_TIMEOUT = 180
 
 
 def skill_state(home, name, skill):
@@ -171,7 +172,7 @@ def _fetch_update(row, home, temporary, reader=None, team_config=None):
         return {'_upstream_path': str(incoming), 'tree_sha': digest,
                 'normalized_tree_sha': digest, 'normalization': processing}
     if reader is None:
-        reader = Reader(temporary, time.monotonic() + REPOSITORY_TIMEOUT)
+        reader = Reader(temporary, time.monotonic() + DOWNLOAD_TIMEOUT)
     return reader.current(source, row['commit'], row['tree_sha'])
 
 

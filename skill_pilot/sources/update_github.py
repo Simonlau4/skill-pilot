@@ -1,19 +1,32 @@
 from ..platform_support import rmtree, create_links
 """Pinned upstream trees and full-directory historical baseline calibration."""
 import difflib
+import functools
 import hashlib
 import json
 import os
+import re
 import subprocess
 import time
 import urllib.parse
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
 from . import github
 from ..scan import SKIP_CONTENT
 from ..store import git_tree
 from .. import normalization
 from ..normalization import files
+
+
+@functools.lru_cache(maxsize=1)
+def _supports_partial_fetch():
+    try:
+        result = subprocess.run(['git', '--version'], capture_output=True, text=True, timeout=5,
+                                creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+    match = re.search(r'(\d+)\.(\d+)', result.stdout)
+    return bool(match and (int(match[1]), int(match[2])) >= (2, 29))
 
 
 class Reader:
@@ -23,17 +36,25 @@ class Reader:
         self.deadline = deadline
         self.repos = {}
         self.repo_errors = {}
+        self.partial_repos = set()
+        self.fetched_blobs = {}
         self.api_calls = 0
         self.last_request = 0
 
-    def remaining(self, maximum=120):
+    def remaining(self, maximum=180):
         left = maximum if self.deadline is None else min(maximum, self.deadline - time.monotonic())
         if left <= 0:
             raise ValueError('这个仓库检查超时，可以稍后重试。') from TimeoutError('仓库检查超过允许时间。')
         return left
 
-    def git(self, directory, *args):
-        return github.git(directory, *args, timeout=self.remaining())
+    def git(self, directory, *args, input=None):
+        return github.git(directory, *args, timeout=self.remaining(), input=input)
+
+    @staticmethod
+    def _use_partial(source):
+        return (not source['repository'].startswith('file:///') and
+                PurePosixPath(source.get('path') or '.').as_posix() != '.' and
+                _supports_partial_fetch())
 
     def latest(self, source):
         if source['repository'].startswith('file:///'):
@@ -87,7 +108,11 @@ class Reader:
             checkout.mkdir()
             self.git(checkout, 'init', '-q')
             self.git(checkout, 'remote', 'add', 'origin', repo if local else 'https://github.com/' + repo + '.git')
-            self.git(checkout, 'fetch', '--depth', '1', 'origin', commit)
+            partial = self._use_partial(source)
+            fetch = ['fetch', '--depth', '1', *(['--filter=blob:none'] if partial else []), 'origin', commit]
+            self.git(checkout, *fetch)
+            if partial:
+                self.partial_repos.add(checkout)
         self.repos[key] = checkout, commit
         return checkout, commit
 
@@ -104,6 +129,19 @@ class Reader:
             if tree is None:
                 raise ValueError('上游已没有这个技能文件夹，请先核对来源。')
         return tree
+
+    def _fetch_blobs(self, checkout, entries):
+        key = Path(checkout)
+        if key not in self.partial_repos:
+            return
+        fetched = self.fetched_blobs.setdefault(key, set())
+        missing = sorted({sha for _, sha, _ in entries} - fetched)
+        if not missing:
+            return
+        # Send raw LF bytes so Windows text mode never injects CRLF into refspecs.
+        self.git(checkout, 'fetch', '--no-tags', '--stdin', 'origin',
+                 input=''.join(sha + '\n' for sha in missing).encode('ascii'))
+        fetched.update(missing)
 
     def snapshot(self, checkout, tree):
         self.remaining()
@@ -123,6 +161,7 @@ class Reader:
             if kind != 'blob':
                 raise ValueError('这个技能包含外部仓库，无法完整读取。')
             entries.append((mode, sha, name))
+        self._fetch_blobs(checkout, entries)
         # Batch blob reads preserve binary contents and avoid one process per file.
         env = {k: v for k, v in os.environ.items() if not k.startswith('GIT_')}
         env.update(GIT_CONFIG_NOSYSTEM='1', GIT_CONFIG_GLOBAL=os.devnull, GIT_TERMINAL_PROMPT='0')
@@ -194,7 +233,9 @@ class Reader:
         best, baseline, seen = -1, None, set()
         for commit in [latest] + commits:
             if not source['repository'].startswith('file:///') and commit != latest:
-                self.git(checkout, 'fetch', '--depth', '1', 'origin', commit)
+                fetch = ['fetch', '--depth', '1',
+                         *(['--filter=blob:none'] if Path(checkout) in self.partial_repos else []), 'origin', commit]
+                self.git(checkout, *fetch)
             try:
                 tree = self.git(checkout, 'rev-parse', commit + ('^{tree}' if folder == '.' else ':' + folder))
             except ValueError:

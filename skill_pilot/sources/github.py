@@ -22,14 +22,17 @@ def git(directory, *args, timeout=120, input=None):
                '-C', str(directory), *args]
     try:
         command[1:1] = ['-c', 'core.symlinks=true', '-c', 'core.autocrlf=false']
-        result = subprocess.run(command, env=env, capture_output=True, text=True, timeout=timeout, input=input,
+        binary = isinstance(input, bytes)
+        result = subprocess.run(command, env=env, capture_output=True, text=not binary, timeout=timeout, input=input,
                                 creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
     except (OSError, subprocess.TimeoutExpired) as error:
         raise ValueError('仓库读取超时或工具暂时不可用，请稍后重试。') from error
+    stdout = result.stdout.decode('utf-8', errors='replace') if binary else result.stdout
     if result.returncode:
+        stderr = result.stderr.decode('utf-8', errors='replace') if binary else result.stderr
         raise ValueError('仓库读取没能完成，请检查链接和网络后重试。') from subprocess.CalledProcessError(
-            result.returncode, command, output=result.stdout, stderr=result.stderr)
-    return result.stdout if '-z' in args else result.stdout.strip()
+            result.returncode, command, output=stdout, stderr=stderr)
+    return stdout if '-z' in args else stdout.strip()
 
 
 def parse_url(url):
