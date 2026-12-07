@@ -62,7 +62,8 @@ DEMO_NAVIGATION = (b'\n<script>(function(){var f=location.pathname.indexOf("/f/"
 
 
 class DemoFiles(ThreadingHTTPServer):
-    """Serves demo files on a loopback address of their own, so demos never share the dashboard's origin."""
+    """Serves demo files on a loopback listener with one *.localhost origin per deliverable,
+    isolating every demo's cookies and storage from the 127.0.0.1 dashboard and from other demos."""
     daemon_threads = True
 
     def server_bind(self):
@@ -72,9 +73,16 @@ class DemoFiles(ThreadingHTTPServer):
     def __init__(self, dashboard):
         super().__init__(("127.0.0.1", 0), DemoHandler)
         self.dashboard = dashboard
-        self.origin = f"http://127.0.0.1:{self.server_port}"
         self.thread = threading.Thread(target=self.serve_forever, kwargs={'poll_interval': 0.1}, daemon=True)
         self.thread.start()
+
+    @staticmethod
+    def deliverable_host(member_id, identity):
+        digest = hashlib.sha256(f"{member_id}:{identity}".encode()).hexdigest()[:16]
+        return f"d-{digest}.localhost"
+
+    def deliverable_origin(self, member_id, identity):
+        return f"http://{self.deliverable_host(member_id, identity)}:{self.server_port}"
 
     def close(self):
         self.shutdown()
@@ -98,7 +106,9 @@ class DemoHandler(BaseHTTPRequestHandler):
 
     def do_GET(self):
         dashboard = self.server.dashboard
-        if self.headers.get("Host") != self.server.origin.removeprefix("http://"):
+        raw_host = (self.headers.get("Host") or "").strip().lower()
+        host_name, sep, host_port = raw_host.partition(":")
+        if not sep or host_port != str(self.server.server_port) or not re.fullmatch(r'd-[0-9a-f]{16}\.localhost', host_name):
             self.reply_text(403, "此页面只允许本机本次打开的浏览器访问。")
             return
         path = urllib.parse.urlsplit(self.path).path
@@ -106,8 +116,12 @@ class DemoHandler(BaseHTTPRequestHandler):
         if not match or not secrets.compare_digest(match[1], dashboard.deliverable_key(match[2], match[3])):
             self.reply_text(404, "没有这个页面。")
             return
+        expected_host = self.server.deliverable_host(match[2], match[3])
+        if not secrets.compare_digest(host_name, expected_host):
+            self.reply_text(403, "此页面只允许本机本次打开的浏览器访问。")
+            return
         frame = f'/d/{match[1]}/{match[2]}/{match[3]}/'
-        files = self.server.origin + frame + 'f/'
+        files = self.server.deliverable_origin(match[2], match[3]) + frame + 'f/'
         if self.headers.get('Sec-Fetch-Dest') == 'document':
             # Opened on its own as a page, a demo file would run outside the frame: send it back in.
             self.send_response(303)
@@ -142,7 +156,7 @@ class DemoHandler(BaseHTTPRequestHandler):
             self.send_header('X-Content-Type-Options', 'nosniff')
             self.send_header('X-DNS-Prefetch-Control', 'off')
             # Everything, nested frames included, stays within this demo's own files. The pages share this
-            # address's origin with each other only; the dashboard lives on another port.
+            # deliverable's *.localhost origin with each other only — isolated from 127.0.0.1 and other demos.
             self.send_header('Content-Security-Policy',
                              f"sandbox {DEMO_SANDBOX}; default-src {files} data: blob:; "
                              f"script-src {files} 'unsafe-inline'; style-src {files} 'unsafe-inline'; "
@@ -2021,9 +2035,10 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.write(body)
 
     def serve_deliverable(self, path):
-        """A demo opens as a page of ours holding one frame. The frame loads the demo from DemoFiles, a loopback
-        address of its own, so the demo's pages share one origin among themselves (side-by-side frames read each
-        other as they do on the author's computer) but never this dashboard's origin, token or other tabs.
+        """A demo opens as a page of ours holding one frame. The frame loads the demo from DemoFiles on a
+        per-deliverable *.localhost origin, so a demo's pages share one origin among themselves (side-by-side
+        frames read each other as they do on the author's computer) while never sharing cookies, storage or
+        origin with this dashboard (127.0.0.1) or with any other colleague's demo.
         The files stay readable here too, under an opaque-origin sandbox, for the detail panel (teardown, recipe)."""
         if self.headers.get("Host") != self.server.origin.removeprefix("http://"):
             self.reply(403, {"error": "此页面只允许本机本次打开的浏览器访问。"})
@@ -2035,7 +2050,7 @@ class Handler(BaseHTTPRequestHandler):
         frame = f'/d/{match[1]}/{match[2]}/{match[3]}/'
         files = self.server.origin + frame + 'f/'
         if match[4] is None:
-            self.send_demo_page(self.server.demo_files.origin + frame + 'f/')
+            self.send_demo_page(self.server.demo_files.deliverable_origin(match[2], match[3]) + frame + 'f/')
             return
         if self.headers.get('Sec-Fetch-Dest') == 'document':
             # Opened on its own as a page, a demo file would run outside the frame: send it back in.
