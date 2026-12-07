@@ -1106,7 +1106,7 @@ EXTERNAL = re.compile(r'''(?:(?:src|href)\s*=\s*["']?|url\(\s*["']?|@import\s+["
 def _publication_paths(root, blocked, *, skill):
     """List file paths without following links outside the selected folder."""
     resolved_root = root.resolve()
-    ignored = SKIP_CONTENT if skill else SKIP_CONTENT | {'__MACOSX'}
+    ignored = {name.lower() for name in (SKIP_CONTENT if skill else SKIP_CONTENT | {'__MACOSX'})}
     secret_names = (*SECRET_NAMES, 'team.json', 'settings.json')
 
     def sensitive(name):
@@ -1115,8 +1115,7 @@ def _publication_paths(root, blocked, *, skill):
     def walk(folder, ancestors):
         for path in sorted(folder.iterdir()):
             relative = path.relative_to(root).as_posix()
-            if path.name in ignored:
-                blocked.append({'path': relative, 'reason': '系统文件、开发缓存或本机依赖目录不会上传。'})
+            if path.name.lower() in ignored:
                 continue
             if path.is_symlink() or is_junction(path):
                 try:
@@ -1129,7 +1128,7 @@ def _publication_paths(root, blocked, *, skill):
                 if resolved in ancestors or not resolved.exists():
                     blocked.append({'path': relative, 'reason': '链接绕回原文件夹或找不到目标。'})
                     continue
-                if any(part in ignored or sensitive(part) for part in resolved.relative_to(resolved_root).parts):
+                if any(part.lower() in ignored or sensitive(part) for part in resolved.relative_to(resolved_root).parts):
                     blocked.append({'path': relative, 'reason': '链接指向已排除的系统文件或疑似密钥文件。'})
                     continue
             if sensitive(path.name):
