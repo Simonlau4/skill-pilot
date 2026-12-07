@@ -33,6 +33,7 @@ PACKS_UNSUPPORTED = '分享站版本较旧，暂不能整理技能包，请联�
 REPLACES_UNSUPPORTED = '分享站版本较旧，暂不支持标记替代旧技能，请联系管理员更新分享站。'
 SUGGESTIONS_UNSUPPORTED = '分享站版本较旧，暂不支持提交改进建议，请联系管理员更新分享站。'
 DOCS_UNSUPPORTED = '分享站版本较旧，暂不支持分享文档，请联系管理员更新分享站。'
+DELIVERABLE_VERIFY_UNSUPPORTED = '分享站版本较旧，无法逐个核对成品文件，请联系管理员更新分享站。'
 DISCUSSIONS_UNSUPPORTED = '分享站版本较旧，暂不支持讨论区，请联系管理员更新分享站。'
 LOCAL_LABELS = {'mine': '我上架的', 'installed': '已装', 'update': '有新版', 'installable': '可以装',
                 'lark': '要用飞书官方方式装', 'conflict': '本机有同名技能', 'blocked': '暂时装不了',
@@ -209,6 +210,7 @@ def _me(config, capabilities=False):
              'feedback_configured': result.get('feedback_configured') is True,
              'feedback_attachments_supported': result.get('feedback_attachments_supported') is True,
              'skill_file_upload': result.get('skill_file_upload') is True,
+             'deliverable_file_manifest': result.get('deliverable_file_manifest') is True,
              'suggestions_supported': result.get('suggestions_supported') is True,
              'replaces_supported': result.get('replaces_supported') is True,
              'docs_supported': result.get('docs_supported') is True,
@@ -1101,68 +1103,159 @@ TEXT_SUFFIXES = {'.html', '.htm', '.css', '.js', '.mjs', '.json', '.md', '.txt',
 EXTERNAL = re.compile(r'''(?:(?:src|href)\s*=\s*["']?|url\(\s*["']?|@import\s+["'])(?:https?:)?//([^/"'\s)>]+)''', re.I)
 
 
-def _deliverable_files(root):
-    """path → (sha256, size, file) for a demo folder; reads only, never runs anything in it."""
-    files, blocked, external = {}, [], set()
-    def walk(folder):
+def _publication_paths(root, blocked, *, skill):
+    """List file paths without following links outside the selected folder."""
+    resolved_root = root.resolve()
+    ignored = {name.lower() for name in (SKIP_CONTENT if skill else SKIP_CONTENT | {'__MACOSX'})}
+    secret_names = (*SECRET_NAMES, 'team.json', 'settings.json')
+
+    def sensitive(name):
+        return any(fnmatch.fnmatch(name.lower(), pattern) for pattern in secret_names)
+
+    def walk(folder, ancestors):
         for path in sorted(folder.iterdir()):
             relative = path.relative_to(root).as_posix()
-            if path.is_symlink():
-                raise ValueError(f'成品文件夹里的「{relative}」是链接，请换成真实文件再上架。')
-            if any(fnmatch.fnmatch(path.name.lower(), pattern) for pattern in (*SECRET_NAMES, 'team.json', 'settings.json')):
-                blocked.append({'path': relative, 'reason': '文件名像账号或密钥文件，已拦下。'})
+            if path.name.lower() in ignored:
                 continue
-            if path.name.startswith('.') or path.name in SKIP_CONTENT | {'__MACOSX'}:
-                continue
-            if path.is_dir():
-                walk(path)
-                continue
-            if not path.is_file():
-                raise ValueError(f'成品文件夹里的「{relative}」读不了，请核对。')
-            size = path.stat().st_size
-            if size > team_hub.MAX_BLOB:
-                raise ValueError(f'「{relative}」超过 {team_hub.MAX_BLOB // 1024 // 1024} MB，请先压缩。')
-            digest = hashlib.sha256()
-            with path.open('rb') as stream:
-                for chunk in iter(lambda: stream.read(1024 * 1024), b''):
-                    digest.update(chunk)
-            if path.suffix.lower() in TEXT_SUFFIXES:
-                text = path.read_text(encoding='utf-8', errors='replace')
-                if SECRET_CONTENT.search(text):
-                    blocked.append({'path': relative, 'reason': '内容疑似含有密钥或密码，已拦下。'})
+            if path.is_symlink() or is_junction(path):
+                try:
+                    resolved = path.resolve()
+                except RuntimeError:  # Circular link on older Python versions.
+                    resolved = None
+                if not skill or resolved is None or not resolved.is_relative_to(resolved_root):
+                    blocked.append({'path': relative, 'reason': '链接指向文件夹外、无法打开，或成品不支持链接。'})
                     continue
-                external.update(m.lower() for m in EXTERNAL.findall(text))
-            files[relative] = (digest.hexdigest(), size, path)
-    walk(root)
+                if resolved in ancestors or not resolved.exists():
+                    blocked.append({'path': relative, 'reason': '链接绕回原文件夹或找不到目标。'})
+                    continue
+                if any(part.lower() in ignored or sensitive(part) for part in resolved.relative_to(resolved_root).parts):
+                    blocked.append({'path': relative, 'reason': '链接指向已排除的系统文件或疑似密钥文件。'})
+                    continue
+            if sensitive(path.name):
+                blocked.append({'path': relative, 'reason': '文件名像账号或密钥文件，已拦下。'})
+            elif not skill and path.name.startswith('.'):
+                blocked.append({'path': relative, 'reason': '成品的隐藏文件或文件夹不会上传。'})
+            elif path.is_dir():
+                yield from walk(path, ancestors | {path.resolve()})
+            elif path.is_file():
+                yield relative, path
+            else:
+                blocked.append({'path': relative, 'reason': '无法读取为普通文件。'})
+
+    yield from walk(root, {resolved_root})
+
+
+def _file_fingerprint(path):
+    digest, size = hashlib.sha256(), 0
+    with path.open('rb') as stream:
+        for chunk in iter(lambda: stream.read(1024 * 1024), b''):
+            digest.update(chunk)
+            size += len(chunk)
+    return {'sha256': digest.hexdigest(), 'size': size}
+
+
+def _block_oversize(path, relative, blocked):
+    if path.stat().st_size <= team_hub.MAX_BLOB:
+        return False
+    blocked.append({'path': relative, 'reason': f'超过单文件 {team_hub.MAX_BLOB // 1024 // 1024} MB 的上限。'})
+    return True
+
+
+def _deliverable_files(root):
+    """Read a demo folder without opening any of its pages."""
+    files, blocked, external = {}, [], set()
+    for relative, path in _publication_paths(root, blocked, skill=False):
+        if _block_oversize(path, relative, blocked):
+            continue
+        if path.suffix.lower() in TEXT_SUFFIXES:
+            with path.open('rb') as stream:
+                raw = stream.read(team_hub.MAX_BLOB + 1)
+            if len(raw) > team_hub.MAX_BLOB:
+                raise ValueError('本机成品文件已经变了，请重新核对后上架。')
+            if team_hub.has_secret_content(raw):
+                blocked.append({'path': relative, 'reason': '内容疑似含有密钥或密码，已拦下。'})
+                continue
+            external.update(m.lower() for m in EXTERNAL.findall(raw.decode('utf-8', errors='replace')))
+            files[relative] = {'sha256': hashlib.sha256(raw).hexdigest(), 'size': len(raw)}
+        else:
+            files[relative] = _file_fingerprint(path)
     return files, blocked, sorted(external)
 
 
-def publish_deliverable(home, folder, identity, title, version='', summary='', skills=(), recipe='', confirmed=False):
-    """Preview, then upload a demo folder file by file; only missing contents travel."""
-    home, root = Path(home), Path(folder).expanduser().absolute()
+def _omission_code(scope, blocked):
+    if not blocked:
+        return ''
+    return hashlib.sha256(json.dumps([scope, blocked], sort_keys=True).encode()).hexdigest()[:16]
+
+
+def _file_comparison(local, remote, blocked=()):
+    missing = sorted((local.keys() - remote.keys()) | {row['path'] for row in blocked if row['path'] not in remote})
+    extra = sorted(remote.keys() - local.keys() - {row['path'] for row in blocked})
+    changed = sorted(path for path in local.keys() & remote.keys() if local[path] != remote[path])
+    unchecked = sorted({row['path'] for row in blocked if row['path'] in remote})
+    matches = not (missing or extra or changed or unchecked)
+    parts = [f'{label}：' + '、'.join(paths) for label, paths in
+             (('分享站缺少', missing), ('分享站多出', extra), ('内容或执行权限不同', changed), ('未能核对', unchecked)) if paths]
+    return {'matches': matches, 'file_count': len(remote), 'missing': missing, 'extra': extra,
+            'changed': changed, 'unchecked': unchecked,
+            'message': f'和本机一模一样（{len(remote)} 个文件）。' if matches else '。'.join(parts) + '。'}
+
+
+def _readback(read_remote, local, blocked=()):
+    try:
+        return _file_comparison(local, read_remote(), blocked)
+    except (ValueError, OSError) as error:
+        return {'matches': False, 'error': str(error), 'message': '未能从分享站核对文件。' + str(error)}
+
+
+def _deliverable_manifest(config, member_id, identity):
+    row = _request(config, '/api/deliverables/' + member_id + '/' + identity)
+    if 'files' not in row:
+        raise ValueError(DELIVERABLE_VERIFY_UNSUPPORTED)
+    try:
+        return team_hub.clean_deliverable(row)['files']
+    except ValueError:
+        raise ValueError('分享站返回的成品文件清单有问题，请联系管理员检查。') from None
+
+
+def publish_deliverable(home, folder, identity, title, version='', summary='', skills=(), recipe='', confirmed=False,
+                        *, allow_omissions=''):
+    """Preview, upload missing contents, and read back the saved manifest."""
+    home, root = Path(home), Path(folder).expanduser().resolve()
     if not root.is_dir():
         raise ValueError('找不到成品文件夹，请核对位置。')
     if not isinstance(identity, str) or not re.fullmatch(team_hub.DELIVERABLE_ID, identity):
         raise ValueError('成品编号只能用字母、数字、点、横线和下划线，最多 64 个字符。')
     files, blocked, external = _deliverable_files(root)
-    if 'index.html' not in files:
-        raise ValueError('成品文件夹的首页必须叫 index.html，放在最外层。')
     manifest = {'title': title, 'version': version, 'summary': summary, 'skills': list(skills), 'recipe': recipe,
-                'files': {p: {'sha256': d, 'size': s} for p, (d, s, _) in files.items()}}
+                'files': files}
+    # File-count, total-size and required-entry limits stop the whole publish.
+    if 'index.html' not in files:
+        issue = next((row['reason'] for row in blocked if row['path'] == 'index.html'), '')
+        raise ValueError('成品文件夹的首页必须叫 index.html，放在最外层。' + issue)
     checked = team_hub.clean_deliverable(manifest)
+    if len(json.dumps(manifest, ensure_ascii=False).encode()) > team_hub.MAX_MANIFEST_BODY:
+        raise ValueError('成品清单超过 1 MB，请减少文件数量或缩短文件名。')
+    code = _omission_code([str(root), identity], blocked)
     result = {'id': identity, 'title': checked['title'], 'file_count': checked['file_count'], 'size': checked['size'],
-              'blocked': blocked, 'external': external}
-    if not confirmed:
-        return {**result, 'needs_confirmation': True,
-                'message': f'将上架成品「{checked["title"]}」：{checked["file_count"]} 个文件，共 '
-                           f'{checked["size"] / 1024 / 1024:.1f} MB。只限团队成员查看。'}
+              'blocked': blocked, 'external': external, 'omission_code': code}
+    if not confirmed or allow_omissions != code:
+        message = (f'将上架成品「{checked["title"]}」，共 {checked["file_count"]} 个文件，只限团队成员查看。')
+        if code:
+            message += '请先查看拦下的文件，确认可以省略再上架。'
+        return {**result, 'needs_confirmation': True, 'message': message}
     guard(home / '.skill-pilot', home)
     config = _connection(home)
-    _me(config)
-    by_digest = {d: path for d, _, path in files.values()}
-    saved, uploaded = _upload_missing(config, '/api/deliverables/me/' + identity, manifest, by_digest)
-    return {**result, 'key': saved['key'], 'uploaded': uploaded,
-            'message': f'已上架成品「{checked["title"]}」，同事在团队页「成品」里能打开。'}
+    capabilities = _me(config, capabilities=True)
+    if not capabilities['deliverable_file_manifest']:
+        raise ValueError(DELIVERABLE_VERIFY_UNSUPPORTED)
+    member_id = capabilities['member']['id']
+    by_digest = {f['sha256']: (root, relative, f['size']) for relative, f in files.items()}
+    saved, uploaded = _upload_missing(config, '/api/deliverables/me/' + identity, manifest, by_digest,
+                                      read=_read_publication_file)
+    verification = _readback(lambda: _deliverable_manifest(config, member_id, identity), files, blocked)
+    return {**result, 'key': saved['key'], 'uploaded': uploaded, 'verification': verification,
+            'matches': verification['matches'], 'message': f'成品「{checked["title"]}」已提交。' + verification['message']}
 
 
 def _upload_missing(config, route, payload, by_digest, read=None, method='PUT'):
@@ -1744,6 +1837,41 @@ def list_deliverables(home):
                              for row in _catalog(config).get('deliverables', [])]}
 
 
+def verify(home, name, folder, kind=None, author=None):
+    """Compare an arbitrary local folder with a current team listing without writing."""
+    root = Path(folder).expanduser().resolve()
+    if not root.is_dir():
+        raise ValueError('找不到本机文件夹，请核对位置。')
+    config = _connection(home)
+    data = _catalog(config)
+    matches = []
+    if kind in (None, 'skill'):
+        matches += [('skill', row['member'], row['name']) for card in data['cards'] for row in card['listings']
+                    if name in {card['key'], row['name'], row.get('title')}]
+    if kind in (None, 'deliverable'):
+        matches += [('deliverable', row['member'], row['id']) for row in data.get('deliverables', [])
+                    if name in {row['key'], row['id']}]
+    matches = [row for row in matches if author is None or row[1]['name'] == author]
+    if not matches:
+        raise ValueError(f'分享站里没有找到「{name}」，请核对名称、成品编号或上架人。')
+    if len(matches) != 1:
+        authors = '、'.join(sorted({row[1]['name'] for row in matches}))
+        raise ValueError(f'分享站里有多个「{name}」（上架人：{authors}），请用 --type 或 --author 指定要核对的版本。')
+    kind, member, identity = matches[0]
+    skill = kind == 'skill'
+    read_manifest = _skill_manifest if skill else _deliverable_manifest
+    remote = read_manifest(config, member['id'], identity)
+    blocked, local = [], {}
+    for relative, path in _publication_paths(root, blocked, skill=skill):
+        entry = _file_fingerprint(path)
+        if skill:
+            entry['executable'] = (remote[relative]['executable'] if os.name == 'nt' and relative in remote else
+                                   bool(path.stat().st_mode & 0o111))
+        local[relative] = entry
+    return {'type': kind, 'name': identity, 'author': member['name'], 'blocked': blocked,
+            **_file_comparison(local, remote, blocked)}
+
+
 def tag_pack(home, names, title):
     warnings = []
     try:
@@ -1793,19 +1921,29 @@ def _download_skill_file(config, route, version, row, path):
         raise ValueError('技能文件没能完整下载，请检查网络后重试。') from None
 
 
-def package(config, member, name, version, destination, *, manifest_out=None):
+def _skill_package(config, member, name, version=None):
     route = '/api/packages/' + member + '/' + name
-    data = _request(config, route + '?version=' + version)
+    data = _request(config, route + ('?version=' + version if version else ''))
     try:
         files = data.get('files')
-        manifest = isinstance(files, dict)
-        files = team_hub.clean_skill_manifest(files) if manifest else team_hub.clean_files(files)
-        if data.get('name') != name or data.get('version') != version or team_hub.package_version(files) != version:
+        files = team_hub.clean_skill_manifest(files) if isinstance(files, dict) else team_hub.clean_files(files)
+        actual_version = data.get('version')
+        if (data.get('name') != name or (version and actual_version != version) or
+                team_hub.package_version(files) != actual_version):
             raise ValueError
-        if manifest_out is not None:
-            compared = files if manifest else team_hub.clean_skill_manifest(team_hub.skill_manifest(files))
     except (ValueError, TypeError):
         raise RequestError(502, FORMAT_ERROR) from None
+    return route, files
+
+
+def _skill_manifest(config, member, name):
+    _, files = _skill_package(config, member, name)
+    return team_hub.skill_manifest(files)
+
+
+def package(config, member, name, version, destination, *, manifest_out=None):
+    route, files = _skill_package(config, member, name, version)
+    manifest = isinstance(files, dict)
     destination = Path(destination)
     destination.mkdir(parents=True)
     paths = files.items() if manifest else ((row['path'], row) for row in files)
@@ -1827,7 +1965,7 @@ def package(config, member, name, version, destination, *, manifest_out=None):
     if metadata((destination / 'SKILL.md').read_text(encoding='utf-8')).get('name') != name:
         raise ValueError('技能文件里的名称和上架的名称不一致，请联系作者。')
     if manifest_out is not None:
-        manifest_out.update(compared)
+        manifest_out.update(team_hub.skill_manifest(files))
     return destination
 
 
@@ -1937,48 +2075,29 @@ def install(home, key, member_id=None):
 
 def _files(root):
     root = Path(root)
-    resolved_root = root.resolve()
-    github.safe_skill(root)
     files, blocked, size = {}, [], 0
-    def walk(folder, ancestors):
-        nonlocal size
-        resolved = folder.resolve()
-        if not resolved.is_relative_to(resolved_root):
-            raise ValueError('这个技能引用了技能文件夹外的文件，不能上架。')
-        if resolved in ancestors:
-            raise ValueError('这个技能的文件夹相互引用，无法完整读取。')
-        for path in sorted(folder.iterdir()):
-            if path.name in SKIP_CONTENT:
-                continue
-            if not path.resolve().is_relative_to(resolved_root):
-                raise ValueError('这个技能引用了技能文件夹外的文件，不能上架。')
-            relative = path.relative_to(root).as_posix()
-            if path.is_dir():
-                walk(path, ancestors | {resolved})
-                continue
-            if any(fnmatch.fnmatch(path.name.lower(), pattern) for pattern in (*SECRET_NAMES, 'team.json', 'settings.json')):
-                blocked.append({'path': relative, 'reason': '文件名像账号或密钥文件，已拦下。'})
-                continue
-            if not path.is_file():
-                raise ValueError('技能里有不能读取的文件，不能上架。')
-            with path.open('rb') as stream:
-                raw = stream.read(team_hub.MAX_BLOB + 1)
-            if len(raw) > team_hub.MAX_BLOB:
-                raise ValueError(f'「{relative}」超过单文件 {team_hub.MAX_BLOB // 1024 // 1024} MB 的上限。')
-            if team_hub.has_secret_content(raw):
-                blocked.append({'path': relative, 'reason': '内容疑似含有密钥或密码，已拦下。'})
-                continue
-            size += len(raw)
-            if size > team_hub.MAX_SIZE:
-                raise ValueError(f'单个技能的文件合计不能超过 {team_hub.MAX_SIZE // 1024 // 1024} MB。')
-            files[relative] = {'sha256': hashlib.sha256(raw).hexdigest(), 'size': len(raw),
-                               'executable': bool(path.stat().st_mode & 0o111)}
-            if len(files) > team_hub.MAX_FILES:
-                raise ValueError(f'单个技能不能超过 {team_hub.MAX_FILES} 个文件。')
-    walk(root, set())
+    for relative, path in _publication_paths(root, blocked, skill=True):
+        if _block_oversize(path, relative, blocked):
+            continue
+        with path.open('rb') as stream:
+            raw = stream.read(team_hub.MAX_BLOB + 1)
+        if len(raw) > team_hub.MAX_BLOB:
+            raise ValueError('本机技能文件已经变了，请重新预览后再上架。')
+        if team_hub.has_secret_content(raw):
+            blocked.append({'path': relative, 'reason': '内容疑似含有密钥或密码，已拦下。'})
+            continue
+        files[relative] = {'sha256': hashlib.sha256(raw).hexdigest(), 'size': len(raw),
+                           'executable': bool(path.stat().st_mode & 0o111)}
+        size += len(raw)
+        if size > team_hub.MAX_SIZE:
+            raise ValueError(f'单个技能的文件合计不能超过 {team_hub.MAX_SIZE // 1024 // 1024} MB。')
+        if len(files) > team_hub.MAX_FILES:
+            raise ValueError(f'单个技能不能超过 {team_hub.MAX_FILES} 个文件。')
     if 'SKILL.md' not in files:
-        raise ValueError('SKILL.md 缺失或疑似含有密钥，整个技能不能上架。')
-    return team_hub.clean_skill_manifest(files), {'count': len(files), 'size': size, 'blocked': blocked}
+        issue = next((row['reason'] for row in blocked if row['path'] == 'SKILL.md'), '')
+        raise ValueError('SKILL.md 缺失或已被拦下，整个技能不能上架。' + issue)
+    checked = team_hub.clean_skill_manifest(files)
+    return checked, {'count': len(files), 'size': size, 'blocked': blocked}
 
 
 def _candidates(home, registry, member, cards):
@@ -1993,10 +2112,12 @@ def _candidates(home, registry, member, cards):
         unavailable, version = '', None
         if origin['kind'] == 'team' and origin['member'] != member['id']:
             unavailable = '从团队商店装的别人的技能，不能作为自己的技能上架。'
-        try:
-            github.safe_skill(home / '.skill-pilot/store' / name)
-        except ValueError:
-            unavailable = '这个技能引用了技能文件夹外的文件，不能上架。'
+        library = home / '.skill-pilot/store'
+        root = library / name
+        if not root.resolve().is_relative_to(library.resolve()):
+            unavailable = '这个技能位于技能库文件夹外，不能上架。'
+        elif not (root / 'SKILL.md').resolve().is_relative_to(root.resolve()):
+            unavailable = 'SKILL.md 指向技能文件夹外，不能上架。'
         listed = shared.get(name)
         if kind in {'files', 'github'} and not unavailable and listed:
             try:
@@ -2138,6 +2259,7 @@ def listings_preview(home, skills, rejected=None, packs=None):
         files_info = {'count': 0, 'size': 0, 'blocked': []}
         version = None
         download_note = ''
+        compare_preserved = None
         try:
             if row['kind'] == 'files':
                 local_files, local_info = _files(home / '.skill-pilot/store' / name)
@@ -2149,8 +2271,10 @@ def listings_preview(home, skills, rejected=None, packs=None):
                     if row.get('behind_store') and 'description' in shared[name]:
                         listing['description'] = shared[name]['description']
                     version = shared[name]['source'].get('version')
+                    if same_as_online and not row.get('behind_store'):
+                        compare_preserved = local_files
                     files_info = {'count': shared[name]['source'].get('file_count', 0),
-                                  'size': shared[name]['source'].get('size', 0), 'blocked': []}
+                                  'size': shared[name]['source'].get('size', 0), 'blocked': local_info['blocked']}
                 else:
                     files, files_info = local_files, local_info
                     listing['source'] = {'kind': 'files', 'files': files}
@@ -2163,8 +2287,9 @@ def listings_preview(home, skills, rejected=None, packs=None):
                         if not files_info['blocked']:
                             listing['source']['files'] = files
                             version = team_hub.package_version(files)
-                    except (ValueError, OSError):
-                        pass
+                    except (ValueError, OSError) as error:
+                        files_info['blocked'].append({'path': '整个技能文件夹', 'reason': (
+                            str(error) if isinstance(error, ValueError) else '技能文件没能完整读取。')})
                     if version is None:
                         download_note = '同事装的时候从 GitHub 下载。'
             listing = team_hub.clean_listing(listing)
@@ -2180,7 +2305,8 @@ def listings_preview(home, skills, rejected=None, packs=None):
             public[name] = {**{k: v for k, v in listing.items() if k != 'source'},
                             'title': listing.get('title', name), 'kind': row['kind'],
                             'auto': sorted(auto.get(name, set())), 'files': files_info, 'version': version,
-                            **({'download_note': download_note} if download_note else {})}
+                            **({'download_note': download_note} if download_note else {}),
+                            '_compare_preserved': compare_preserved}
         except (ValueError, OSError) as error:
             errors[name] = str(error) if isinstance(error, ValueError) else '技能文件没能完整读取，请检查后重试。'
     while True:
@@ -2198,6 +2324,11 @@ def listings_preview(home, skills, rejected=None, packs=None):
                            for n in sorted(selected) for r in detected.get(n, [])],
               'packs': [], 'packs_supported': 'packs' in data, 'replaces_supported': info['replaces_supported'],
               'message': f'可上架 {len(valid)} 个，不能上架 {len(errors)} 个。'}
+    omitted = {n: public[n]['files']['blocked'] for n in valid if public[n]['files']['blocked']}
+    saved['omitted'] = omitted
+    saved['compare_preserved'] = {n: local for n, row in public.items()
+                                  if (local := row.pop('_compare_preserved')) is not None and n in valid}
+    result['omission_code'] = _omission_code([saved['connection'], valid], omitted)
     if 'packs' in data:
         existing = [p for p in data['packs'] if p['member']['id'] == member['id']]
         if packs is None:
@@ -2217,7 +2348,7 @@ def listings_preview(home, skills, rejected=None, packs=None):
     return saved, result
 
 
-def _read_skill_file(digest, root, relative, size):
+def _read_publication_file(digest, root, relative, size):
     try:
         path = (root / relative).resolve()
         if path.is_relative_to(root.resolve()) and path.is_file():
@@ -2227,10 +2358,10 @@ def _read_skill_file(digest, root, relative, size):
                 return raw
     except (OSError, RuntimeError):
         pass
-    raise ValueError('本机技能文件已经变了或没能读取，请重新预览后再上架。')
+    raise ValueError('本机文件已经变了或没能读取，请重新预览后再上架。')
 
 
-def listings_apply(home, review):
+def listings_apply(home, review, *, allow_omissions=False):
     home, _, agents = operations.load(home)
     guard(home / '.skill-pilot', home)
     if operations.revision(home, agents) != review['revision']:
@@ -2240,6 +2371,9 @@ def listings_apply(home, review):
         raise ValueError('分享站设置已经变了，请重新预览。')
     if not review['listings']:
         raise ValueError('没有可以上架的技能，请先处理预览里的原因。')
+    omitted = review.get('omitted', {})
+    if omitted and allow_omissions is not True:
+        raise ValueError('有文件已被拦下，请先确认可以省略这些文件再上架。')
     capabilities = _me(config, capabilities=True)
     payload = copy.deepcopy({k: review[k] for k in ('listings', 'packs') if k in review})
     # The manifest is larger than the inline file metadata, so this budget is conservative.
@@ -2257,7 +2391,7 @@ def listings_apply(home, review):
             # A small skill stays visible on older dashboards even when published with a large one.
             row['source']['files'] = [
                 {'path': path, 'content': base64.b64encode(
-                    _read_skill_file(f['sha256'], root, path, f['size'])).decode('ascii'),
+                    _read_publication_file(f['sha256'], root, path, f['size'])).decode('ascii'),
                  'executable': f['executable']} for path, f in files.items()]
             wire_size += encoded_size
         else:
@@ -2267,10 +2401,30 @@ def listings_apply(home, review):
     if by_digest:
         if not capabilities['skill_file_upload']:
             raise ValueError('这次上架的技能文件较多或较大，请联系管理员更新分享站后重试。')
-        result, _ = _upload_missing(config, route, payload, by_digest, read=_read_skill_file)
+        result, _ = _upload_missing(config, route, payload, by_digest, read=_read_publication_file)
     else:
         result = _request(config, route, 'PUT', payload)
-    return {**result, 'message': '技能已上架。'}
+    member_id = capabilities['member']['id']
+    verification = []
+    for row in review['listings']:
+        name, source = row['name'], row['source']
+        local = source.get('files', review.get('compare_preserved', {}).get(name))
+        if local is not None:
+            checked = _readback(lambda: _skill_manifest(config, member_id, name), local, omitted.get(name, ()))
+            verification.append({'name': name, **checked})
+        elif omitted.get(name):
+            paths = [f['path'] for f in omitted[name]]
+            verification.append({'name': name, 'matches': False, 'unchecked': paths,
+                                 'message': '只提交了上架说明，未能核对：' + '、'.join(paths) + '。'})
+    message = f'已提交 {len(payload["listings"])} 个技能。'
+    if len(verification) < len(payload['listings']):
+        message += '只提交了上架说明的技能未核对文件。'
+    if len(verification) == 1 and verification[0]['matches'] and len(payload['listings']) == 1:
+        message += verification[0]['message']
+    else:
+        message += ' '.join(f'{row["name"]}：{row["message"]}' for row in verification)
+    return {**result, 'verification': verification, 'matches': all(row['matches'] for row in verification),
+            'message': message}
 
 
 def update_listing(home, name, connection):
@@ -2295,12 +2449,17 @@ def update_listing(home, name, connection):
     # Omitting packs preserves the hub's current packs, including concurrent edits.
     saved.pop('packs', None)
     if owned[name]['source'].get('version') == row['version']:
+        if name in saved['compare_preserved']:
+            config = _connection(home)
+            if _connection_version(config) != connection:
+                raise ValueError('分享站连接已经变了，请回到我的上架重新更新。')
+            check = _readback(lambda: _skill_manifest(config, member['id'], name), saved['compare_preserved'][name])
+            if not check['matches']:
+                raise ValueError(check['message'])
         return
-    listings_apply(home, saved)
-    _, current_member, cards = _fetch(home)
-    current = _owned(cards, current_member['id']).get(name)
-    if not current or current['source'].get('version') != row['version']:
-        raise ValueError('分享站尚未读到这个技能的新版，请稍后重试。')
+    applied = listings_apply(home, saved)
+    if not applied['matches']:
+        raise ValueError(applied['message'])
 
 
 def packs_apply(home, packs):
@@ -2394,7 +2553,7 @@ def listings_remove(home, names, confirmed=True, replaced_by=None, replacement_n
 
 
 def publish(home, names, notes=None, rejected=None, skip_packs=(), confirmed=False, pack=None,
-            replaces=None, clear_replaces=(), replacement_notes=None):
+            replaces=None, clear_replaces=(), replacement_notes=None, *, allow_omissions=''):
     """Command-line publishing: the dashboard preview, then upload and read back."""
     notes = notes or {}
     replaces = replaces or {}
@@ -2448,19 +2607,20 @@ def publish(home, names, notes=None, rejected=None, skip_packs=(), confirmed=Fal
                 raise ValueError('技能包里的这些技能不能上架，这次没有上传：' + '、'.join(sorted(failed)) + '。请先看预览里的原因。')
             for row in result['packs']:
                 row['requested'] = row['id'] == mine['id']
-    if not confirmed:
+    code = result['omission_code']
+    if not confirmed or allow_omissions != code:
         return {**result, 'needs_confirmation': bool(result['listings'])}
-    listings_apply(home, saved)
+    applied = listings_apply(home, saved, allow_omissions=True) if code else listings_apply(home, saved)
     _, member, cards = _fetch(home)
     shared = _owned(cards, member['id'])
     missing = [row['name'] for row in result['listings'] if row['name'] not in shared or
                (row['version'] and shared[row['name']]['source'].get('version') != row['version']) or
                ((row['name'] in replaces or row['name'] in clear_replaces) and
                 shared[row['name']].get('replaces', []) != row.get('replaces', []))]
-    if missing:
+    if missing and applied['matches']:
         raise ValueError('上架后分享站没有读到这些技能的新版本：' + '、'.join(missing) + '，请稍后重试。')
     return {**result, 'published': [row['name'] for row in result['listings']],
-            'message': f'已上架 {len(result["listings"])} 个技能，分享站上已经能看到。'}
+            **{k: applied[k] for k in ('verification', 'matches', 'message')}}
 
 
 def unpublish(home, names, confirmed=False, replaced_by=None, replacement_note=None):
@@ -2529,10 +2689,11 @@ def suggestion_preview(home: Path, card_key: str, message: str = '', *, author: 
             not root.is_dir()):
         raise ValueError('请先安装并保留这位作者上架的技能，再提交本机的改动。')
     revision = operations.revision(home, agents)
+    github.safe_skill(root)
     files, info = _files(root)
     manifest = files['SKILL.md']
     try:
-        text = _read_skill_file(manifest['sha256'], root, 'SKILL.md', manifest['size']).decode('utf-8')
+        text = _read_publication_file(manifest['sha256'], root, 'SKILL.md', manifest['size']).decode('utf-8')
     except UnicodeDecodeError:
         raise ValueError('SKILL.md 的文字编码不正确，请保存为 UTF-8 后重试。') from None
     if metadata(text).get('name') != name:
@@ -2560,7 +2721,7 @@ def suggestion_preview(home: Path, card_key: str, message: str = '', *, author: 
             raise ValueError(team_hub.NO_CHANGES)
         comparison = team_hub.suggestion_diff(
             old, files, lambda path: (published / path).read_bytes(),
-            lambda path: _read_skill_file(files[path]['sha256'], root, path, files[path]['size']))
+            lambda path: _read_publication_file(files[path]['sha256'], root, path, files[path]['size']))
     base_revision = row.get('revision') if base == published_version else None
     saved = {'target_member_id': target, 'skill_name': name, 'card_key': card['key'], 'base_version': base,
              'version': version, 'files': files, 'local_name': local_name, 'revision': revision,
@@ -2598,7 +2759,7 @@ def suggestion_submit(home: Path, saved: dict, message: str) -> dict:
     by_digest = {f['sha256']: (root, path, f['size']) for path, f in files.items()}
     payload = {k: saved[k] for k in ('target_member_id', 'skill_name', 'base_version')}
     created, _ = _upload_missing(config, '/api/suggestions', {**payload, 'message': message, 'files': files},
-                                 by_digest, read=_read_skill_file, method='POST')
+                                 by_digest, read=_read_publication_file, method='POST')
     return {**created, 'message': '改进建议已提交，等待原作者审核。'}
 
 
