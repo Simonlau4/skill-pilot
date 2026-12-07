@@ -161,6 +161,12 @@ def _describe_download(row, home, skill, package):
         row.pop('error_id', None)
 
 
+def _seed_paths(home, names):
+    return [p for name in names
+            for p in (home / '.skill-pilot/bases' / name, home / '.skill-pilot/store' / name)
+            if p.is_dir()]
+
+
 def _fetch_update(row, home, temporary, reader=None, team_config=None):
     source = row['source']
     if source['kind'] == 'team':
@@ -172,7 +178,7 @@ def _fetch_update(row, home, temporary, reader=None, team_config=None):
         return {'_upstream_path': str(incoming), 'tree_sha': digest,
                 'normalized_tree_sha': digest, 'normalization': processing}
     if reader is None:
-        reader = Reader(temporary, time.monotonic() + DOWNLOAD_TIMEOUT)
+        reader = Reader(temporary, time.monotonic() + DOWNLOAD_TIMEOUT, seed_paths=_seed_paths(home, [row['name']]))
     return reader.current(source, row['commit'], row['tree_sha'])
 
 
@@ -217,7 +223,7 @@ def prepare_download(review, name, folder=None):
         if folder is not None:
             raise
         raise _download_failed(row, home, error) from error
-    if row['has_update'] and (folder is not None or row['local_modified'] is not False or row['script_files']):
+    if row['has_update'] and (folder is not None or row['local_modified'] is not False):
         row['needs_review'] = True
     review['update_count'] = sum(r['has_update'] for r in review['skills'])
     return row
@@ -256,7 +262,9 @@ def check(home=None, review=None, lock=None):
             if row.get('error'): result['errors'].append({'name': row['name'], 'error': row['error'], **({'error_id': row['error_id']} if row.get('error_id') else {})})
     def scan_group(group, items):
         with lock: result['current'].append('飞书工具' if group == 'lark' else group)
-        reader = Reader(Path(temporary) / hashlib.sha256(group.encode()).hexdigest()[:16], time.monotonic() + REPOSITORY_TIMEOUT)
+        seeds = _seed_paths(home, [name for name, _, _ in items]) if group not in {'skip', 'lark', 'team'} else ()
+        reader = Reader(Path(temporary) / hashlib.sha256(group.encode()).hexdigest()[:16],
+                        time.monotonic() + REPOSITORY_TIMEOUT, seed_paths=seeds)
         packages, failure, failure_id = {}, None, {}
         download_failure = None
         if group == 'lark':
@@ -443,7 +451,9 @@ def calibrate(review, name):
     if skill_state(home, name, operations.load(home)[1]['skills'][name]) != row['_state']:
         raise ValueError('这个技能的内容或分配已经变了，请重新检查更新。')
     if row.get('baseline_uncertain'):
-        found = Reader(tempfile.mkdtemp(prefix='calibration-', dir=review['temporary']), time.monotonic() + 300).inspect(row['source'], home / '.skill-pilot/store' / name)
+        found = Reader(tempfile.mkdtemp(prefix='calibration-', dir=review['temporary']),
+                       time.monotonic() + 300, seed_paths=_seed_paths(home, [name])).inspect(
+            row['source'], home / '.skill-pilot/store' / name)
         if found['tree_sha'] != row['tree_sha']:
             raise ValueError('上游又有新变化，请重新检查后再选择。')
         row.update(found, baseline_uncertain=False, **comparison(found['_base_path'], found['_upstream_path']))
@@ -551,7 +561,7 @@ def apply(review, names, choices=None, confirmed=False, merge_ids=None, confirm_
                     row = by_name[name]
                     if not row.get('_upstream_path') and not row.get('blocked_reason'):
                         _describe_lark(row, home, packages[name])
-                        if row['local_modified'] is not False or row['script_files']:
+                        if row['local_modified'] is not False:
                             row['needs_review'] = True
             for name in group:
                 row = selected_row(review, name)
