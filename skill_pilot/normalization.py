@@ -2,9 +2,39 @@ from .platform_support import readlink
 """Keep nested example manifests out of recursive agent discovery."""
 import os
 import re
+import stat
 from pathlib import Path
 
-from .scan import SKIP_CONTENT
+from .scan import SKIP_CONTENT, cached_file_digest
+
+_SKILL_REF_RE = re.compile(r'(?:[A-Za-z0-9_.-]+/)+SKILL\.md|(?<![A-Za-z0-9_.-])SKILL\.md')
+
+
+class _NeedsNormalize(Exception):
+    pass
+
+
+def _fast_plain_tree(folder_str, depth, git_object):
+    """Single-pass git tree builder; aborts immediately if any nested SKILL(.example).md appears."""
+    entries = []
+    with os.scandir(folder_str) as it:
+        for child in it:
+            name = child.name
+            if name in SKIP_CONTENT:
+                continue
+            if depth > 0 and (name == 'SKILL.md' or name == 'SKILL.example.md'):
+                raise _NeedsNormalize()
+            st = child.stat(follow_symlinks=False)
+            st_mode = st.st_mode
+            if stat.S_ISLNK(st_mode):
+                mode, digest, suffix = '120000', git_object('blob', os.fsencode(readlink(Path(child.path)))), ''
+            elif stat.S_ISDIR(st_mode):
+                mode, digest, suffix = '40000', _fast_plain_tree(child.path, depth + 1, git_object), '/'
+            else:
+                mode = '100755' if st_mode & 0o111 else '100644'
+                digest, suffix = cached_file_digest(child.path, st, 'git_blob'), ''
+            entries.append((os.fsencode(name + suffix), mode.encode() + b' ' + os.fsencode(name) + b'\0' + digest))
+    return git_object('tree', b''.join(value for _, value in sorted(entries)))
 
 
 def files(root, normalize=True):
@@ -26,6 +56,8 @@ def files(root, normalize=True):
             raise ValueError('子文件夹已经有 SKILL.example.md，请先核对，文件没有覆盖。')
     reference_names = {Path(n).with_name('SKILL.md').as_posix(): n for n in result if Path(n).name == 'SKILL.example.md' and '/' in n}
     reference_names.update(renames)
+    if not renames and not reference_names:
+        return result
     output = {}
     for name, (data, mode) in result.items():
         if mode != 0o120000:
@@ -36,7 +68,7 @@ def files(root, normalize=True):
                     relative = Path(os.path.normpath(str(Path(name).parent / value))).as_posix()
                     target = reference_names.get(value) or reference_names.get(relative)
                     return value[:-len('SKILL.md')]+'SKILL.example.md' if target else value
-                text = re.sub(r'(?:[A-Za-z0-9_.-]+/)+SKILL\.md|(?<![A-Za-z0-9_.-])SKILL\.md',reference,text)
+                text = _SKILL_REF_RE.sub(reference, text)
                 data = text.encode('utf-8')
             except UnicodeError:
                 pass
@@ -62,6 +94,12 @@ def apply(root):
 def tree(root):
     """Git tree identity after standard processing, without writing source files."""
     from .store import git_object
+    root_str = os.fspath(Path(root))
+    if os.path.isdir(root_str):
+        try:
+            return _fast_plain_tree(root_str, 0, git_object).hex()
+        except _NeedsNormalize:
+            pass
     dirs = {}
     for name, (data, mode) in files(root).items():
         node = dirs

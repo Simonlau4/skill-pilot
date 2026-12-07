@@ -1,9 +1,11 @@
-from .platform_support import readlink
+from .platform_support import is_junction, readlink
 """Read-only discovery. Files are never imported or executed."""
 import hashlib
 import json
 import os
 import re
+import threading
+import time
 import tomllib
 import unicodedata
 from collections import defaultdict
@@ -12,6 +14,50 @@ from pathlib import Path
 
 from . import profiles
 from .extra_sources import paths as extra_source_paths
+
+_HASH_CACHE_LOCK = threading.Lock()
+_HASH_CACHE = {}
+_HASH_CACHE_MAX = 16384
+_RACY_NS = 2_000_000_000
+
+
+def _file_stat_sig(st):
+    return (st.st_ino, st.st_dev, st.st_size, st.st_mtime_ns, st.st_ctime_ns, st.st_mode)
+
+
+def _is_cacheable_stat(st, now_ns):
+    # Racy-git guard: never trust or cache files touched within the last 2 seconds.
+    cutoff = now_ns - _RACY_NS
+    return st.st_mtime_ns < cutoff and st.st_ctime_ns < cutoff
+
+
+def cached_file_digest(path, st=None, algo='sha256'):
+    """Return raw digest bytes for a regular file, reusing a stat-validated cache when safe."""
+    path_str = os.fspath(path)
+    if st is None:
+        st = os.stat(path_str)
+    now_ns = time.time_ns()
+    cacheable = _is_cacheable_stat(st, now_ns)
+    key = (path_str, algo)
+    sig = _file_stat_sig(st) if cacheable else None
+    if cacheable:
+        with _HASH_CACHE_LOCK:
+            entry = _HASH_CACHE.get(key)
+            if entry is not None and entry[0] == sig:
+                return entry[1]
+    data = Path(path_str).read_bytes()
+    if algo == 'sha256':
+        digest = hashlib.sha256(data).digest()
+    elif algo == 'git_blob':
+        digest = hashlib.sha1(b'blob ' + str(len(data)).encode() + b'\0' + data).digest()
+    else:
+        raise ValueError(f'Unsupported digest algorithm: {algo}')
+    if cacheable:
+        with _HASH_CACHE_LOCK:
+            if len(_HASH_CACHE) >= _HASH_CACHE_MAX:
+                _HASH_CACHE.clear()
+            _HASH_CACHE[key] = (sig, digest)
+    return digest
 
 CATEGORIES = {
     "user": "用户技能", "builtin": "软件内置", "plugin": "插件技能",
@@ -112,23 +158,48 @@ def classify(path, home):
 
 def content_digest(directory):
     digest = hashlib.sha256()
+    root_path = Path(directory)
+    root_str = os.fspath(root_path)
+    root_real = str(root_path.resolve())
 
-    def visit(path, relative, ancestors):
-        real = path.resolve()
-        if real in ancestors:
+    def visit_dir(path_str, real_str, relative, ancestors):
+        if real_str in ancestors:
             raise OSError("目录中的链接形成循环")
-        if path.is_dir():
-            digest.update(("D\0" + relative + "\0").encode())
-            for child in sorted(path.iterdir()):
-                if child.name not in SKIP_CONTENT:
-                    visit(child, relative + "/" + child.name, ancestors | {real})
-        elif path.is_file():
-            digest.update(("F\0" + relative + "\0").encode())
-            digest.update(hashlib.sha256(path.read_bytes()).digest())
-        elif path.is_symlink():
-            digest.update(("L\0" + relative + "\0" + readlink(path)).encode())
+        digest.update(("D\0" + relative + "\0").encode())
+        next_ancestors = ancestors | {real_str}
+        with os.scandir(path_str) as it:
+            entries = sorted((e for e in it if e.name not in SKIP_CONTENT),
+                             key=lambda e: os.path.normcase(e.name))
+        for entry in entries:
+            child_rel = relative + "/" + entry.name
+            child_str = entry.path
+            is_link = entry.is_symlink() or (os.name == 'nt' and is_junction(Path(child_str)))
+            if not is_link:
+                if entry.is_dir(follow_symlinks=False):
+                    visit_dir(child_str, os.path.join(real_str, entry.name), child_rel, next_ancestors)
+                elif entry.is_file(follow_symlinks=False):
+                    digest.update(("F\0" + child_rel + "\0").encode())
+                    digest.update(cached_file_digest(child_str, entry.stat(follow_symlinks=False), 'sha256'))
+                continue
+            child_path = Path(child_str)
+            child_real = str(child_path.resolve())
+            if child_real in next_ancestors:
+                raise OSError("目录中的链接形成循环")
+            if child_path.is_dir():
+                visit_dir(child_str, child_real, child_rel, next_ancestors)
+            elif child_path.is_file():
+                digest.update(("F\0" + child_rel + "\0").encode())
+                digest.update(cached_file_digest(child_real, None, 'sha256'))
+            elif child_path.is_symlink():
+                digest.update(("L\0" + child_rel + "\0" + readlink(child_path)).encode())
 
-    visit(directory, "", set())
+    if root_path.is_dir():
+        visit_dir(root_str, root_real, "", set())
+    elif root_path.is_file():
+        digest.update(b"F\0\0")
+        digest.update(cached_file_digest(root_real, None, 'sha256'))
+    elif root_path.is_symlink():
+        digest.update(("L\0\0" + readlink(root_path)).encode())
     return digest.hexdigest()
 
 
@@ -155,44 +226,90 @@ def read_disabled(config_path, home, text=None):
 
 
 def is_disabled(skill, disabled):
-    return (skill["name"] in disabled["names"] or
-            skill.get("qualified_name", skill["name"]) in disabled["names"] or
-            str(Path(skill["path"]).resolve()) in disabled["paths"] or
-            str((Path(skill["path"]) / "SKILL.md").resolve()) in disabled["paths"])
+    names = disabled["names"]
+    if skill["name"] in names or skill.get("qualified_name", skill["name"]) in names:
+        return True
+    paths = disabled["paths"]
+    if not paths:
+        return False
+    resolved = skill.get("resolved_path")
+    if resolved:
+        return resolved in paths or str((Path(resolved) / "SKILL.md").resolve()) in paths
+    skill_path = Path(skill["path"])
+    return (str(skill_path.resolve()) in paths or
+            str((skill_path / "SKILL.md").resolve()) in paths)
 
 
-def scan_root(root, recursive=True, digest_cache=None, user_root=True, excluded=None, *, digest=True):
+_SKIP_SCAN_NAMES = SKIP_CONTENT | {"references", "scripts", "assets"}
+_POLICY_SECTION_RE = re.compile(r"(?m)^policy:[ \t]*\n((?:[ \t]+[^\n]*\n?)*)")
+_IMPLICIT_FALSE_RE = re.compile(r"(?m)^[ \t]+allow_implicit_invocation:[ \t]*(?:false|no|off|0)\b", re.I)
+
+
+def scan_root(root, recursive=True, digest_cache=None, user_root=True, excluded=None, *, digest=True, manifest_cache=None):
     root = Path(root)
     skills, errors, unresolved = [], [], []
     digest_cache = {} if digest_cache is None else digest_cache
+    manifest_cache = {} if manifest_cache is None else manifest_cache
     excluded = profiles.exclusions(root) if excluded is None and user_root else excluded or []
+    excluded_norm = [os.path.normcase(os.fspath(p)) for p in excluded]
+    excluded_prefixes = tuple(p + os.sep for p in excluded_norm)
 
-    def visit(path, ancestors):
+    def is_excluded(path_str):
+        if not excluded_norm:
+            return False
+        norm = os.path.normcase(path_str)
+        return norm in excluded_norm or norm.startswith(excluded_prefixes)
+
+    def visit(path, ancestors, is_link=None, parent_real=None):
+        path_str = os.fspath(path)
         try:
-            if any(path.is_relative_to(p) for p in excluded):
+            if is_excluded(path_str):
                 return
-            real = path.resolve()
-            if path.is_symlink() and not path.exists():
+            if is_link is None:
+                is_link = path.is_symlink()
+            if is_link or parent_real is None or (os.name == 'nt' and is_junction(path)):
+                real = path.resolve()
+                real_str = os.fspath(real)
+            else:
+                real_str = os.path.join(parent_real, path.name)
+                real = Path(real_str)
+            if is_link and not os.path.exists(path_str):
                 if not user_root and path.parent.name != "skills":
-                    unresolved.append({"path": str(path), "link_target": readlink(path),
+                    unresolved.append({"path": path_str, "link_target": readlink(path),
                                        "message": "目录链接已失效，无法确定其中有哪些技能"})
                     return
                 skills.append({"name": path.name, "directory_name": path.name,
-                               "path": str(path), "kind": "link", "link_target": readlink(path),
-                               "resolved_path": str(real), "broken": True, "valid": False,
+                               "path": path_str, "kind": "link", "link_target": readlink(path),
+                               "resolved_path": real_str, "broken": True, "valid": False,
                                "description": "", "description_chars": 0, "description_tokens": 0, "digest": None,
                                "manual_only_for": [],
                                "name_mismatch": False, "warning": "链接指向的位置已不存在"})
                 return
-            if not path.is_dir() or real in ancestors:
+            if not os.path.isdir(path_str) or real_str in ancestors:
                 return
-            manifest = path / "SKILL.md"
-            if manifest.is_file():
-                info = metadata(manifest.read_text(encoding="utf-8-sig"))
-                warning = None
-                valid = bool(info.get("name") and info.get("description"))
-                if not valid:
-                    warning = "技能说明缺少可识别的名称或描述，未计入可见数量"
+            manifest_str = os.path.join(path_str, "SKILL.md")
+            if os.path.isfile(manifest_str):
+                parsed = manifest_cache.get(real_str)
+                if parsed is None:
+                    info = metadata(Path(manifest_str).read_text(encoding="utf-8-sig"))
+                    valid = bool(info.get("name") and info.get("description"))
+                    warning = None if valid else "技能说明缺少可识别的名称或描述，未计入可见数量"
+                    markers = [] if info.get('model_invocable', True) else ['disable-model-invocation']
+                    policy_str = os.path.join(path_str, "agents", "openai.yaml")
+                    if os.path.isfile(policy_str):
+                        policy = _POLICY_SECTION_RE.search(Path(policy_str).read_text())
+                        if policy and _IMPLICIT_FALSE_RE.search(policy[1]):
+                            markers.append('agents/openai.yaml')
+                    desc = info.get("description", "")
+                    has_info_name = "name" in info
+                    info_name = info.get("name")
+                    parsed = (has_info_name, info_name, desc, info.get("model_invocable", True), tuple(markers),
+                              len(desc), info.get("version"), valid, warning,
+                              tokens(info_name + " " + desc) if has_info_name else None)
+                    manifest_cache[real_str] = parsed
+                has_info_name, info_name, desc, model_invocable, markers_t, desc_chars, version, valid, warning, cached_tokens = parsed
+                name = info_name if has_info_name else path.name
+                desc_tokens = cached_tokens if has_info_name else tokens(name + " " + desc)
                 digest_value = None
                 if digest:
                     if real not in digest_cache:
@@ -200,38 +317,43 @@ def scan_root(root, recursive=True, digest_cache=None, user_root=True, excluded=
                             digest_cache[real] = content_digest(path)
                         except OSError as error:
                             digest_cache[real] = None
-                            errors.append({"path": str(path), "message": str(error)})
+                            errors.append({"path": path_str, "message": str(error)})
                     digest_value = digest_cache[real]
-                name = info.get("name", path.name)
-                markers = [] if info.get('model_invocable', True) else ['disable-model-invocation']
-                policy_file = path / "agents/openai.yaml"
-                if policy_file.is_file():
-                    policy = re.search(r"(?m)^policy:[ \t]*\n((?:[ \t]+[^\n]*\n?)*)", policy_file.read_text())
-                    if policy and re.search(r"(?m)^[ \t]+allow_implicit_invocation:[ \t]*(?:false|no|off|0)\b", policy[1], re.I):
-                        markers.append('agents/openai.yaml')
-                skills.append({"name": name, "directory_name": path.name, "path": str(path),
-                               "kind": "link" if path.is_symlink() else "directory",
-                               "link_target": readlink(path) if path.is_symlink() else None,
-                               "resolved_path": str(real), "broken": False, "valid": valid,
-                               "description": info.get("description", ""),
-                               "model_invocable": info.get("model_invocable", True),
-                               "manual_markers": markers,
+                skills.append({"name": name, "directory_name": path.name, "path": path_str,
+                               "kind": "link" if is_link else "directory",
+                               "link_target": readlink(path) if is_link else None,
+                               "resolved_path": real_str, "broken": False, "valid": valid,
+                               "description": desc,
+                               "model_invocable": model_invocable,
+                               "manual_markers": list(markers_t),
                                "manual_only_for": [],
-                               "description_chars": len(info.get("description", "")),
-                               "description_tokens": tokens(name + " " + info.get("description", "")),
-                               "version": info.get("version"), "digest": digest_value,
+                               "description_chars": desc_chars,
+                               "description_tokens": desc_tokens,
+                               "version": version, "digest": digest_value,
                                "name_mismatch": name != path.name, "warning": warning})
                 return
             if recursive or path == root:
-                for child in sorted(path.iterdir()):
-                    if child.name not in SKIP_CONTENT | {"references", "scripts", "assets"} and (not child.name.startswith(".") or child.name == ".curated"):
-                        visit(child, ancestors | {real})
+                next_ancestors = ancestors | {real_str}
+                with os.scandir(path_str) as it:
+                    entries = sorted(
+                        (e for e in it if e.name not in _SKIP_SCAN_NAMES and
+                         (not e.name.startswith(".") or e.name == ".curated")),
+                        key=lambda e: os.path.normcase(e.name),
+                    )
+                for entry in entries:
+                    entry_is_link = entry.is_symlink()
+                    if not entry_is_link and not entry.is_dir(follow_symlinks=False):
+                        if not (os.name == 'nt' and is_junction(Path(entry.path))):
+                            continue
+                    visit(Path(entry.path), next_ancestors, is_link=entry_is_link, parent_real=real_str)
         except (OSError, RuntimeError, UnicodeError) as error:
-            errors.append({"path": str(path), "message": str(error)})
+            errors.append({"path": path_str, "message": str(error)})
 
-    if root.exists() or root.is_symlink():
-        visit(root, set())
-    return {"path": str(root), "exists": root.exists(), "entry_count": len(skills),
+    root_str = os.fspath(root)
+    root_is_link = os.path.islink(root_str)
+    if root_is_link or os.path.exists(root_str):
+        visit(root, set(), is_link=root_is_link, parent_real=None)
+    return {"path": root_str, "exists": os.path.exists(root_str), "entry_count": len(skills),
             "valid_count": sum(s["valid"] for s in skills),
             "manifest_count": sum(not s["broken"] for s in skills),
             "broken_count": sum(s["broken"] for s in skills), "skills": skills, "errors": errors,
