@@ -359,6 +359,8 @@ class JobTests(unittest.TestCase):
             self.assertEqual([r['name'] for r in item['failed']], ['acme-c'])
             self.assertEqual(item['failed'][0]['error'], '示例丙：示例失败，可以重试。')
             self.assertIn('已更新：示例乙。未更新：示例丙：', item['message'])
+            self.assertNotIn('。。', item['message'])
+            self.assertNotIn('。；', item['message'])
             self.assertNotIn('acme-', item['message'])
             self.assertEqual(len(item['operations']), 1)
             retry = self.ok('/api/jobs/retry', {'id': job['id']})['job']

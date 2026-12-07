@@ -1403,7 +1403,7 @@ class Dashboard(ThreadingHTTPServer):
                 updated = result['updated']
                 message = '已更新：' + ('、'.join(updated) or '无') + '。'
                 if failed:
-                    message += '未更新：' + '；'.join(r['name'] + '：' + r['error'] for r in failed) + '。'
+                    message += '未更新：' + '；'.join(r['name'] + '：' + r['error'].rstrip('。；') for r in failed) + '。'
                 return {'status': 'failed' if failed else 'done', 'message': self.job_message(self.skill_message(message)),
                         'updated': updated, 'failed': [
                             {'name': r['name'], 'stage': r.get('stage', 'install'),
@@ -1460,7 +1460,7 @@ class Dashboard(ThreadingHTTPServer):
                 if skipped:
                     message += f'跳过 {len(skipped)} 个同名但内容不同的技能：' + '、'.join(skipped) + '。可到技能页粘贴仓库链接核对。'
                 if failed:
-                    message += '未完成：' + '；'.join(r['name'] + '：' + r['error'] for r in failed) + '。'
+                    message += '未完成：' + '；'.join(r['name'] + '：' + r['error'].rstrip('。；') for r in failed) + '。'
                 tag = None
                 if len(installed) >= 2:
                     name = item['title']
