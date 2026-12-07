@@ -507,6 +507,91 @@ class UpdateCheckTests(unittest.TestCase):
             lark.prepare(sources, str(self.home), '1.0.98', time.monotonic() + 1)
         self.assertTrue(all(0 < call.kwargs['timeout'] <= 1 for call in download.call_args_list))
 
+    def test_partial_fetch_downloads_only_skill_blobs_and_skips_unrelated_files(self):
+        unrelated = self.fixture.repo / 'assets/unrelated.bin'
+        unrelated.parent.mkdir(parents=True, exist_ok=True)
+        unrelated.write_bytes(b'U' * (512 * 1024))
+        # Duplicate content within the same skill tree verifies in-batch SHA deduplication.
+        (self.fixture.folder / 'scripts/copy.py').write_bytes((self.fixture.folder / 'scripts/task.py').read_bytes())
+        self.fixture.commit('add unrelated large file')
+        commit_one = github.git(self.fixture.repo, 'rev-parse', 'HEAD')
+        big_sha = github.git(self.fixture.repo, 'rev-parse', f'{commit_one}:assets/unrelated.bin')
+        github.git(self.fixture.repo, 'config', 'uploadpack.allowFilter', 'true')
+        github.git(self.fixture.repo, 'config', 'uploadpack.allowAnySHA1InWant', 'true')
+        # Add a second commit touching only SKILL.md while leaving scripts unchanged.
+        self.fixture.manifest.write_text(self.fixture.manifest.read_text() + 'second partial change\n')
+        self.fixture.commit('second change')
+        commit_two = github.git(self.fixture.repo, 'rev-parse', 'HEAD')
+        old_manifest_blob = github.git(self.fixture.repo, 'rev-parse', f'{commit_one}:skills/sample/SKILL.md')
+        unchanged_blob = github.git(self.fixture.repo, 'rev-parse', f'{commit_two}:skills/sample/scripts/task.py')
+
+        # Exercise inspect() against a remote-like source redirected to the local filter-enabled repo.
+        source = {'repository': 'acme/large-repo', 'path': 'skills/sample'}
+        reader = Reader(self.home.parent / 'partial reader')
+        calls = []
+        original_git = github.git
+        def record(directory, *args, **kwargs):
+            calls.append((args, kwargs.get('input')))
+            rewritten = tuple(self.fixture.repo.as_uri() if arg == 'https://github.com/acme/large-repo.git' else arg
+                              for arg in args)
+            return original_git(directory, *rewritten, **kwargs)
+        def fake_api(endpoint):
+            if endpoint.startswith('repos/acme/large-repo/commits?per_page=1'):
+                return [{'sha': commit_two}]
+            return [{'sha': commit_two}, {'sha': commit_one}]
+        with patch('skill_pilot.sources.update_github._supports_partial_fetch', return_value=True), \
+                patch.object(reader, 'api', fake_api), patch.object(github, 'git', record):
+            calibrated = reader.inspect(source, self.fixture.local())
+            checkout, _ = reader.repository(source)
+
+        self.assertTrue(calibrated['updated_at'])
+        self.assertEqual(calibrated['commit'], commit_two)
+        self.assertEqual(store.git_tree(Path(calibrated['_upstream_path'])),
+                         github.git(self.fixture.repo, 'rev-parse', f'{commit_two}:skills/sample'))
+        partial_fetches = [args for args, _ in calls if args[:1] == ('fetch',) and '--filter=blob:none' in args]
+        self.assertEqual(len(partial_fetches), 2)
+        blob_fetches = [(args, inp) for args, inp in calls if args[:1] == ('fetch',) and '--stdin' in args]
+        self.assertEqual(len(blob_fetches), 2)
+        for _, payload in blob_fetches:
+            self.assertIsInstance(payload, bytes)
+            self.assertNotIn(b'\r', payload)
+        first_shas = blob_fetches[0][1].decode('ascii').splitlines()
+        second_shas = blob_fetches[1][1].decode('ascii').splitlines()
+        self.assertNotIn(big_sha, first_shas)
+        self.assertEqual(first_shas.count(unchanged_blob), 1)
+        self.assertEqual(second_shas, [old_manifest_blob])
+        # Unrelated large blob must stay missing locally while skill blobs are present.
+        missing = set(github.git(checkout, 'rev-list', '--objects', '--missing=print', commit_two).splitlines())
+        self.assertIn('?' + big_sha, missing)
+        self.assertNotIn('?' + unchanged_blob, missing)
+
+    def test_partial_fetch_scope_and_standalone_download_timeout(self):
+        from skill_pilot.sources import update_github
+        with patch('skill_pilot.sources.update_github._supports_partial_fetch', return_value=True):
+            self.assertTrue(Reader._use_partial({'repository': 'acme/skills', 'path': 'skills/demo'}))
+            self.assertFalse(Reader._use_partial({'repository': 'acme/skills', 'path': '.'}))
+            self.assertFalse(Reader._use_partial({'repository': 'acme/skills', 'path': ''}))
+            self.assertFalse(Reader._use_partial({'repository': 'file:///tmp/repo', 'path': 'skills/demo'}))
+        with patch('skill_pilot.sources.update_github._supports_partial_fetch', return_value=False):
+            self.assertFalse(Reader._use_partial({'repository': 'acme/skills', 'path': 'skills/demo'}))
+        for version_text, expected in [('git version 2.24.3 (Apple Git-128)\n', False),
+                                       ('git version 2.29.0.windows.1\n', True)]:
+            update_github._supports_partial_fetch.cache_clear()
+            with patch('skill_pilot.sources.update_github.subprocess.run',
+                       return_value=subprocess.CompletedProcess(['git', '--version'], 0, version_text, '')):
+                self.assertEqual(update_github._supports_partial_fetch(), expected)
+        update_github._supports_partial_fetch.cache_clear()
+        recorded = []
+        def fake_current(reader, source, commit=None, tree=None):
+            recorded.append(reader.remaining())
+            return {'_upstream_path': str(self.fixture.folder)}
+        row = {'source': {'kind': 'github', 'repository': 'acme/skills', 'path': '.'},
+               'commit': 'abc', 'tree_sha': 'def'}
+        with patch.object(Reader, 'current', fake_current):
+            updates._fetch_update(row, self.home, self.home.parent / 'download tmp')
+        self.assertEqual(len(recorded), 1)
+        self.assertGreater(recorded[0], updates.REPOSITORY_TIMEOUT)
+        self.assertLessEqual(recorded[0], updates.DOWNLOAD_TIMEOUT)
 
 
 if __name__ == '__main__':
