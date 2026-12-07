@@ -16,7 +16,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from . import profiles
-from .scan import SKIP_CONTENT, content_digest, scan_root
+from .scan import SKIP_CONTENT, cached_file_digest, content_digest, entry_lstat, scan_root
 from .sync import reconcile, visibility
 
 PROJECT = Path(__file__).resolve().parents[1]
@@ -59,21 +59,32 @@ def check_links(path, home):
 def physical_state(path, include_times=False):
     """Fingerprint bytes, modes and link text without following links."""
     rows = []
-    def visit(p, relative):
-        info = p.lstat()
-        mode = stat.S_IMODE(info.st_mode)
+
+    def visit(path_str, relative, info=None):
+        if info is None:
+            info = os.lstat(path_str)
+        st_mode = info.st_mode
+        mode = stat.S_IMODE(st_mode)
         if include_times:
             rows.append((relative, "modified", info.st_mtime_ns))
-        if p.is_symlink() or is_junction(p):
-            rows.append((relative, "link", mode, readlink(p)))
-        elif p.is_dir():
+        if stat.S_ISLNK(st_mode) or (os.name == 'nt' and is_junction(Path(path_str))):
+            rows.append((relative, "link", mode, readlink(Path(path_str))))
+        elif stat.S_ISDIR(st_mode):
             rows.append((relative, "dir", mode))
-            for child in sorted(p.iterdir()):
-                visit(child, relative + "/" + child.name)
+            with os.scandir(path_str) as it:
+                children = sorted(it, key=lambda e: os.path.normcase(e.name))
+            for child in children:
+                visit(child.path, relative + "/" + child.name, entry_lstat(child))
         else:
-            rows.append((relative, "file", mode, hashlib.sha256(p.read_bytes()).hexdigest()))
-    if path.exists() or path.is_symlink():
-        visit(path, "")
+            rows.append((relative, "file", mode, cached_file_digest(path_str, info, 'sha256').hex()))
+
+    root_str = os.fspath(path)
+    try:
+        root_info = os.lstat(root_str)
+    except (FileNotFoundError, NotADirectoryError):
+        root_info = None
+    if root_info is not None:
+        visit(root_str, "", root_info)
     return hashlib.sha256(json.dumps(rows, ensure_ascii=False).encode()).hexdigest()
 
 
@@ -84,17 +95,20 @@ def git_object(kind, payload):
 def git_tree(path):
     """Compute git objects in memory; never create a repository in a source."""
     entries = []
-    for child in path.iterdir():
-        if child.name in SKIP_CONTENT:
-            continue
-        if child.is_symlink():
-            mode, digest, suffix = "120000", git_object("blob", os.fsencode(readlink(child))), ""
-        elif child.is_dir():
-            mode, digest, suffix = "40000", bytes.fromhex(git_tree(child)), "/"
-        else:
-            mode = "100755" if child.stat().st_mode & 0o111 else "100644"
-            digest, suffix = git_object("blob", child.read_bytes()), ""
-        entries.append((os.fsencode(child.name + suffix), mode.encode() + b" " + os.fsencode(child.name) + b"\0" + digest))
+    with os.scandir(os.fspath(path)) as it:
+        for child in it:
+            if child.name in SKIP_CONTENT:
+                continue
+            st = entry_lstat(child)
+            st_mode = st.st_mode
+            if stat.S_ISLNK(st_mode):
+                mode, digest, suffix = "120000", git_object("blob", os.fsencode(readlink(Path(child.path)))), ""
+            elif stat.S_ISDIR(st_mode):
+                mode, digest, suffix = "40000", bytes.fromhex(git_tree(child.path)), "/"
+            else:
+                mode = "100755" if st_mode & 0o111 else "100644"
+                digest, suffix = cached_file_digest(child.path, st, 'git_blob'), ""
+            entries.append((os.fsencode(child.name + suffix), mode.encode() + b" " + os.fsencode(child.name) + b"\0" + digest))
     return git_object("tree", b"".join(value for _, value in sorted(entries))).hex()
 
 
@@ -277,40 +291,51 @@ def backup(home, plan, checked, kind="organize"):
     protected_roots = profiles.readonly_roots(home)
     if kind == 'operation':
         protected_roots.update(plan.get('protected', []))
+        protected_prefixes = tuple(p + '/' for p in protected_roots)
         # App-owned entries may live outside home. Leave both the entry and its
         # target alone, including during rollback; never archive their contents.
-        def protect_external(path):
-            relative = path.relative_to(home).as_posix()
-            if any(relative == p or relative.startswith(p + '/') for p in protected_roots):
+        def protect_external(path_str, relative):
+            nonlocal protected_prefixes
+            if relative in protected_roots or relative.startswith(protected_prefixes):
                 return
-            if path.is_symlink() or is_junction(path):
-                if not path.resolve().is_relative_to(home):
+            try:
+                st = os.lstat(path_str)
+            except OSError:
+                return
+            if stat.S_ISLNK(st.st_mode) or (os.name == 'nt' and is_junction(Path(path_str))):
+                if not Path(path_str).resolve().is_relative_to(home):
                     protected_roots.add(relative)
-            elif path.is_dir():
-                for child in path.iterdir():
-                    protect_external(child)
+                    protected_prefixes = tuple(p + '/' for p in protected_roots)
+            elif stat.S_ISDIR(st.st_mode):
+                with os.scandir(path_str) as it:
+                    for child in it:
+                        protect_external(child.path, relative + '/' + child.name)
         for relative in paths:
-            protect_external(home / relative)
-        paths = [r for r in paths if not any(r == p or r.startswith(p + '/') for p in protected_roots)]
+            protect_external(os.fspath(home / relative), relative)
+        paths = [r for r in paths if r not in protected_roots and not r.startswith(protected_prefixes)]
     paths = sorted(set(paths))
     protected = sorted(protected_roots | {(home / p).resolve().relative_to(home).as_posix() for p in protected_roots
                                           if (home / p).resolve().is_relative_to(home)})
+    protected_set = set(protected)
+    protected_tar_prefixes = tuple(p + '/' for p in protected)
     manifest = {"backup_id": backup_id, "kind": kind, "home": str(home), "plan_id": plan["plan_id"], "paths": paths,
                 "existing": [r for r in paths if (home / r).exists() or (home / r).is_symlink()],
                 "before": plan["before"], "protected": protected}
     with tarfile.open(checked(directory / "files.tar"), "w", dereference=False) as archive:
-        for relative in manifest["existing"]:
-            def included(info):
+        def included(info):
+            if info.name in protected_set or info.name.startswith(protected_tar_prefixes):
+                return None
+            if os.name == 'nt':
                 original = home / info.name
-                if os.name == 'nt' and is_junction(original):
+                if is_junction(original):
                     info.type = tarfile.SYMTYPE
                     info.linkname = readlink(original)
                     info.size = 0
                     info.pax_headers['skill-pilot.junction'] = 'True'
-                if os.name == 'nt' and info.issym():
-                    original = home / info.name
+                if info.issym():
                     info.pax_headers['skill-pilot.directory-link'] = str(bool(original.lstat().st_file_attributes & stat.FILE_ATTRIBUTE_DIRECTORY))
-                return None if any(info.name == p or info.name.startswith(p + "/") for p in protected) else info
+            return info
+        for relative in manifest["existing"]:
             archive.add(home / relative, arcname=relative, filter=included)
     write_json(directory / "manifest.json", manifest, checked)
     return manifest

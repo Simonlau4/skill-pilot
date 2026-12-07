@@ -457,14 +457,6 @@ body.jobs-open .toasts { z-index: calc(var(--z-header) - 1); }
 .link-btn:disabled { color: var(--muted); text-decoration: none; cursor: default; }
 
 .btn[aria-busy="true"] { cursor: progress; }
-.spinner {
-  width: 14px;
-  height: 14px;
-  border-radius: 50%;
-  border: 2px solid rgba(255, 255, 255, 0.35);
-  border-top-color: #FFFFFF;
-  animation: spin 700ms var(--ease) infinite;
-}
 @keyframes spin { to { transform: rotate(360deg); } }
 
 .input {
@@ -740,7 +732,6 @@ input[type="checkbox"]:disabled { cursor: default; }
 .banner-warn { background: var(--warn-bg); border-color: #EFD98F; color: var(--warn-ink); }
 .banner-danger { background: var(--danger-bg); border-color: #F1C4BF; color: var(--danger-ink); }
 .banner-info { background: var(--info-bg); border-color: #C9D6F3; color: var(--info-ink); }
-.banner-ok { background: var(--ok-bg); border-color: #BFE0CB; color: var(--ok-ink); }
 .banner-topbar { margin: 0; }
 /* 断开提示要一直看得见，所以固定在视口顶部。 */
 #connection {
@@ -968,6 +959,7 @@ input[type="checkbox"]:disabled { cursor: default; }
   padding: 12px var(--sp-5);
   border-bottom: 1px solid var(--line);
   transition: background-color var(--speed) var(--ease);
+  contain: layout style;
 }
 .skills-list.is-readonly .skill-row { grid-template-columns: var(--skill-row-columns); }
 .skills-list.is-readonly .skill-select { display: none; }
@@ -1170,10 +1162,8 @@ table.grid thead th:last-child { border-top-right-radius: calc(var(--radius-lg) 
 table.grid tbody tr:last-child td { border-bottom: 0; }
 table.grid tbody tr:hover td { background: var(--panel-soft); }
 
-.col-name { min-width: 260px; max-width: 460px; }
 .col-check, .col-num { text-align: right; white-space: nowrap; }
 .col-check { text-align: center; width: 64px; }
-.col-last { white-space: nowrap; }
 .num { text-align: right; }
 
 /* 清理表固定列宽：技能名可以换行、Agent 可以折行，1024 到 1920 像素宽都不横向滚动。 */
@@ -1187,7 +1177,6 @@ table.grid tbody tr:hover td { background: var(--panel-soft); }
 .skill-line { display: flex; align-items: center; gap: var(--sp-2); flex-wrap: wrap; }
 .skill-desc { margin: 2px 0 0; color: var(--ink-2); font-size: var(--fs-small); }
 .cell-note { display: block; color: var(--muted); font-size: var(--fs-tiny); line-height: 1.4; margin-top: 2px; }
-.cell-error { color: var(--danger-ink); }
 
 /* ---------- 技能详情：右侧面板 ---------- */
 
@@ -1320,14 +1309,6 @@ table.grid tbody tr:hover td { background: var(--panel-soft); }
 .detail-list { display: grid; grid-template-columns: 88px 1fr; gap: 6px var(--sp-3); margin: 0; font-size: var(--fs-small); }
 .detail-list dt { color: var(--muted); }
 .detail-list dd { overflow-wrap: anywhere; }
-
-.detail-table { width: 100%; border-collapse: collapse; font-size: var(--fs-small); }
-.detail-table th, .detail-table td { text-align: left; padding: var(--sp-1) var(--sp-2); border-bottom: 1px solid var(--line); }
-.detail-table th { color: var(--muted); font-weight: 500; }
-.detail-table td.num { text-align: right; }
-
-.dep-list li { display: flex; align-items: center; gap: var(--sp-2); padding: var(--sp-1) 0; }
-.dep-list li span { flex: 1; overflow-wrap: anywhere; }
 
 /* 技术细节里的入口：上下排列，一行路径一行状态。 */
 .entry-list li { padding: var(--sp-2) 0; border-bottom: 1px solid var(--line); }
@@ -1535,8 +1516,7 @@ pre {
 .action-list li:hover { background: var(--panel-soft); }
 .action-list li p { margin: 0; flex: 1; min-width: 0; }
 .action-list li small { color: var(--muted); font-size: var(--fs-small); margin-left: 6px; }
-.action-list .is-warn small, .action-list .warn { color: var(--danger-ink); }
-.action-list .verb-off { color: var(--danger-ink); }
+.action-list .warn, .action-list .verb-off { color: var(--danger-ink); }
 .action-agent { display: inline-flex; align-items: center; gap: 6px; font-weight: 600; min-width: 96px; }
 .action-extra { border-top: 1px solid var(--line); padding: var(--sp-2) var(--sp-5) var(--sp-3); font-size: var(--fs-small); color: var(--ink-2); }
 .action-extra summary { cursor: pointer; }
@@ -1736,7 +1716,6 @@ pre {
   .rail-list { grid-auto-flow: column; grid-auto-columns: minmax(190px, 1fr); overflow-x: auto; }
   #rail-notes { grid-template-columns: repeat(auto-fit, minmax(240px, 1fr)); }
   .install-rail { grid-template-columns: minmax(0, 340px); }
-  .col-name { min-width: 220px; }
   /* 设置页的目录折到内容上面（只按桌面窗口验收，这里只是别挤坏）。 */
   .settings-split { grid-template-columns: minmax(0, 1fr); gap: var(--sp-4); }
   .settings-nav { position: static; flex-direction: row; flex-wrap: wrap; }
@@ -2294,6 +2273,7 @@ p.store-queue-state { margin: var(--sp-2) 0 0; }
   padding: 0 var(--sp-5) 0 0;
   border-bottom: 1px solid var(--line);
   transition: background-color var(--speed) var(--ease);
+  contain: layout style;
 }
 .store-row:last-child { border-bottom: 0; }
 .store-row:hover { background: var(--panel-soft); }
@@ -2312,8 +2292,7 @@ p.store-queue-state { margin: var(--sp-2) 0 0; }
 }
 .store-row-main:focus-visible { outline-offset: -2px; border-radius: var(--radius-sm); }
 .store-row-name { display: flex; align-items: baseline; gap: var(--sp-2); min-width: 0; font-weight: 600; }
-.store-row-name .t { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.store-row-name .skill-id { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.store-row-name .t, .store-row-name .skill-id { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .store-row-main:hover .t { text-decoration: underline; text-underline-offset: 3px; text-decoration-color: var(--line-strong); }
 .store-row-sub { color: var(--ink-2); font-size: var(--fs-small); line-height: 1.5; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .store-row-by { font-size: var(--fs-small); color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
@@ -2329,7 +2308,6 @@ p.store-queue-state { margin: var(--sp-2) 0 0; }
 .store-get-line { display: flex; align-items: center; gap: var(--sp-2); margin: 0; }
 .store-get-line .ico { flex: none; }
 .store-get-ok .store-get-line .ico { color: var(--ok-ink); }
-.store-get-info { background: var(--info-bg); box-shadow: inset 0 0 0 1px var(--info-line); color: var(--info-ink); }
 .store-get-warn { background: var(--warn-bg); box-shadow: inset 0 0 0 1px #EFD98F; color: var(--warn-ink); }
 .store-cost { display: flex; align-items: center; flex-wrap: wrap; gap: 2px; margin: var(--sp-3) 0 0; font-size: var(--fs-small); color: var(--ink-2); }
 .store-cost b { color: var(--ink); font-weight: 600; margin: 0 2px; }
@@ -2347,7 +2325,7 @@ p.store-queue-state { margin: var(--sp-2) 0 0; }
 .store-review-text { margin: var(--sp-1) 0 0; color: var(--ink-2); font-size: var(--fs-small); overflow-wrap: anywhere; }
 .store-rate-note { display: flex; align-items: center; gap: 6px; margin: 0 0 var(--sp-2); color: var(--muted); font-size: var(--fs-small); }
 .store-rate-empty { font-size: var(--fs-small); margin: 0; }
-.store-requires, .store-source { margin: 0; font-size: var(--fs-small); color: var(--ink-2); overflow-wrap: anywhere; }
+.store-source { margin: 0; font-size: var(--fs-small); color: var(--ink-2); overflow-wrap: anywhere; }
 
 /* 打分：五颗星倒着排，鼠标移到哪颗，它和左边的都亮；选中的同理。 */
 .store-rate { display: grid; grid-template-columns: auto minmax(0, 1fr) auto; align-items: center; gap: var(--sp-2) var(--sp-3); margin: 0 0 var(--sp-2); padding: var(--sp-3) var(--sp-4); background: var(--panel-soft); border-radius: var(--radius-lg); box-shadow: inset 0 0 0 1px var(--line); }
@@ -2669,7 +2647,7 @@ p.store-queue-state { margin: var(--sp-2) 0 0; }
 .home-legend .is-off { box-shadow: inset 0 0 0 1.5px rgba(242, 244, 248, 0.45); }
 
 .home-map { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 22px 28px; align-content: start; min-width: 0; }
-.home-cluster { min-width: 0; }
+.home-cluster { min-width: 0; contain: layout style; }
 .home-cluster-name {
   display: flex;
   justify-content: space-between;

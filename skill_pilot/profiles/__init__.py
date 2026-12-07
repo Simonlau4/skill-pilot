@@ -1,11 +1,13 @@
 """Assistant behavior comes from the catalog and backward-compatible local data."""
 import importlib
 import json
-import os
+import sys
 from ..platform_support import user_home
 import re
 import shutil
 from pathlib import Path
+
+_IS_NT = sys.platform == 'win32'
 
 CATALOG = json.loads(Path(__file__).with_name('catalog.json').read_text())
 PROFILES = CATALOG['profiles']
@@ -98,9 +100,38 @@ def custom(identifier, name, root):
                      'visibility_note': '按技能目录直属条目盘点。'})
 
 
+def _norm_rel(value):
+    if (isinstance(value, str) and value and '\\' not in value and '//' not in value and
+            not value.startswith(('./', '/')) and not value.endswith('/') and
+            '/.' not in value and value != '.'):
+        return value.lower() if _IS_NT else value
+    if _IS_NT and isinstance(value, str):
+        value = value.replace('\\', '/')
+    text = Path(value).as_posix()
+    return text.lower() if _IS_NT else text
+
+
+def is_relative_to(entry, root):
+    e = _norm_rel(entry)
+    r = _norm_rel(root)
+    if e == r:
+        return True
+    if r == '.':
+        return not e.startswith('/') and not (_IS_NT and len(e) >= 2 and e[1] == ':')
+    prefix = r if r.endswith('/') else r + '/'
+    return e.startswith(prefix)
+
+
 def reads(profile, entry):
-    return any(Path(entry).is_relative_to(root) and Path(entry) != Path(root) and
-               (profile['nested'] or Path(entry).parent == Path(root)) for root in profile['skill_roots'])
+    e = _norm_rel(entry)
+    nested = profile['nested']
+    for root in profile['skill_roots']:
+        r = _norm_rel(root)
+        prefix = r if r.endswith('/') else r + '/'
+        if e.startswith(prefix) and len(e) > len(prefix):
+            if nested or '/' not in e[len(prefix):]:
+                return True
+    return False
 
 
 def readonly_roots(home=None):
