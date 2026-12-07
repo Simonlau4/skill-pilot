@@ -3021,8 +3021,16 @@ def preview_absorb(home=None, selected=None):
     for conflict in result.get('conflicts', []):
         left = Path(conflict['existing'])
         for option in conflict['options']:
-            github.safe_skill(Path(option['path']))
-            option['comparison'] = compare_files(left, Path(option['path'])) if option['path'] != str(left) else ''
+            unsafe = None
+            try:
+                github.safe_skill(Path(option['path']))
+            except ValueError as error:
+                unsafe = str(error)
+            diff = compare_files(left, Path(option['path'])) if option['path'] != str(left) else ''
+            if unsafe:
+                option['unsafe'] = unsafe
+                diff = f'警告：{unsafe}\n\n{diff}'.strip()
+            option['comparison'] = diff
     return result
 
 

@@ -1,11 +1,12 @@
 """Pending intent is rebased onto live files without overwriting external work."""
 import contextlib
+import json
 import shutil
 import unittest
 from unittest.mock import patch
 
 from tests import test_operations
-from skill_pilot import operations, store
+from skill_pilot import agents as agent_setup, operations, store
 from skill_pilot.sync import visibility
 
 
@@ -285,4 +286,55 @@ class AssignmentRecheckTests(unittest.TestCase):
         before = self.fingerprint()
         with self.assertRaisesRegex(ValueError, '外部改动'):
             operations.undo(result['id'], home=self.home)
+        self.assertEqual(self.fingerprint(), before)
+
+    def _join_cursor(self):
+        (self.home / '.cursor/skills').mkdir(parents=True, exist_ok=True)
+        plan = agent_setup.preview_join(['cursor'], self.home)
+        agent_setup.join(['cursor'], plan['plan_id'], plan['revision'], None, self.home)
+
+    def test_removing_shared_reader_with_dsh_independent_copy_unlinks_shared_link(self):
+        self._join_cursor()
+        self.skill('.dsh/skills/other', 'other', 'DSH independent copy')
+        shared = self.home / '.agents/skills/other'
+        shared.parent.mkdir(parents=True, exist_ok=True)
+        shared.symlink_to(self.home / '.skill-pilot/store/other', target_is_directory=True)
+        original = store.physical_state(self.home / '.dsh/skills/other')
+        before = self.fingerprint()
+        changes = self.changes(agent='cursor', enabled=False)
+        review = self.preview(changes)
+        self.assertEqual(review['conflicts'], [])
+        result = self.apply(changes, review)
+        self.assertIn('id', result)
+        actual = visibility(self.home)
+        self.assertNotIn('other', actual['cursor']['available'])
+        self.assertIn('other', actual['dsh']['available'])
+        self.assertIn('other', actual['codex']['available'])
+        self.assertFalse(shared.exists() or shared.is_symlink())
+        self.assertEqual(store.physical_state(self.home / '.dsh/skills/other'), original)
+        operations.undo(result['id'], home=self.home)
+        self.assertEqual(self.fingerprint(), before)
+
+    def test_removing_shared_reader_overrides_protected_user_disabled_shared_alias(self):
+        self._join_cursor()
+        operations.apply_assign([
+            {'skill': 'other', 'agent': 'dsh', 'enabled': True},
+            {'skill': 'other', 'agent': 'cursor', 'enabled': True},
+        ], confirmed=True, home=self.home)
+        shared = self.home / '.agents/skills/other'
+        config = self.home / '.codex/config.toml'
+        config.write_text('[skills]\nconfig = [{path=' + json.dumps(str(shared / 'SKILL.md')) + ', enabled=false}]\n')
+        original_config = config.read_bytes()
+        before = self.fingerprint()
+        changes = self.changes(agent='cursor', enabled=False)
+        review = self.preview(changes)
+        self.assertEqual(review['conflicts'], [])
+        result = self.apply(changes, review)
+        self.assertIn('id', result)
+        actual = visibility(self.home)
+        self.assertNotIn('other', actual['cursor']['available'])
+        self.assertNotIn('other', actual['codex']['available'])
+        self.assertIn('other', actual['dsh']['available'])
+        self.assertEqual(config.read_bytes(), original_config)
+        operations.undo(result['id'], home=self.home)
         self.assertEqual(self.fingerprint(), before)
