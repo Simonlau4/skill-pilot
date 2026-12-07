@@ -11,6 +11,7 @@ import urllib.parse
 import urllib.request
 from pathlib import Path
 
+from .feedback import NoRedirect
 from .store import guard
 
 PARSE_ERROR = 'AI 返回的内容看不懂，可以再试一次或换个模型。'
@@ -116,11 +117,6 @@ def read(home):
 
 class ServiceError(ValueError):
     pass
-
-
-class NoRedirect(urllib.request.HTTPRedirectHandler):
-    def redirect_request(self, *args, **kwargs):
-        return None  # Never forward the saved key to another address.
 
 
 def completion(config, system, body, wait=None):

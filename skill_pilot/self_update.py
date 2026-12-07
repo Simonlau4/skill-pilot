@@ -18,8 +18,8 @@ from .environment import tool_environment
 from .platform_support import is_junction, rmtree
 from .sources.github import git as repository_git
 from .store import PROJECT, guard, write_allowed
-from .version import (OFFICIAL_DIRS, OFFICIAL_FILES, REQUIRED_FILES, format_version,
-                      is_official_path, is_safe_manifest_path, read_build, read_git_tree_version)
+from .version import (OFFICIAL_DIRS, OFFICIAL_FILES, REQUIRED_FILES, _file_stamp as stamp,
+                      format_version, is_official_path, is_safe_manifest_path, read_build, read_git_tree_version)
 
 SOURCE = 'https://github.com/Simonlau4/skill-pilot.git'
 BRANCH = 'main'
@@ -125,10 +125,6 @@ def safe_path(root, name):
     if not path.is_relative_to(root) or path.is_dir():
         raise ValueError('程序文件的位置发生冲突，请重新下载安装。')
     return path
-
-
-def stamp(path):
-    return [hashlib.sha256(path.read_bytes()).hexdigest(), path.stat().st_mode & 0o111]
 
 
 def is_checkout(project):
@@ -461,27 +457,28 @@ def download(review, home, project=PROJECT, *, package=None):
         rmtree(temporary, ignore_errors=True)
 
 
-def validate(project, home):
-    env = {**tool_environment(home), 'SKILL_PILOT_HOME': str(home),
-           'SKILL_PILOT_READ_ONLY': '1', 'PYTHONDONTWRITEBYTECODE': '1'}
+def _run_python(project, home, args, *, read_only=False):
+    env = {**tool_environment(home), 'SKILL_PILOT_HOME': str(home), 'PYTHONDONTWRITEBYTECODE': '1'}
+    if read_only:
+        env['SKILL_PILOT_READ_ONLY'] = '1'
     env.pop('PYTHONPATH', None)
+    return subprocess.run([sys.executable, '-B', *args], cwd=project, env=env,
+                          stdin=subprocess.DEVNULL, capture_output=True, timeout=30,
+                          creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
+
+
+def validate(project, home):
     code = ("from pathlib import Path; "
             "[compile(p.read_bytes(), str(p), 'exec') for p in Path('skill_pilot').rglob('*.py')]; "
             "compile(Path('scripts/install.py').read_bytes(), 'scripts/install.py', 'exec'); "
             "import skill_pilot.cli, skill_pilot.web.server")
-    result = subprocess.run([sys.executable, '-B', '-c', code], cwd=project, env=env,
-                            stdin=subprocess.DEVNULL, capture_output=True, timeout=30,
-                            creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
+    result = _run_python(project, home, ['-c', code], read_only=True)
     if result.returncode:
         raise ValueError('新版暂时无法在这台电脑运行，当前程序保持原样。请稍后重试或查看新版安装要求。') from subprocess.CalledProcessError(result.returncode, result.args)
 
 
 def run_installer(project, home):
-    env = {**tool_environment(home), 'SKILL_PILOT_HOME': str(home), 'PYTHONDONTWRITEBYTECODE': '1'}
-    env.pop('PYTHONPATH', None)
-    result = subprocess.run([sys.executable, '-B', str(project / 'scripts/install.py')],
-                            cwd=project, env=env, stdin=subprocess.DEVNULL, capture_output=True, timeout=30,
-                            creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
+    result = _run_python(project, home, [str(project / 'scripts/install.py')])
     if result.returncode:
         reason = result.stderr.decode('utf-8', 'replace').strip()
         if reason.startswith('安装没有完成：'):
