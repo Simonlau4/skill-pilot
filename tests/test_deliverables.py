@@ -4,6 +4,7 @@ import http.client
 import http.server
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -158,11 +159,17 @@ def find_browser():
     return next((place for place in places if os.path.isfile(place)), None)
 
 
-def get(server, path, headers=None):
+def get(server, path, headers=None, omit_host=False):
     """A plain browser-style request: no session token, the dashboard's own Host header."""
     connection = http.client.HTTPConnection('127.0.0.1', server.server_port, timeout=5)
     try:
-        connection.request('GET', path, headers=headers or {})
+        if omit_host:
+            connection.putrequest('GET', path, skip_host=True)
+            for name, value in (headers or {}).items():
+                connection.putheader(name, value)
+            connection.endheaders()
+        else:
+            connection.request('GET', path, headers=headers or {})
         response = connection.getresponse()
         return response.status, dict(response.getheaders()), response.read()
     finally:
@@ -230,12 +237,54 @@ class DeliverableDashboardTests(unittest.TestCase):
         # The tab holds a frame page of ours; the demo runs inside it and may only load its own files.
         status, headers, body = get(self.b, opened['url'])
         self.assertEqual(status, 200, body)
-        self.assertIn(b'<iframe src="f/index.html"', body)
-        self.assertIn(b'sandbox="allow-scripts"', body)
+        # The frame loads the demo from a per-deliverable *.localhost origin on DemoFiles: the demo's pages share
+        # an origin with each other (side-by-side frames work as on the author's computer), never with 127.0.0.1
+        # or with another colleague's deliverable.
+        demo = self.b.demo_files
+        member_id = row['member']['id']
+        demo_host = demo.deliverable_host(member_id, 'demo-one')
+        demo_origin = demo.deliverable_origin(member_id, 'demo-one')
+        self.assertRegex(demo_host, r'^d-[0-9a-f]{16}\.localhost$')
+        self.assertNotIn('127.0.0.1', demo_origin)
+        self.assertNotEqual(demo_origin, self.b.origin)
+        host_header = f'{demo_host}:{demo.server_port}'
+        files = demo_origin + base
+        self.assertIn(('<iframe src="' + files + 'index.html"').encode(), body)
+        self.assertIn(b'sandbox="allow-scripts allow-same-origin"', body)
+        self.assertNotIn(b'allow-popups', body)
+        self.assertNotIn(b'allow-top-navigation', body)
         frame = headers['Content-Security-Policy']
         self.assertIn("default-src 'none'", frame)
-        self.assertIn('frame-src ' + self.b.origin + base + ';', frame)
+        self.assertIn('frame-src ' + files + ';', frame)
         self.assertIn("frame-ancestors 'none'", frame)
+        status, headers, body = get(demo, base + 'index.html', {'Host': host_header, 'Sec-Fetch-Dest': 'iframe'})
+        self.assertEqual(status, 200, body)
+        self.assertTrue(body.startswith(PAGE), body[:80])
+        self.assertIn(b'window.open=function', body[len(PAGE):])  # same-demo new-tab links stay in the frame
+        policy = headers['Content-Security-Policy']
+        self.assertIn('sandbox allow-scripts allow-same-origin;', policy)
+        for kind in ('connect-src', 'frame-src', 'img-src', 'media-src', 'font-src'):
+            self.assertIn(kind + ' ' + files, policy)
+        self.assertNotIn(self.b.origin, policy)
+        self.assertNotIn('127.0.0.1', policy)
+        self.assertNotIn('allow-popups', policy)
+        self.assertEqual(get(demo, base + 'index.html', {'Host': host_header.upper(), 'Sec-Fetch-Dest': 'iframe'})[0], 200)
+        status, headers, body = get(demo, base + 'assets/v.mp4', {'Host': host_header, 'Range': 'bytes=0-9'})
+        self.assertEqual((status, body, headers['Content-Range']), (206, VIDEO[:10], f'bytes 0-9/{len(VIDEO)}'))
+        self.assertEqual(get(demo, base + 'assets/a.png', {'Host': host_header})[2], IMAGE)  # only pages get the helper
+        status, headers, _ = get(demo, base + 'index.html', {'Host': host_header, 'Sec-Fetch-Dest': 'document'})
+        self.assertEqual((status, headers['Location']), (303, self.b.origin + opened['url']))
+        # Direct 127.0.0.1, bare localhost, or missing Host are rejected immediately.
+        for bad_headers, omit in (({}, False), ({'Host': 'localhost:' + str(demo.server_port)}, False), ({}, True)):
+            bad_status, bad_hdrs, bad_body = get(demo, base + 'index.html', bad_headers, omit_host=omit)
+            self.assertEqual(bad_status, 403)
+            self.assertEqual(bad_hdrs['Content-Type'], 'text/plain; charset=utf-8')
+            self.assertEqual(bad_hdrs['Cache-Control'], 'no-store')
+            self.assertNotIn(b'<title>', bad_body)
+        self.assertEqual(get(demo, '/d/' + '0' * 32 + base[len('/d/') + 32:] + 'index.html', {'Host': host_header})[0], 404)
+        self.assertEqual(get(demo, opened['url'], {'Host': host_header})[0], 404)
+        self.assertEqual(get(self.a.demo_files, base + 'index.html',
+                             {'Host': f'{demo_host}:{self.a.demo_files.server_port}'})[0], 404)
         status, headers, body = get(self.b, base + 'index.html', {'Sec-Fetch-Dest': 'iframe'})
         self.assertEqual((status, body), (200, PAGE), body)
         policy = headers['Content-Security-Policy']
@@ -263,6 +312,69 @@ class DeliverableDashboardTests(unittest.TestCase):
         team.remove_deliverable(self.home, 'demo-one', confirmed=True)
         self.assertEqual(self.ok(self.b, '/api/team/catalog')['deliverables'], [])
         self.assertEqual(get(self.b, base + 'index.html', {'Sec-Fetch-Dest': 'iframe'})[0], 404)
+        self.assertEqual(get(demo, base + 'index.html', {'Host': host_header, 'Sec-Fetch-Dest': 'iframe'})[0], 404)
+
+    def test_deliverables_get_isolated_localhost_origins_and_reject_mismatched_hosts(self):
+        self.configure()
+        for slug, marker in (('demo-alpha', 'ALPHA-BODY'), ('demo-beta', 'BETA-BODY')):
+            root = self.root / f'Folder {slug}'
+            (root / 'sub').mkdir(parents=True)
+            (root / 'index.html').write_text(f'<!doctype html><title>{marker}</title><a href="sub/page.html">next</a>')
+            (root / 'sub/page.html').write_text(f'<!doctype html><p>sibling-{marker}</p>')
+            (root / 'sub/data.txt').write_text(f'asset-{marker}')
+            team.publish_deliverable(self.home, root, slug, f'成品 {slug}', confirmed=True)
+        rows = {r['id']: r for r in self.ok(self.b, '/api/team/catalog')['deliverables']}
+        demo = self.b.demo_files
+        member_id = rows['demo-alpha']['member']['id']
+        host_a = demo.deliverable_host(member_id, 'demo-alpha')
+        host_b = demo.deliverable_host(member_id, 'demo-beta')
+        self.assertRegex(host_a, r'^d-[0-9a-f]{16}\.localhost$')
+        self.assertRegex(host_b, r'^d-[0-9a-f]{16}\.localhost$')
+        self.assertNotEqual(host_a, host_b)
+        self.assertNotIn(host_a, {'127.0.0.1', 'localhost'})
+        self.assertNotIn(host_b, {'127.0.0.1', 'localhost'})
+
+        base_a = rows['demo-alpha']['open_url'] + 'f/'
+        base_b = rows['demo-beta']['open_url'] + 'f/'
+        hdr_a = f'{host_a}:{demo.server_port}'
+        hdr_b = f'{host_b}:{demo.server_port}'
+
+        # Each wrapper page embeds its own deliverable's *.localhost origin only.
+        _, frame_a_hdrs, frame_a_body = get(self.b, rows['demo-alpha']['open_url'])
+        _, frame_b_hdrs, frame_b_body = get(self.b, rows['demo-beta']['open_url'])
+        self.assertIn(f'http://{hdr_a}{base_a}index.html'.encode(), frame_a_body)
+        self.assertIn(f'http://{hdr_b}{base_b}index.html'.encode(), frame_b_body)
+        self.assertIn(f'frame-src http://{hdr_a}{base_a};', frame_a_hdrs['Content-Security-Policy'])
+        self.assertNotIn(host_b, frame_a_hdrs['Content-Security-Policy'])
+
+        # Sibling pages and assets load normally under the deliverable's own *.localhost Host.
+        for path, expected in (('index.html', b'ALPHA-BODY'), ('sub/page.html', b'sibling-ALPHA-BODY'), ('sub/data.txt', b'asset-ALPHA-BODY')):
+            st, _, body = get(demo, base_a + path, {'Host': hdr_a, 'Sec-Fetch-Dest': 'iframe'})
+            self.assertEqual(st, 200, body)
+            self.assertIn(expected, body)
+        for path, expected in (('index.html', b'BETA-BODY'), ('sub/page.html', b'sibling-BETA-BODY'), ('sub/data.txt', b'asset-BETA-BODY')):
+            st, _, body = get(demo, base_b + path, {'Host': hdr_b, 'Sec-Fetch-Dest': 'iframe'})
+            self.assertEqual(st, 200, body)
+            self.assertIn(expected, body)
+
+        # Cross-deliverable Host, 127.0.0.1, bare localhost, missing Host, or wrong/missing port are all rejected.
+        rejected_cases = [
+            (base_a + 'index.html', {'Host': hdr_b}, False),
+            (base_b + 'index.html', {'Host': hdr_a}, False),
+            (base_a + 'index.html', {'Host': f'127.0.0.1:{demo.server_port}'}, False),
+            (base_a + 'index.html', {'Host': f'localhost:{demo.server_port}'}, False),
+            (base_a + 'index.html', {'Host': host_a}, False),
+            (base_a + 'index.html', {'Host': f'{host_a}:{demo.server_port + 1}'}, False),
+            (base_a + 'index.html', {}, True),
+        ]
+        for path, hdrs, omit in rejected_cases:
+            with self.subTest(path=path, hdrs=hdrs, omit=omit):
+                st, resp_hdrs, body = get(demo, path, hdrs, omit_host=omit)
+                self.assertEqual(st, 403)
+                self.assertEqual(resp_hdrs['Content-Type'], 'text/plain; charset=utf-8')
+                self.assertEqual(resp_hdrs['Cache-Control'], 'no-store')
+                self.assertNotIn(b'ALPHA-BODY', body)
+                self.assertNotIn(b'BETA-BODY', body)
 
     def test_files_are_reported_from_saved_manifest_after_upload(self):
         self.configure()
@@ -505,6 +617,208 @@ class DeliverableDashboardTests(unittest.TestCase):
         self.assertIn('/control', hits, '浏览器要能打开接收站，这项检查才有意义')
         self.assertLessEqual(expected, set(relayed), '演示页的脚本没有全部运行')
         self.assertEqual([hit for hit in hits if hit != '/favicon.ico'], ['/control'], '演示页不该连到别的网站')
+
+    def test_in_a_real_browser_frames_of_one_demo_read_each_other_and_new_tab_links_stay_in_the_demo(self):
+        # What a showcase needs: a compare page reads the two pages it shows side by side, and "open the full page"
+        # links (target=_blank) open that page of the same demo instead of being silently dropped.
+        browser = find_browser()
+        if not browser:
+            self.skipTest('这台电脑没有 Chrome 或 Edge，跳过真实浏览器检查。')
+        self.configure()
+        root = self.root / 'Side by side'
+        root.mkdir()
+        for name in ('read-ok.txt', 'next-ok.txt'):
+            (root / name).write_text('ok')
+        (root / 'inner.html').write_text('<!doctype html><meta charset="utf-8"><title>inner-page</title><p>inner</p>')
+        (root / 'next.html').write_text('<!doctype html><meta charset="utf-8"><script>fetch("next-ok.txt")</script>')
+        (root / 'index.html').write_text("""<!doctype html><meta charset="utf-8"><title>outer</title>
+<iframe id="side" src="inner.html"></iframe><a id="full" href="next.html" target="_blank">full page</a>
+<script>document.getElementById("side").addEventListener("load", function () {
+  try { if (this.contentDocument.title === "inner-page") fetch("read-ok.txt"); } catch (error) {}
+  setTimeout(function () { document.getElementById("full").click(); }, 200);
+});</script>""")
+        team.publish_deliverable(self.home, root, 'side-by-side', '并排对照', confirmed=True)
+        row = next(r for r in self.ok(self.b, '/api/team/catalog')['deliverables'] if r['id'] == 'side-by-side')
+        relayed = []
+        original = team.open_deliverable_file
+        def recording(home, member, identity, path, byte_range):
+            relayed.append(path)
+            return original(home, member, identity, path, byte_range)
+        expected = {'read-ok.txt', 'next-ok.txt'}
+        with patch.object(team, 'open_deliverable_file', recording):
+            process = subprocess.Popen([browser, '--headless=new', '--disable-gpu', '--no-first-run',
+                                        '--no-default-browser-check', '--no-proxy-server', '--disable-extensions',
+                                        '--disable-background-networking',
+                                        f'--user-data-dir={self.root / "Browser profile side"}', self.b.origin + row['open_url']],
+                                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            try:
+                deadline = time.monotonic() + 90
+                while time.monotonic() < deadline and not expected <= set(relayed):
+                    time.sleep(.1)
+            finally:
+                process.terminate()
+                try:
+                    process.wait(timeout=30)
+                except subprocess.TimeoutExpired:
+                    process.kill()
+                    process.wait()
+        self.assertIn('read-ok.txt', relayed, '同一份演示里并排的页面要能互相读取')
+        self.assertIn('next-ok.txt', relayed, '指向本成品页面的新窗口链接要在演示里打开')
+
+    def test_in_a_real_browser_deliverables_isolate_cookies_and_storage_from_dashboard_and_each_other(self):
+        browser = find_browser()
+        if not browser:
+            self.skipTest('这台电脑没有 Chrome 或 Edge，跳过真实浏览器检查。')
+        self.configure()
+        root_a = self.root / 'Iso A'
+        root_a.mkdir()
+        (root_a / 'done-a.txt').write_text('ok')
+        (root_a / 'persisted-a.txt').write_text('ok')
+        (root_a / 'storage-fail-a.txt').write_text('fail')
+        (root_a / 'index.html').write_text("""<!doctype html><meta charset="utf-8"><title>iso-a</title>
+<script>
+var existed = "";
+try { existed = localStorage.getItem("demo_key") || ""; } catch (e) {}
+if (existed === "from-a") {
+  fetch("persisted-a.txt");
+} else {
+  document.cookie = "demo_a=secretA; Path=/; Max-Age=3600";
+  document.cookie = "demo_a_wide=secretWide; Domain=localhost; Path=/; Max-Age=3600";
+  document.cookie = "demo_a_none=secretNone; Path=/; SameSite=None; Secure; Max-Age=3600";
+  var stored = "";
+  try {
+    localStorage.setItem("demo_key", "from-a");
+    stored = localStorage.getItem("demo_key") || "";
+  } catch (e) {}
+  fetch(stored === "from-a" ? "done-a.txt" : "storage-fail-a.txt");
+}
+</script>""")
+        root_b = self.root / 'Iso B'
+        root_b.mkdir()
+        (root_b / 'clean-b.txt').write_text('ok')
+        (root_b / 'leaked-b.txt').write_text('leaked')
+        (root_b / 'index.html').write_text("""<!doctype html><meta charset="utf-8"><title>iso-b</title>
+<script>
+var c = document.cookie || "";
+var s = "";
+try { s = localStorage.getItem("demo_key") || ""; } catch (e) {}
+var leaked = c.indexOf("secretA") >= 0 || c.indexOf("secretWide") >= 0 || c.indexOf("secretNone") >= 0 || s !== "";
+fetch(leaked ? "leaked-b.txt" : "clean-b.txt");
+</script>""")
+        team.publish_deliverable(self.home, root_a, 'iso-a', '隔离测试甲', confirmed=True)
+        team.publish_deliverable(self.home, root_b, 'iso-b', '隔离测试乙', confirmed=True)
+        rows = {r['id']: r for r in self.ok(self.b, '/api/team/catalog')['deliverables']}
+
+        dashboard_cookies = []
+        demo_cookies = {}
+        relayed = []
+        step1_done = threading.Event()
+        step2_done = threading.Event()
+        step3_done = threading.Event()
+        original_open = team.open_deliverable_file
+        def recording_open(home, member, identity, path, byte_range):
+            entry = identity + '/' + path
+            relayed.append(entry)
+            if not step1_done.is_set() and entry in {'iso-a/done-a.txt', 'iso-a/storage-fail-a.txt'}:
+                step1_done.set()
+            elif step1_done.is_set() and not step2_done.is_set() and entry in {'iso-b/clean-b.txt', 'iso-b/leaked-b.txt'}:
+                step2_done.set()
+            elif step2_done.is_set() and entry in {'iso-a/persisted-a.txt', 'iso-a/done-a.txt', 'iso-a/storage-fail-a.txt'}:
+                step3_done.set()
+            return original_open(home, member, identity, path, byte_range)
+
+        from skill_pilot.web import server as web_server
+        original_dash_get = web_server.Handler.do_GET
+        original_demo_get = web_server.DemoHandler.do_GET
+        def wrapped_dash_get(handler):
+            if handler.headers.get('Cookie'):
+                dashboard_cookies.append(handler.headers.get('Cookie'))
+            return original_dash_get(handler)
+        def wrapped_demo_get(handler):
+            if handler.headers.get('Cookie'):
+                demo_cookies.setdefault(handler.path.rsplit('/', 1)[-1], []).append(handler.headers.get('Cookie'))
+            return original_demo_get(handler)
+
+        # Run all three tabs inside one browser process so in-memory cookies and localStorage stay live
+        # across tabs without depending on TerminateProcess() flushing Chrome's LevelDB writer on Windows.
+        iso_a_url = self.b.origin + rows['iso-a']['open_url']
+        iso_b_url = self.b.origin + rows['iso-b']['open_url']
+        coord_html = (
+            '<!doctype html><meta charset="utf-8"><script>'
+            f'var urlA={json.dumps(iso_a_url)},urlB={json.dumps(iso_b_url)};'
+            'window.open(urlA,"_blank","noopener");'
+            'fetch("/after-a").then(function(){'
+            'window.open(urlB,"_blank","noopener");'
+            'return fetch("/after-b");'
+            '}).then(function(){'
+            'window.open(urlA,"_blank","noopener");'
+            '});</script>'
+        ).encode()
+
+        class Coordinator(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                if self.path == '/':
+                    body, ctype = coord_html, 'text/html; charset=utf-8'
+                elif self.path == '/after-a':
+                    step1_done.wait(timeout=60)
+                    body, ctype = b'ok', 'text/plain'
+                elif self.path == '/after-b':
+                    step2_done.wait(timeout=60)
+                    body, ctype = b'ok', 'text/plain'
+                else:
+                    self.send_response(204)
+                    self.end_headers()
+                    return
+                self.send_response(200)
+                self.send_header('Content-Type', ctype)
+                self.send_header('Content-Length', str(len(body)))
+                self.send_header('Cache-Control', 'no-store')
+                self.end_headers()
+                self.wfile.write(body)
+            def log_message(self, *args):
+                pass
+
+        coord = http.server.ThreadingHTTPServer(('127.0.0.1', 0), Coordinator)
+        coord.daemon_threads = True
+        threading.Thread(target=coord.serve_forever, daemon=True).start()
+        coord_url = f'http://127.0.0.1:{coord.server_port}/'
+        profile = self.root / 'Browser profile isolation'
+        try:
+            with patch.object(team, 'open_deliverable_file', recording_open), \
+                    patch.object(web_server.Handler, 'do_GET', wrapped_dash_get), \
+                    patch.object(web_server.DemoHandler, 'do_GET', wrapped_demo_get):
+                process = subprocess.Popen([browser, '--headless=new', '--disable-gpu', '--no-first-run',
+                                            '--no-default-browser-check', '--no-proxy-server', '--disable-extensions',
+                                            '--disable-background-networking', '--disable-popup-blocking',
+                                            f'--user-data-dir={profile}', coord_url],
+                                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                try:
+                    step3_done.wait(timeout=90)
+                finally:
+                    step1_done.set()
+                    step2_done.set()
+                    process.terminate()
+                    try:
+                        process.wait(timeout=30)
+                    except subprocess.TimeoutExpired:
+                        process.kill()
+                        process.wait()
+        finally:
+            step1_done.set()
+            step2_done.set()
+            coord.shutdown()
+            coord.server_close()
+
+        self.assertIn('iso-a/done-a.txt', relayed, '成品甲应在自有域名下正常读写 localStorage')
+        self.assertIn('iso-a/persisted-a.txt', relayed, '同一浏览器内重开成品甲应能读回自身存储，证明隔离检查有效')
+        self.assertNotIn('iso-a/storage-fail-a.txt', relayed)
+        self.assertIn('iso-b/clean-b.txt', relayed, '成品乙不应读到成品甲的 Cookie 或 localStorage')
+        self.assertNotIn('iso-b/leaked-b.txt', relayed, '成品乙读到了成品甲的 Cookie 或 localStorage')
+        leaked_tokens = ('secretA', 'secretWide', 'secretNone')
+        self.assertFalse(any(tok in c for c in dashboard_cookies for tok in leaked_tokens),
+                         f'成品甲写入的 Cookie 不应发往看板 127.0.0.1：{dashboard_cookies}')
+        self.assertFalse(any(tok in c for c in demo_cookies.get('clean-b.txt', []) for tok in leaked_tokens),
+                         f'成品甲写入的 Cookie 不应发往成品乙：{demo_cookies}')
 
 class DeliverableStaticTests(unittest.TestCase):
     def test_team_page_shelf_opens_demos_in_a_separate_tab_and_comes_first(self):

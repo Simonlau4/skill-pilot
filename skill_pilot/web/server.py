@@ -42,11 +42,136 @@ ACTIVITY_UNSUPPORTED_COOLDOWN = 3600
 OPEN_PAGE_TIMEOUT = 24 * 3600
 ACTIVE_JOBS = {'waiting', 'running'}
 TEAM_JOBS = {'team_install', 'github_install'}
+DEMO_SANDBOX = 'allow-scripts allow-same-origin'
 DEMO_PAGE = ('<!doctype html><html lang="zh-CN"><head><meta charset="utf-8">'
              '<meta name="viewport" content="width=device-width, initial-scale=1"><title>成品演示</title>'
              '<style>html,body{margin:0;height:100%;background:#fff}iframe{display:block;width:100%;height:100%;border:0}</style>'
-             '</head><body><iframe src="f/index.html" title="成品演示" sandbox="allow-scripts" '
+             '</head><body><iframe src="{files}index.html" title="成品演示" sandbox="' + DEMO_SANDBOX + '" '
              'allow="fullscreen; autoplay" allowfullscreen></iframe></body></html>')
+# Appended to every demo HTML page. Links and window.open that would open a new tab or the top window stay inside
+# the demo: when the target is one of this demo's own files, the outermost demo frame goes there instead. Anything
+# else is still stopped by the sandbox (no popups, no top navigation), so a demo never reaches another site.
+DEMO_NAVIGATION = (b'\n<script>(function(){var f=location.pathname.indexOf("/f/");if(f<0)return;'
+                   b'var base=location.origin+location.pathname.slice(0,f+3);'
+                   b'function own(u){try{var x=new URL(u,location.href);return x.href.indexOf(base)===0?x.href:null}catch(e){return null}}'
+                   b'function go(h){var w=window;for(;;){try{if(w.parent===w||w.parent.location.href.indexOf(base)!==0)break;w=w.parent}catch(e){break}}w.location.href=h}'
+                   b'document.addEventListener("click",function(e){var a=e.target&&e.target.closest&&e.target.closest("a[target]");'
+                   b'if(!a||!/^_(blank|top|parent)$/.test(a.target))return;var h=own(a.href);if(!h)return;e.preventDefault();go(h)},true);'
+                   b'var open=window.open;window.open=function(u){var h=own(u||"");if(h){go(h);return null}return open.apply(window,arguments)}'
+                   b'})();</script>\n')
+
+
+class DemoFiles(ThreadingHTTPServer):
+    """Serves demo files on a loopback listener with one *.localhost origin per deliverable,
+    isolating every demo's cookies and storage from the 127.0.0.1 dashboard and from other demos."""
+    daemon_threads = True
+
+    def server_bind(self):
+        TCPServer.server_bind(self)
+        self.server_name, self.server_port = self.server_address
+
+    def __init__(self, dashboard):
+        super().__init__(("127.0.0.1", 0), DemoHandler)
+        self.dashboard = dashboard
+        self.thread = threading.Thread(target=self.serve_forever, kwargs={'poll_interval': 0.1}, daemon=True)
+        self.thread.start()
+
+    @staticmethod
+    def deliverable_host(member_id, identity):
+        digest = hashlib.sha256(f"{member_id}:{identity}".encode()).hexdigest()[:16]
+        return f"d-{digest}.localhost"
+
+    def deliverable_origin(self, member_id, identity):
+        return f"http://{self.deliverable_host(member_id, identity)}:{self.server_port}"
+
+    def close(self):
+        self.shutdown()
+        self.server_close()
+
+
+class DemoHandler(BaseHTTPRequestHandler):
+    server_version = "SkillPilotDemo"
+
+    def log_message(self, *args):
+        pass
+
+    def reply_text(self, status, text):
+        body = text.encode()
+        self.send_response(status)
+        self.send_header('Content-Type', 'text/plain; charset=utf-8')
+        self.send_header('Content-Length', str(len(body)))
+        self.send_header('Cache-Control', 'no-store')
+        self.end_headers()
+        self.wfile.write(body)
+
+    def do_GET(self):
+        dashboard = self.server.dashboard
+        raw_host = (self.headers.get("Host") or "").strip().lower()
+        host_name, sep, host_port = raw_host.partition(":")
+        if not sep or host_port != str(self.server.server_port) or not re.fullmatch(r'd-[0-9a-f]{16}\.localhost', host_name):
+            self.reply_text(403, "此页面只允许本机本次打开的浏览器访问。")
+            return
+        path = urllib.parse.urlsplit(self.path).path
+        match = re.fullmatch(r'/d/([0-9a-f]{32})/([0-9a-f]{32})/(' + team.team_hub.DELIVERABLE_ID + r')/f/(.+)', path)
+        if not match or not secrets.compare_digest(match[1], dashboard.deliverable_key(match[2], match[3])):
+            self.reply_text(404, "没有这个页面。")
+            return
+        expected_host = self.server.deliverable_host(match[2], match[3])
+        if not secrets.compare_digest(host_name, expected_host):
+            self.reply_text(403, "此页面只允许本机本次打开的浏览器访问。")
+            return
+        frame = f'/d/{match[1]}/{match[2]}/{match[3]}/'
+        files = self.server.deliverable_origin(match[2], match[3]) + frame + 'f/'
+        if self.headers.get('Sec-Fetch-Dest') == 'document':
+            # Opened on its own as a page, a demo file would run outside the frame: send it back in.
+            self.send_response(303)
+            self.send_header('Location', dashboard.origin + frame)
+            self.send_header('Content-Length', '0')
+            self.send_header('Cache-Control', 'no-store')
+            self.end_headers()
+            return
+        failure = None
+        byte_range = self.headers.get('Range')
+        try:
+            response = team.open_deliverable_file(dashboard.home, match[2], match[3],
+                                                  urllib.parse.unquote(match[4]), byte_range)
+        except team.RequestError as error:
+            failure = (error.status if error.status in {401, 404, 416} else 502, str(error))
+        except (ValueError, OSError) as error:
+            failure = (502, str(error) if isinstance(error, ValueError) else '没能读取成品文件，请稍后重试。')
+        if failure:
+            self.reply_text(failure[0], failure[1])
+            return
+        with response:
+            html = (response.headers.get('Content-Type') or '').split(';')[0].strip().lower() == 'text/html'
+            body = response.read() + DEMO_NAVIGATION if html and not byte_range and response.status == 200 else None
+            self.send_response(response.status)
+            for name in ('Content-Type', 'Content-Length', 'Content-Range', 'Accept-Ranges'):
+                if body is not None and name == 'Content-Length':
+                    self.send_header('Content-Length', str(len(body)))
+                elif response.headers.get(name):
+                    self.send_header(name, response.headers[name])
+            self.send_header('Cache-Control', 'no-store')
+            self.send_header('Referrer-Policy', 'no-referrer')
+            self.send_header('X-Content-Type-Options', 'nosniff')
+            self.send_header('X-DNS-Prefetch-Control', 'off')
+            # Everything, nested frames included, stays within this demo's own files. The pages share this
+            # deliverable's *.localhost origin with each other only — isolated from 127.0.0.1 and other demos.
+            self.send_header('Content-Security-Policy',
+                             f"sandbox {DEMO_SANDBOX}; default-src {files} data: blob:; "
+                             f"script-src {files} 'unsafe-inline'; style-src {files} 'unsafe-inline'; "
+                             f"img-src {files} data: blob:; media-src {files} blob:; font-src {files} data:; "
+                             f"connect-src {files}; frame-src {files}; form-action 'none'; base-uri {files}")
+            self.end_headers()
+            try:
+                if body is not None:
+                    self.wfile.write(body)
+                    return
+                while chunk := response.read(1024 * 1024):
+                    self.wfile.write(chunk)
+            except (BrokenPipeError, ConnectionResetError):
+                # Videos are cancelled when scrolled away; a viewer leaving mid-file is normal.
+                self.close_connection = True
 
 
 class JobInputError(ValueError):
@@ -278,11 +403,13 @@ class Dashboard(ThreadingHTTPServer):
             self.server_name, self.server_port = self.server_address
         self.origin = f"http://127.0.0.1:{self.server_port}"
         self.url = f"{self.origin}/?token={self.token}"
+        self.demo_files = DemoFiles(self)
 
     def server_close(self):
         with self.jobs_lock:
             self.closing = True
         super().server_close()
+        self.demo_files.close()
         with self.jobs_lock:
             queue_thread = self.jobs_thread
         if queue_thread: queue_thread.join()
@@ -1908,9 +2035,11 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.write(body)
 
     def serve_deliverable(self, path):
-        """A demo runs in a sandboxed frame inside a page of ours. The sandbox gives its scripts an opaque
-        origin, so they cannot read this dashboard, its token or other tabs; the frame page only lets the
-        frame load this demo's own files, so the demo cannot navigate itself to another site either."""
+        """A demo opens as a page of ours holding one frame. The frame loads the demo from DemoFiles on a
+        per-deliverable *.localhost origin, so a demo's pages share one origin among themselves (side-by-side
+        frames read each other as they do on the author's computer) while never sharing cookies, storage or
+        origin with this dashboard (127.0.0.1) or with any other colleague's demo.
+        The files stay readable here too, under an opaque-origin sandbox, for the detail panel (teardown, recipe)."""
         if self.headers.get("Host") != self.server.origin.removeprefix("http://"):
             self.reply(403, {"error": "此页面只允许本机本次打开的浏览器访问。"})
             return
@@ -1921,7 +2050,7 @@ class Handler(BaseHTTPRequestHandler):
         frame = f'/d/{match[1]}/{match[2]}/{match[3]}/'
         files = self.server.origin + frame + 'f/'
         if match[4] is None:
-            self.send_demo_page(files)
+            self.send_demo_page(self.server.demo_files.deliverable_origin(match[2], match[3]) + frame + 'f/')
             return
         if self.headers.get('Sec-Fetch-Dest') == 'document':
             # Opened on its own as a page, a demo file would run outside the frame: send it back in.
@@ -1972,7 +2101,7 @@ class Handler(BaseHTTPRequestHandler):
     def send_demo_page(self, files):
         """The tab a demo opens in. Its frame may load only this demo's files: a script, link or refresh
         that points the demo anywhere else is refused, and the sandbox stops popups, forms and the tab itself."""
-        body = DEMO_PAGE.encode()
+        body = DEMO_PAGE.replace('{files}', files).encode()
         self.send_response(200)
         self.send_header('Content-Type', 'text/html; charset=utf-8')
         self.send_header('Content-Length', str(len(body)))
