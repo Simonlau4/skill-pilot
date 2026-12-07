@@ -210,11 +210,11 @@ class TeamTests(unittest.TestCase):
         operations.undo(result['id'], home=home)
         self.assertEqual(self.library(home), before)
 
-    def publish(self, names=('acme-main', 'acme-local'), notes=None):
+    def publish(self, names=('acme-main', 'acme-local'), notes=None, *, allow_omissions=False):
         preview = self.ok(self.a, '/api/team/listings/preview', {'skills': [
             {'name': n, 'note': (notes or {}).get(n, '')} for n in names]})
         self.assertEqual(preview['errors'], [])
-        self.ok(self.a, '/api/team/listings/apply', {'review': preview['review']})
+        self.ok(self.a, '/api/team/listings/apply', {'review': preview['review'], 'allow_omissions': allow_omissions})
         return preview
 
     def wait_publish_jobs(self):
@@ -352,7 +352,7 @@ class TeamTests(unittest.TestCase):
         self.edit_published(('acme-local',))
         request, uploaded = team._request, []
         def fail_readback(config, path, method='GET', body=None):
-            if path == '/api/catalog' and uploaded:
+            if path.startswith('/api/packages/') and uploaded:
                 raise team.RequestError(503, '模拟上传后读取失败')
             result = request(config, path, method, body)
             if path == '/api/listings/me' and method == 'PUT':
@@ -1041,7 +1041,7 @@ class TeamTests(unittest.TestCase):
             'title': '示例技能', 'summary': '示例用途', 'description': ''}}}]}
         (self.home / '.skill-pilot/labels.json').write_text(json.dumps(labels))
         self.registry(self.home, lambda skills: skills['acme-local'].update(requires=['acme-base']))
-        published = self.publish(notes={'acme-local': '<b>示例推荐</b>'})
+        published = self.publish(notes={'acme-local': '<b>示例推荐</b>'}, allow_omissions=True)
         rows = {r['name']: r for r in published['listings']}
         self.assertEqual(rows['acme-base']['auto'], ['acme-local', 'acme-main'])
         self.assertEqual(rows['acme-local']['files']['blocked'][0]['path'], '.env')
@@ -1468,7 +1468,7 @@ class TeamTests(unittest.TestCase):
             return next(r for r in self.ok(self.a, '/api/team/listings/candidates')['skills'] if r['name'] == 'acme-main')
         for error in (OSError('incomplete read'), ValueError('SKILL.md 疑似含有密钥。')):
             with self.subTest(error=type(error).__name__), patch.object(team, '_files', side_effect=error):
-                self.publish(('acme-main',))
+                self.publish(('acme-main',), allow_omissions=True)
                 self.assertEqual(candidate()['kind'], 'github')
                 self.assertFalse(candidate()['changed'])
         self.assertTrue(candidate()['changed'])
@@ -1504,7 +1504,7 @@ class TeamTests(unittest.TestCase):
                     for i in range(team_hub.MAX_FILES):
                         (folder / str(i)).touch()
             with self.subTest(scenario=scenario):
-                preview = self.publish(('acme-main',))
+                preview = self.publish(('acme-main',), allow_omissions=True)
                 row = next(r for r in preview['listings'] if r['name'] == 'acme-main')
                 self.assertEqual(row['kind'], 'github')
                 self.assertIsNone(row['version'])
@@ -1654,29 +1654,92 @@ class TeamTests(unittest.TestCase):
         (root / 'alias-dir').symlink_to('refs', target_is_directory=True)
         (root / 'node_modules').mkdir()
         (root / 'node_modules/private.txt').write_text('not uploaded')
-        preview = self.publish(('acme-local',))
+        preview = self.publish(('acme-local',), allow_omissions=True)
         row = preview['listings'][0]
         self.assertEqual(len(row['files']['blocked']), len(names) + len(contents))
+        self.assertNotIn('node_modules', {item['path'] for item in row['files']['blocked']})
         config = team._connection(self.home)
         package = team._request(config, '/api/packages/' + self.first['id'] + '/acme-local')
         self.assertEqual({f['path'] for f in package['files']}, {'SKILL.md', 'alias.md', 'refs/example.txt', 'alias-dir/example.txt'})
         self.assertEqual(package['version'], row['version'])
         self.assertNotIn('example private content', json.dumps(preview))
 
-    def test_external_link_and_foreign_dependency_block_parents(self):
+    def test_github_skill_with_cache_entries_publishes_package_and_verifies(self):
+        self.configure()
+        root = self.home / '.skill-pilot/store/acme-main'
+        (root / '.DS_Store').write_bytes(b'finder')
+        (root / 'node_modules').mkdir()
+        (root / 'node_modules/dep.js').write_text('module.exports = 1;\n', encoding='utf-8')
+        preview = self.ok(self.a, '/api/team/listings/preview', {'skills': [{'name': 'acme-main'}]})
+        self.assertEqual(preview['errors'], [])
+        self.assertEqual(preview['omission_code'], '')
+        row = next(r for r in preview['listings'] if r['name'] == 'acme-main')
+        self.assertEqual(row['kind'], 'github')
+        self.assertIsNotNone(row['version'])
+        self.assertEqual(row['files']['blocked'], [])
+        self.assertNotIn('download_note', row)
+        applied = self.ok(self.a, '/api/team/listings/apply', {'review': preview['review']})
+        self.assertTrue(applied['matches'])
+        config = team._connection(self.home)
+        package = team._request(config, '/api/packages/' + self.first['id'] + '/acme-main')
+        self.assertEqual(package['version'], row['version'])
+        self.assertEqual({f['path'] for f in package['files']}, {'SKILL.md', 'examples/SKILL.example.md'})
+        verified = team.verify(self.other, 'acme-main', root)
+        self.assertTrue(verified['matches'])
+        self.assertEqual(verified['blocked'], [])
+
+    def test_self_made_skill_with_cache_and_case_variants_publishes_verifies_and_updates(self):
+        self.configure()
+        root = self.home / '.skill-pilot/store/acme-local'
+        (root / '.DS_Store').write_bytes(b'finder')
+        (root / '__pycache__').mkdir()
+        (root / '__pycache__/mod.pyc').write_bytes(b'pyc')
+        (root / '.Git').mkdir()
+        (root / '.Git/config').write_text('[core]\n', encoding='utf-8')
+        (root / 'Node_Modules').mkdir()
+        (root / 'Node_Modules/dep.js').write_text('module.exports = 1;\n', encoding='utf-8')
+        published = team.publish(self.home, ['acme-local'], confirmed=True)
+        self.assertTrue(published['matches'])
+        self.assertEqual(published['omission_code'], '')
+        self.assertEqual(published['listings'][0]['files']['blocked'], [])
+        config = team._connection(self.home)
+        package = team._request(config, '/api/packages/' + self.first['id'] + '/acme-local')
+        self.assertEqual({f['path'] for f in package['files']}, {'SKILL.md'})
+        verified = team.verify(self.other, 'acme-local', root)
+        self.assertTrue(verified['matches'])
+        self.assertEqual(verified['blocked'], [])
+        connection = team._connection_version(config)
+        team.update_listing(self.home, 'acme-local', connection)
+        manifest = root / 'SKILL.md'
+        manifest.write_text(manifest.read_text(encoding='utf-8') + '\n新版内容\n', encoding='utf-8')
+        team.update_listing(self.home, 'acme-local', connection)
+        updated = team._request(config, '/api/packages/' + self.first['id'] + '/acme-local')
+        self.assertNotEqual(updated['version'], package['version'])
+        self.assertEqual({f['path'] for f in updated['files']}, {'SKILL.md'})
+        self.assertTrue(team.verify(self.other, 'acme-local', root)['matches'])
+
+    def test_external_link_requires_consent_and_does_not_read_its_target(self):
         self.configure()
         root = self.home / '.skill-pilot/store/acme-local'
         outside = self.root / 'outside example'
         outside.write_text('example')
         (root / 'outside.txt').symlink_to(outside)
         self.registry(self.home, lambda skills: skills['acme-main'].update(requires=['acme-local']))
-        candidate = next(r for r in self.ok(self.a, '/api/team/listings/candidates')['skills'] if r['name'] == 'acme-local')
-        self.assertIn('文件夹外', candidate['unavailable'])
         plan = self.ok(self.a, '/api/team/listings/preview', {'skills': [{'name': 'acme-main'}]})
-        self.assertEqual({r['name'] for r in plan['errors']}, {'acme-main', 'acme-local'})
-        self.assertEqual(plan['listings'], [])
+        row = next(r for r in plan['listings'] if r['name'] == 'acme-local')
+        self.assertEqual(row['files']['blocked'][0]['path'], 'outside.txt')
+        self.assertIn('文件夹外', row['files']['blocked'][0]['reason'])
+        body = {'review': plan['review']}
+        status, result = self.request(self.a, '/api/team/listings/apply', body)
+        self.assertEqual(status, 409, result)
+        self.assertEqual(self.cards(), {})
+        applied = self.ok(self.a, '/api/team/listings/apply', {**body, 'allow_omissions': True})
+        self.assertFalse(applied['matches'])
+        checked = next(r for r in applied['verification'] if r['name'] == 'acme-local')
+        self.assertEqual(checked['missing'], ['outside.txt'])
+        self.assertNotIn('outside.txt', team._skill_manifest(team.settings(self.home), self.first['id'], 'acme-local'))
 
-    def test_blocked_skill_manifest_and_size_count_limits_propagate_to_dependents(self):
+    def test_required_manifest_and_count_limits_block_dependents_but_single_large_file_is_listed(self):
         self.enterContext(patch.multiple(team_hub, MAX_FILES=16, MAX_BLOB=1024 * 1024))
         self.configure()
         root = self.home / '.skill-pilot/store/acme-local'
@@ -1693,8 +1756,32 @@ class TeamTests(unittest.TestCase):
                 for i in range(team_hub.MAX_FILES):
                     (root / str(i)).touch()
             preview = self.ok(self.a, '/api/team/listings/preview', {'skills': [{'name': 'acme-main'}]})
-            self.assertEqual({r['name'] for r in preview['errors']}, {'acme-main', 'acme-local'}, scenario)
-            self.assertEqual(preview['listings'], [])
+            if scenario == 'size':
+                row = next(r for r in preview['listings'] if r['name'] == 'acme-local')
+                self.assertEqual(row['files']['blocked'][0]['path'], 'big.bin')
+                self.assertTrue(preview['omission_code'])
+            else:
+                self.assertEqual({r['name'] for r in preview['errors']}, {'acme-main', 'acme-local'}, scenario)
+                self.assertEqual(preview['listings'], [])
+
+    def test_readback_compares_the_saved_skill_files(self):
+        self.configure()
+        root = self.home / '.skill-pilot/store/acme-local'
+        (root / 'required.txt').write_text('required', encoding='utf-8')
+        read = self.hub.store._package
+
+        def altered(*args):
+            saved = read(*args)
+            files = [dict(f) for f in saved['files']]
+            next(f for f in files if f['path'] == 'required.txt')['path'] = 'unexpected.txt'
+            return {**saved, 'files': files, 'version': team_hub.package_version(files)}
+
+        with patch.object(self.hub.store, '_package', side_effect=altered):
+            result = team.publish(self.home, ['acme-local'], confirmed=True)
+        self.assertFalse(result['matches'])
+        self.assertEqual(result['verification'][0]['missing'], ['required.txt'])
+        self.assertEqual(result['verification'][0]['extra'], ['unexpected.txt'])
+        self.assertTrue(team.verify(self.other, 'acme-local', root)['matches'])
 
     def test_publication_requires_original_preview_and_no_local_changes(self):
         self.configure()

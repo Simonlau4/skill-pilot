@@ -3166,6 +3166,7 @@ class Handler(BaseHTTPRequestHandler):
                               'feedback_supported': True, 'feedback_configured': bool(self.server.feedback_webhook),
                               'feedback_attachments_supported': True,
                               'skill_file_upload': True,
+                              'deliverable_file_manifest': True,
                               'suggestions_supported': True,
                               'replaces_supported': True,
                               'docs_supported': True,
@@ -3214,7 +3215,7 @@ class Handler(BaseHTTPRequestHandler):
                 elif deliverable:
                     row = store._deliverable(deliverable[1], deliverable[2])
                     result = {k: row[k] for k in ('title', 'version', 'summary', 'skills', 'recipe',
-                                                  'file_count', 'size', 'updated_at')}
+                                                  'file_count', 'size', 'updated_at', 'files')}
                 elif doc_mine:
                     result = (store._put_doc(member['id'], doc_mine[1], data) if self.command == 'PUT' else
                               store._remove_doc(member['id'], doc_mine[1], query.get('expected_updated_at', [''])[0]))
