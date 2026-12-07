@@ -155,26 +155,84 @@ def search_code(name):
         return api('search/code?' + query).get('items', [])
 
 
-def verify_source(path, name):
-    """Only attribute an identical full skill tree, including historical trees."""
+VERIFY_SOURCE_MAX_CANDIDATES = 12
+VERIFY_SOURCE_MAX_COMMITS_PER_CANDIDATE = 20
+VERIFY_SOURCE_BUDGET_SECONDS = 25.0
+
+
+def _clean_repo_name(raw):
+    repo = raw.rstrip('.,;:)').removesuffix('.git').rstrip('.')
+    owner, _, name = repo.partition('/')
+    return repo if owner and name else None
+
+
+def _frontmatter_repo_hint(path):
+    """Extract an optional https://github.com/owner/repo hint from SKILL.md frontmatter."""
+    skill_md = Path(path) / 'SKILL.md'
+    if not skill_md.is_file():
+        return None
+    try:
+        text = skill_md.read_text(encoding='utf-8', errors='ignore')
+    except OSError:
+        return None
+    if not text.startswith('---\n') and not text.startswith('---\r\n'):
+        return None
+    lines = text.splitlines()
+    end = next((i for i in range(1, len(lines)) if lines[i].strip() == '---'), None)
+    if end is None:
+        return None
+    frontmatter = '\n'.join(lines[1:end])
+    match = re.search(r'https://github\.com/([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)', frontmatter)
+    return _clean_repo_name(match[1]) if match else None
+
+
+def verify_source(
+    path,
+    name,
+    *,
+    max_candidates=VERIFY_SOURCE_MAX_CANDIDATES,
+    max_commits=VERIFY_SOURCE_MAX_COMMITS_PER_CANDIDATE,
+    budget_seconds=VERIFY_SOURCE_BUDGET_SECONDS,
+):
+    """Only attribute an identical full skill tree, within a bounded API/time budget."""
     local_tree = git_tree(path)
     candidates = sorted(search_code(name), key=lambda item: Path(item['path']).parent.name != name)
-    # Previously verified source hints only prioritize a candidate; attribution
-    # still requires a fresh complete-tree content match.
+    # Previously verified source hints and frontmatter repo links only prioritize a candidate;
+    # attribution still requires a fresh complete-tree content match.
+    fm_repo = _frontmatter_repo_hint(path)
+    if fm_repo:
+        fm_key = fm_repo.lower()
+        matching = [item for item in candidates if item['repository']['full_name'].lower() == fm_key]
+        if matching:
+            rest = [item for item in candidates if item['repository']['full_name'].lower() != fm_key]
+            candidates = matching + rest
+        else:
+            candidates.insert(0, {'repository': {'full_name': fm_repo}, 'path': 'SKILL.md'})
     hint = attribution().get(name, {})
-    match = re.search(r'https://github.com/([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)', hint.get('source', ''))
-    if match and hint.get('source_path'):
+    match = re.search(r'https://github\.com/([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)', hint.get('source', ''))
+    repo_hint = _clean_repo_name(match[1]) if match else None
+    if repo_hint and hint.get('source_path'):
         path_hint = hint['source_path']
         manifest_hint = path_hint if path_hint.endswith('SKILL.md') else str(Path(path_hint) / 'SKILL.md')
-        candidates.insert(0, {'repository': {'full_name': match[1].removesuffix('.git')}, 'path': manifest_hint})
+        candidates.insert(0, {'repository': {'full_name': repo_hint}, 'path': manifest_hint})
     visited = set()
     standardized = any(p.name in {'SKILL.md', 'SKILL.example.md'} and p.parent != path for p in path.rglob('*'))
+    deadline = time.monotonic() + budget_seconds if budget_seconds is not None else None
+    any_budget_exhausted = False
+    time_exhausted = False
     for item in candidates:
         repo = item['repository']['full_name']
         manifest = item['path']
         folder = str(Path(manifest).parent)
         if (repo, folder) in visited:
             continue
+        if len(visited) >= max_candidates:
+            any_budget_exhausted = True
+            break
+        if deadline is not None and time.monotonic() >= deadline:
+            time_exhausted = True
+            any_budget_exhausted = True
+            break
         visited.add((repo, folder))
         if standardized:
             from .update_github import Reader
@@ -185,11 +243,28 @@ def verify_source(path, name):
                             'source_path': folder, 'commit': row['base_commit'], 'tree_sha': row['base_tree_sha'],
                             'confidence': '高', 'evidence': '标准处理后与上游这个历史版本的全部文件一致'}
             continue
+        if max_commits <= 0:
+            any_budget_exhausted = True
+            continue
         page = 1
-        while True:
-            query = urllib.parse.urlencode({'path': manifest, 'per_page': 100, 'page': page})
+        checked_commits = 0
+        while checked_commits < max_commits:
+            if deadline is not None and time.monotonic() >= deadline:
+                time_exhausted = True
+                any_budget_exhausted = True
+                break
+            per_page = min(100, max_commits - checked_commits)
+            query = urllib.parse.urlencode({'path': manifest, 'per_page': per_page, 'page': page})
             commits = api(f'repos/{repo}/commits?' + query)
             for commit in commits:
+                if deadline is not None and time.monotonic() >= deadline:
+                    time_exhausted = True
+                    any_budget_exhausted = True
+                    break
+                if checked_commits >= max_commits:
+                    any_budget_exhausted = True
+                    break
+                checked_commits += 1
                 sha = commit['sha']
                 upstream = api(f'repos/{repo}/git/commits/{sha}')['tree']['sha']
                 # Walk just the ancestor trees; large unrelated repository trees
@@ -205,8 +280,26 @@ def verify_source(path, name):
                     return {'source': 'https://github.com/' + repo, 'repository': repo,
                             'source_path': folder, 'commit': sha, 'tree_sha': upstream,
                             'confidence': '高', 'evidence': '与上游这个历史版本的全部文件一致'}
-            if len(commits) < 100:
+            if time_exhausted:
+                break
+            if len(commits) < per_page:
+                break
+            if checked_commits >= max_commits:
+                any_budget_exhausted = True
                 break
             page += 1
-    return {'source': '自制', 'source_path': '本机维护', 'confidence': '高',
-            'evidence': '未找到内容一致的上游版本，自制技能不检查更新'}
+        if time_exhausted:
+            break
+    if any_budget_exhausted:
+        return {
+            'source': '来源不明',
+            'source_path': '',
+            'confidence': '低',
+            'evidence': '查源达到候选、历史记录或时间预算上限，未能确认上游来源，可稍后手动补记或重新查源',
+        }
+    return {
+        'source': '自制',
+        'source_path': '本机维护',
+        'confidence': '高',
+        'evidence': '未找到内容一致的上游版本，自制技能不检查更新',
+    }
