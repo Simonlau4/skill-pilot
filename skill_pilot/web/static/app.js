@@ -11880,6 +11880,7 @@ let homeDotOrigin = [0, 0];
 let homeDotCenters = [];
 let homeMeasureQueued = false;
 let homeMeasureForce = false;
+let homeLayoutEpoch = 0;
 let homeHeroRect = null;
 let homeCtaRect = null;
 let homeAgents = [];
@@ -12288,7 +12289,11 @@ function playHomeIntro() {
   const bars = homeAgentCards.map(card => card.querySelector('.home-bar i')).filter(Boolean);
   const timeline = gsap.timeline({
     defaults: {ease: 'power3.out'},
-    onComplete: () => { homeIntroDone = true; homeIntroTimeline = null; },
+    onComplete: () => {
+      homeIntroDone = true;
+      homeIntroTimeline = null;
+      if (typeof homeMeasureDots === 'function') homeMeasureDots(true);
+    },
   });
   homeIntroTimeline = timeline;
   // 空数组会让 GSAP 在控制台报“target 找不到”，所以先滤掉空的目标。
@@ -12320,6 +12325,7 @@ function killHomeIntro() {
   // 直接把还没播完的画面推到终点，别留下半透明或隐藏的元素；不触发中途的数字回调。
   if (timeline) { timeline.progress(1, true); timeline.kill(); }
   homeIntroDone = true;
+  if (typeof homeMeasureDots === 'function') homeMeasureDots(true);
 }
 
 /* 从别的页面回首页：整体淡入上移 0.35 秒，不重播开场。 */
@@ -12405,6 +12411,7 @@ function homeMeasureDots(forceLayout = false) {
 }
 
 function scheduleHomeMeasure(forceLayout = false) {
+  homeLayoutEpoch += 1;
   homeHeroRect = null;
   homeCtaRect = null;
   if (!homeVisible) return;
@@ -12450,9 +12457,13 @@ function bindHomeAgents() {
     const rotateY = gsap.quickTo(card, 'rotationY', {duration: 0.5, ease: 'power3'});
     const lift = gsap.quickTo(card, 'y', {duration: 0.5, ease: 'power3'});
     let rect = null;
+    let rectEpoch = -1;
     let frame = 0;
     let lastX = 0, lastY = 0;
-    card.addEventListener('pointerenter', () => { rect = card.getBoundingClientRect(); });
+    card.addEventListener('pointerenter', () => {
+      rect = card.getBoundingClientRect();
+      rectEpoch = homeLayoutEpoch;
+    });
     card.addEventListener('pointermove', event => {
       if (!homeMotionOn || !homeIntroDone) return;
       lastX = event.clientX;
@@ -12460,7 +12471,11 @@ function bindHomeAgents() {
       if (frame) return;
       frame = requestAnimationFrame(() => {
         frame = 0;
-        const box = rect || (rect = card.getBoundingClientRect());
+        if (!rect || rectEpoch !== homeLayoutEpoch) {
+          rect = card.getBoundingClientRect();
+          rectEpoch = homeLayoutEpoch;
+        }
+        const box = rect;
         if (!box.width || !box.height) return;
         rotateY(((lastX - box.left) / box.width - 0.5) * 10);
         rotateX(-((lastY - box.top) / box.height - 0.5) * 10);
@@ -12470,6 +12485,7 @@ function bindHomeAgents() {
     card.addEventListener('pointerleave', () => {
       if (frame) { cancelAnimationFrame(frame); frame = 0; }
       rect = null;
+      rectEpoch = -1;
       if (!homeIntroDone) return;
       rotateX(0); rotateY(0); lift(0);
     });
