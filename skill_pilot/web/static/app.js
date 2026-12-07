@@ -227,7 +227,9 @@ function setToastReminder(item, reminder) {
   next.className = 'toast-reminder';
   next.innerHTML = `${icon('info')}<span>${escape(text)}</span>`;
   if (body) {
-    body.append(next);
+    const actions = body.querySelector('.toast-actions');
+    if (actions && typeof body.insertBefore === 'function') body.insertBefore(next, actions);
+    else body.append(next);
     return;
   }
   const message = item.querySelector('p');
@@ -288,8 +290,261 @@ function syncToastReminders() {
   }
 }
 
-function toast({text, reminder = '', tone = 'ok', undo = null, sticky = false, error_id = '', reminderSource = null}) {
+const TOAST_SKILL_PREVIEW = 8;
+const FAILURE_STAGE_LABELS = {download: '下载失败', install: '安装失败', review: '等你核对'};
+
+function toastSkillName(name) {
+  if (!name) return '';
+  return typeof titleOf === 'function' ? titleOf(name) : String(name);
+}
+
+/* 去掉后端或单条报错里重复带上的技能名前缀，再收尾标点，方便按原因归类。 */
+function normalizeFailureReason(entry, displayName) {
+  let reason = String(entry?.error || '').trim();
+  const prefixes = [displayName, entry?.name].filter(Boolean);
+  for (const prefix of prefixes) {
+    if (reason.startsWith(`${prefix}：`) || reason.startsWith(`${prefix}:`)) {
+      reason = reason.slice(prefix.length + 1).trim();
+      break;
+    }
+  }
+  reason = reason.replace(/[；;]+$/g, '').replace(/。{2,}/g, '。').trim();
+  return reason || '原因未知';
+}
+
+/* 把同阶段、同原因的失败技能合到一组，避免同一句报错重复刷屏。 */
+function groupJobFailures(failed) {
+  const groups = new Map();
+  for (const entry of failed || []) {
+    if (!entry) continue;
+    const displayName = toastSkillName(entry.name) || '未知技能';
+    const stage = typeof entry.stage === 'string' ? entry.stage : '';
+    const stageLabel = FAILURE_STAGE_LABELS[stage] || '';
+    const reason = normalizeFailureReason(entry, displayName);
+    const key = `${stageLabel}\0${reason}`;
+    if (!groups.has(key)) groups.set(key, {stage, stageLabel, reason, names: [], seen: new Set(), errorIds: []});
+    const group = groups.get(key);
+    if (!group.seen.has(displayName)) {
+      group.seen.add(displayName);
+      group.names.push(displayName);
+    }
+    if (entry.error_id && !group.errorIds.includes(entry.error_id)) group.errorIds.push(entry.error_id);
+  }
+  return [...groups.values()].map(({stage, stageLabel, reason, names, errorIds}) => ({
+    stage, stageLabel, reason, names, errorIds,
+  }));
+}
+
+function buildJobToastReport(job) {
+  if (!job || !['failed', 'attention'].includes(job.status)) return null;
+  const rawSucceeded = job.kind === 'update' ? (job.updated || []) : (job.completed || []);
+  const succeeded = [];
+  const seenSucceeded = new Set();
+  for (const name of rawSucceeded) {
+    const label = toastSkillName(name);
+    if (label && !seenSucceeded.has(label)) {
+      seenSucceeded.add(label);
+      succeeded.push(label);
+    }
+  }
+  let failureGroups = [];
+  if (Array.isArray(job.failed) && job.failed.length) {
+    failureGroups = groupJobFailures(job.failed);
+  } else if (Array.isArray(job.conflicts) && job.conflicts.length) {
+    const map = new Map();
+    for (const conflict of job.conflicts) {
+      const reason = String(conflict?.message || '与当前状态冲突').replace(/[；;]+$/g, '').trim() || '与当前状态冲突';
+      const skill = toastSkillName(conflict?.skill || conflict?.name || '');
+      const who = conflict?.agent ? (typeof nameOf === 'function' ? nameOf(conflict.agent) : conflict.agent) : '';
+      const label = who && skill ? `${who} · ${skill}` : (skill || who || '冲突项');
+      if (!map.has(reason)) map.set(reason, {stage: '', stageLabel: '', reason, names: [], errorIds: []});
+      const group = map.get(reason);
+      if (!group.names.includes(label)) group.names.push(label);
+    }
+    failureGroups = [...map.values()];
+  } else if (job.status === 'attention' && job.attention === 'confirmation' && Array.isArray(job.new_impacts) && job.new_impacts.length) {
+    const map = new Map();
+    for (const impact of job.new_impacts) {
+      const reason = String(impact?.reason || '影响有变化。').replace(/[。.]$/, '') + '。';
+      const detail = typeof jobImpactText === 'function' ? jobImpactText(impact) : '';
+      if (!map.has(reason)) map.set(reason, {stage: '', stageLabel: '', reason, names: [], errorIds: []});
+      const group = map.get(reason);
+      if (detail && !group.names.includes(detail)) group.names.push(detail);
+    }
+    failureGroups = [...map.values()];
+  }
+  if (!failureGroups.length) return null;
+  const failedCount = failureGroups.reduce((sum, group) => sum + Math.max(group.names.length, 1), 0);
+  const partial = succeeded.length > 0;
+  const titles = {
+    update: partial ? '更新部分完成' : '更新未完成',
+    team_publish: partial ? '上架更新部分完成' : '上架更新未完成',
+    install: partial ? '安装部分完成' : (job.status === 'attention' ? '安装需要处理' : '安装未完成'),
+    github_install: partial ? '安装部分完成' : (job.status === 'attention' ? '安装需要处理' : '安装未完成'),
+    assignment: partial ? '分配部分完成' : (job.status === 'attention' ? '分配需要处理' : '分配未完成'),
+    cleanup_withdraw: partial ? '清理部分完成' : (job.status === 'attention' ? '清理需要处理' : '清理未完成'),
+    cleanup_delete: partial ? '清理部分完成' : (job.status === 'attention' ? '清理需要处理' : '清理未完成'),
+    restore: partial ? '恢复部分完成' : '恢复未完成',
+  };
+  const succeededLabel = job.kind === 'update' ? '已更新'
+    : (['install', 'github_install'].includes(job.kind) ? '已安装' : '已完成');
+  const failedLabel = job.kind === 'update' ? '未更新'
+    : (job.status === 'attention' ? '待处理' : '未完成');
+  const errorId = job.error_id || (job.failed || []).find(entry => entry?.error_id)?.error_id || '';
+  return {
+    title: titles[job.kind] || (partial ? '部分完成' : (job.status === 'attention' ? '需要处理' : '操作未完成')),
+    partial,
+    succeededLabel,
+    failedLabel,
+    succeeded,
+    failedCount,
+    failureGroups,
+    errorId,
+  };
+}
+
+function buildToastSkillChips(names) {
+  const wrap = document.createElement('div');
+  wrap.className = 'toast-skills';
+  const hiddenChips = [];
+  names.forEach((name, index) => {
+    const chip = document.createElement('span');
+    chip.className = 'toast-skill';
+    chip.textContent = name;
+    if (index >= TOAST_SKILL_PREVIEW) {
+      chip.hidden = true;
+      hiddenChips.push(chip);
+    }
+    wrap.append(chip);
+  });
+  if (hiddenChips.length) {
+    const more = document.createElement('button');
+    more.type = 'button';
+    more.className = 'toast-more';
+    more.setAttribute('aria-expanded', 'false');
+    more.textContent = `展开其余 ${hiddenChips.length} 个`;
+    more.addEventListener('click', () => {
+      const expanded = more.getAttribute('aria-expanded') === 'true';
+      for (const chip of hiddenChips) chip.hidden = expanded;
+      more.setAttribute('aria-expanded', expanded ? 'false' : 'true');
+      more.textContent = expanded ? `展开其余 ${hiddenChips.length} 个` : '收起';
+    });
+    wrap.append(more);
+  }
+  return wrap;
+}
+
+function renderToastReport(item, report, {reminder, tone, undo, error_id, close}) {
+  const svgIcon = name => typeof icon === 'function' ? icon(name) : '';
+  item.className = 'toast toast-report'
+    + (tone === 'error' ? ' toast-error' : '')
+    + (report.partial ? ' toast-partial' : '');
+
+  const body = document.createElement('div');
+  body.className = 'toast-body';
+
+  const head = document.createElement('div');
+  head.className = 'toast-head';
+  const titleWrap = document.createElement('div');
+  titleWrap.className = 'toast-title-wrap';
+  titleWrap.innerHTML = `${svgIcon('warning')}<p class="toast-title">${escape(report.title)}</p>`;
+  const counts = document.createElement('div');
+  counts.className = 'toast-counts';
+  if (report.succeeded.length) {
+    const okCount = document.createElement('span');
+    okCount.className = 'toast-count toast-count-ok';
+    okCount.textContent = `${report.succeededLabel} ${report.succeeded.length}`;
+    counts.append(okCount);
+  }
+  const failCount = document.createElement('span');
+  failCount.className = 'toast-count toast-count-fail';
+  failCount.textContent = `${report.failedLabel} ${report.failedCount}`;
+  counts.append(failCount);
+  titleWrap.append(counts);
+  head.append(titleWrap, close);
+  body.append(head);
+
+  const sections = document.createElement('div');
+  sections.className = 'toast-sections';
+
+  if (report.succeeded.length) {
+    const okSection = document.createElement('section');
+    okSection.className = 'toast-section toast-section-ok';
+    const okLabel = document.createElement('p');
+    okLabel.className = 'toast-section-title';
+    okLabel.innerHTML = `${svgIcon('check-circle')}<span>${escape(report.succeededLabel)}（${report.succeeded.length}）</span>`;
+    okSection.append(okLabel, buildToastSkillChips(report.succeeded));
+    sections.append(okSection);
+  }
+
+  const failSection = document.createElement('section');
+  failSection.className = 'toast-section toast-section-fail';
+  if (report.succeeded.length) {
+    const failLabel = document.createElement('p');
+    failLabel.className = 'toast-section-title';
+    failLabel.innerHTML = `${svgIcon('warning')}<span>${escape(report.failedLabel)}（${report.failedCount}）</span>`;
+    failSection.append(failLabel);
+  }
+  const reasonList = document.createElement('ul');
+  reasonList.className = 'toast-reason-list';
+  for (const group of report.failureGroups) {
+    const row = document.createElement('li');
+    row.className = 'toast-reason-item';
+    const reason = document.createElement('p');
+    reason.className = 'toast-reason-text';
+    reason.innerHTML = `${group.stageLabel ? `<span class="toast-stage">${escape(group.stageLabel)}</span>` : ''}${escape(group.reason)}`;
+    row.append(reason);
+    if (group.names.length) row.append(buildToastSkillChips(group.names));
+    reasonList.append(row);
+  }
+  failSection.append(reasonList);
+  sections.append(failSection);
+
+  body.append(sections);
+  item.append(body);
+
+  if (reminder) setToastReminder(item, reminder);
+
+  const actions = document.createElement('div');
+  actions.className = 'toast-actions';
+  if (tone === 'error' && error_id) appendFeedback(actions, error_id);
+  if (undo) {
+    const button = document.createElement('button');
+    button.type = 'button';
+    button.className = 'btn btn-small';
+    button.textContent = '撤销';
+    button.addEventListener('click', async () => {
+      button.disabled = true;
+      try {
+        const done = await undo(button);
+        if (done === false) { button.disabled = false; return; }
+        item.remove();
+      } catch (error) {
+        button.disabled = false;
+        toast({error_id: error.error_id, text: error.message, tone: 'error', sticky: true});
+      }
+    });
+    item._undoButton = button;
+    actions.append(button);
+  }
+  if (actions.children.length || actions.innerHTML) body.append(actions);
+}
+
+function toast({text, reminder = '', tone = 'ok', undo = null, sticky = false, error_id = '', reminderSource = null, report = null}) {
   const item = document.createElement('div');
+  const close = document.createElement('button');
+  close.type = 'button';
+  close.className = 'toast-close';
+  close.textContent = '关闭';
+  close.setAttribute('aria-label', '关闭这条提示');
+  close.addEventListener('click', () => item.remove());
+  if (report && typeof renderToastReport === 'function') {
+    renderToastReport(item, report, {reminder, tone, undo, error_id, close});
+    if (reminderSource) item._reminderSource = reminderSource;
+    $('toasts').prepend(item);
+    if (!sticky && tone !== 'error') autoDismiss(item, undo || reminder ? 20000 : 6000);
+    return;
+  }
   item.className = 'toast' + (tone === 'error' ? ' toast-error' : '');
   const message = document.createElement('p');
   message.textContent = text;
@@ -315,11 +570,6 @@ function toast({text, reminder = '', tone = 'ok', undo = null, sticky = false, e
     item._undoButton = button;
     item.append(button);
   }
-  const close = document.createElement('button');
-  close.className = 'toast-close';
-  close.textContent = '关闭';
-  close.setAttribute('aria-label', '关闭这条提示');
-  close.addEventListener('click', () => item.remove());
   item.append(close);
   $('toasts').prepend(item);
   if (!sticky && tone !== 'error') autoDismiss(item, undo || reminder ? 20000 : 6000);
@@ -842,15 +1092,31 @@ function jobActionButton(job, action) {
     aria-label="${escape(label + '：' + (job.summary || '后台任务'))}" ${locked ? 'disabled' : ''}>${label}</button>`;
 }
 
+function jobCardStatusLine(job) {
+  if (['failed', 'attention'].includes(job?.status) && Array.isArray(job.failed) && job.failed.length) {
+    const doneList = job.kind === 'update' ? (job.updated || []) : (job.completed || []);
+    const doneVerb = job.kind === 'update' ? '已更新' : '已完成';
+    const failVerb = job.kind === 'update' ? '未更新' : '未完成';
+    if (doneList.length) {
+      const shown = doneList.slice(0, 4).map(toastSkillName).join('、');
+      const namesText = doneList.length <= 4 ? `（${shown}）` : `（${shown} 等）`;
+      return `${doneVerb} ${doneList.length} 个${namesText}，${failVerb} ${job.failed.length} 个：`;
+    }
+    return `${job.failed.length} 个技能${failVerb}：`;
+  }
+  return jobStatusLine(job);
+}
+
 function jobItemHtml(job) {
   const status = jobStatusInfo(job);
   const actions = jobActions(job);
+  const statusLine = typeof jobCardStatusLine === 'function' ? jobCardStatusLine(job) : jobStatusLine(job);
   return `<li class="job-item job-${escape(job.status)}" data-job-id="${escape(job.id)}">
     <div class="job-head">
       <p class="job-summary">${escape(job.summary || '后台任务')}</p>
       <span class="tag ${status.tone}">${escape(status.label)}</span>
     </div>
-    <p class="job-status">${escape(jobStatusLine(job))}</p>
+    <p class="job-status">${escape(statusLine)}</p>
     ${jobReminderHtml(job)}
     ${['failed', 'attention'].includes(job.status) ? feedbackButton(job.error_id) : ''}
     ${jobConflictHtml(job)}${jobFailedHtml(job)}${jobImpactHtml(job)}
@@ -1339,10 +1605,17 @@ function finishJobs(finished) {
           ? button => undoJob(reminderSource.job || initialJob, button, reminderSource)
           : null,
       });
-    } else if (job.status === 'failed') {
-      toast({text: jobStatusLine(job), reminder: jobReminderText(initialJob), reminderSource, error_id: job.error_id, tone: 'error', sticky: true});
-    } else if (job.status === 'attention') {
-      toast({text: jobStatusLine(job), reminder: jobReminderText(initialJob), reminderSource, error_id: job.error_id, tone: 'error', sticky: true});
+    } else if (job.status === 'failed' || job.status === 'attention') {
+      const report = typeof buildJobToastReport === 'function' ? buildJobToastReport(job) : null;
+      toast({
+        text: jobStatusLine(job),
+        report,
+        reminder: jobReminderText(initialJob),
+        reminderSource,
+        error_id: job.error_id || report?.errorId || '',
+        tone: 'error',
+        sticky: true,
+      });
     }
   }
   for (const key of packKeys) announcePackBatch(key, state.jobs);

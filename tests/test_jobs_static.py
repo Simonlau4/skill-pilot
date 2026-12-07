@@ -299,6 +299,152 @@ if (pendingCalls !== 1 || skillBarCalls !== 1) fail('回到技能页后应照常
         # 任务入口所在的页头比这个临时层级高，任务列表的标题和关闭按钮才不会被提示条挡住。
         self.assertRegex(css, r'\.topbar \{[^}]*z-index: var\(--z-header\)')
 
+    def test_structured_failure_toast_groups_reasons_and_separates_succeeded_and_failed(self):
+        app = source()
+        parts = [
+            line(app, 'const TOAST_SKILL_PREVIEW = '),
+            line(app, 'const FAILURE_STAGE_LABELS = '),
+            block(app, 'function toastSkillName('),
+            block(app, 'function normalizeFailureReason('),
+            block(app, 'function groupJobFailures('),
+            block(app, 'function buildJobToastReport('),
+            block(app, 'function buildToastSkillChips('),
+            block(app, 'function renderToastReport('),
+            block(app, 'function setToastReminder('),
+            block(app, 'function toast('),
+            block(app, 'function jobStatusLine('),
+            block(app, 'function jobCardStatusLine('),
+            block(app, 'function pastTense('),
+        ]
+        script = '\n'.join(parts) + r'''
+const assert = require('node:assert/strict');
+const titles = new Map([
+  ['s1', '书籍转技能'], ['s2', 'AI 动态摘要'], ['s3', '方案压力测试'], ['s4', '视频导演制作'],
+  ['f1', '桌面应用操作'], ['f2', 'HTML 图解回答'], ['f3', '设计风格顾问'], ['f4', '界面设计优化'], ['f5', 'shadcn 组件管理'],
+]);
+const titleOf = name => titles.get(name) || name;
+const escape = s => String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+const icon = name => `<svg class="ico"><use href="#sp-${name}"/></svg>`;
+function makeEl(tag) {
+  const el = {
+    tag, _classes: new Set(), _listeners: {}, textContent: '', innerHTML: '', children: [], attrs: {}, parent: null, hidden: false,
+    get className() { return [...this._classes].join(' '); },
+    set className(val) { this._classes = new Set(String(val || '').split(/\s+/).filter(Boolean)); },
+    classList: {
+      add(...cs) { for (const c of cs) el._classes.add(c); },
+      remove(...cs) { for (const c of cs) el._classes.delete(c); },
+      contains(c) { return el._classes.has(c); },
+    },
+    append(...nodes) { for (const n of nodes) { n.parent = this; this.children.push(n); } },
+    prepend(n) { n.parent = this; this.children.unshift(n); },
+    insertBefore(n, ref) {
+      const idx = this.children.indexOf(ref);
+      n.parent = this;
+      if (idx === -1) this.children.push(n); else this.children.splice(idx, 0, n);
+    },
+    insertAdjacentHTML(_where, html) { this.innerHTML += html; },
+    setAttribute(k, v) { this.attrs[k] = String(v); },
+    getAttribute(k) { return this.attrs[k] ?? null; },
+    addEventListener(type, fn) { (this._listeners[type] ||= []).push(fn); },
+    click() { for (const fn of (this._listeners.click || [])) fn({target: this}); },
+    remove() { if (this.parent) this.parent.children = this.parent.children.filter(c => c !== this); this.parent = null; },
+    querySelector(sel) {
+      for (const child of this.children) {
+        if ((sel.startsWith('.') && child._classes.has(sel.slice(1))) || child.tag === sel) return child;
+        const found = child.querySelector(sel);
+        if (found) return found;
+      }
+      return null;
+    },
+    querySelectorAll(sel, out = []) {
+      for (const child of this.children) {
+        if ((sel.startsWith('.') && child._classes.has(sel.slice(1))) || child.tag === sel) out.push(child);
+        child.querySelectorAll(sel, out);
+      }
+      return out;
+    },
+  };
+  return el;
+}
+const toasts = makeEl('div');
+const document = {createElement: makeEl};
+const $ = id => id === 'toasts' ? toasts : makeEl('div');
+function autoDismiss() {}
+function appendFeedback(el, id) { if (id) el.insertAdjacentHTML('beforeend', `<button data-feedback="${id}">反馈问题</button>`); }
+
+// 1. Partial update with 4 succeeded and 5 failed for the same reason -> grouped into 1 reason block.
+const partialUpdate = {
+  kind: 'update', status: 'failed',
+  updated: ['s1', 's2', 's3', 's4'],
+  failed: ['f1', 'f2', 'f3', 'f4', 'f5'].map(name => ({
+    name, stage: 'download', error: '仓库读取超时或工具暂时不可用，请稍后重试。', error_id: 'err-1',
+  })),
+};
+const report = buildJobToastReport(partialUpdate);
+assert.equal(report.title, '更新部分完成');
+assert.equal(report.partial, true);
+assert.deepEqual(report.succeeded, ['书籍转技能', 'AI 动态摘要', '方案压力测试', '视频导演制作']);
+assert.equal(report.failedCount, 5);
+assert.equal(report.failureGroups.length, 1);
+assert.equal(report.failureGroups[0].stageLabel, '下载失败');
+assert.equal(report.failureGroups[0].reason, '仓库读取超时或工具暂时不可用，请稍后重试。');
+assert.deepEqual(report.failureGroups[0].names, ['桌面应用操作', 'HTML 图解回答', '设计风格顾问', '界面设计优化', 'shadcn 组件管理']);
+assert.equal(report.errorId, 'err-1');
+
+toast({text: 'fallback', report, reminder: 'Codex、Cursor 需新开对话才会加载新版技能', tone: 'error', sticky: true, error_id: report.errorId});
+const card = toasts.children[0];
+assert(card.classList.contains('toast-report'));
+assert(card.classList.contains('toast-partial'));
+assert.equal(card.querySelectorAll('.toast-reason-item').length, 1);
+assert.equal(card.querySelector('.toast-section-ok').querySelectorAll('.toast-skill').length, 4);
+assert.equal(card.querySelector('.toast-section-fail').querySelectorAll('.toast-skill').length, 5);
+assert.match(card.querySelector('.toast-reminder').innerHTML, /Codex、Cursor/);
+assert.match(card.querySelector('.toast-actions').innerHTML, /data-feedback="err-1"/);
+
+// 2. Strips redundant skill prefix and collapses double periods; separates distinct reasons.
+const mixedFailure = {
+  kind: 'update', status: 'failed', updated: [],
+  failed: [
+    {name: 'f1', stage: 'install', error: '桌面应用操作：文件被占用。。'},
+    {name: 'f2', stage: 'install', error: 'f2：文件被占用。'},
+    {name: 'f3', stage: 'review', error: '本地有未保存修改；'},
+  ],
+};
+const mixed = buildJobToastReport(mixedFailure);
+assert.equal(mixed.title, '更新未完成');
+assert.equal(mixed.partial, false);
+assert.equal(mixed.failureGroups.length, 2);
+assert.equal(mixed.failureGroups[0].reason, '文件被占用。');
+assert.deepEqual(mixed.failureGroups[0].names, ['桌面应用操作', 'HTML 图解回答']);
+assert.equal(mixed.failureGroups[1].stageLabel, '等你核对');
+assert.equal(mixed.failureGroups[1].reason, '本地有未保存修改');
+
+// 3. Overflow preview toggles >8 skill chips cleanly.
+const manySkills = Array.from({length: 10}, (_, i) => ({name: `skill-${i + 1}`, stage: 'download', error: '超时'}));
+const manyReport = buildJobToastReport({kind: 'update', status: 'failed', updated: [], failed: manySkills});
+toasts.children = [];
+toast({text: 'fallback', report: manyReport, tone: 'error', sticky: true});
+const manyCard = toasts.children[0];
+const chips = manyCard.querySelectorAll('.toast-skill');
+assert.equal(chips.length, 10);
+assert.equal(chips.filter(c => c.hidden).length, 2);
+const moreBtn = manyCard.querySelector('.toast-more');
+assert.equal(moreBtn.textContent, '展开其余 2 个');
+moreBtn.click();
+assert.equal(chips.filter(c => c.hidden).length, 0);
+assert.equal(moreBtn.getAttribute('aria-expanded'), 'true');
+assert.equal(moreBtn.textContent, '收起');
+moreBtn.click();
+assert.equal(chips.filter(c => c.hidden).length, 2);
+assert.equal(moreBtn.getAttribute('aria-expanded'), 'false');
+
+// 4. Plain failure without structured arrays returns null; jobCardStatusLine stays concise.
+assert.equal(buildJobToastReport({kind: 'update', status: 'failed', message: '网络异常'}), null);
+assert.equal(jobCardStatusLine(partialUpdate), '已更新 4 个（书籍转技能、AI 动态摘要、方案压力测试、视频导演制作），未更新 5 个：');
+'''
+        result = subprocess.run(['node', '-e', script], capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
 
 if __name__ == '__main__':
     unittest.main()
