@@ -528,6 +528,13 @@ def apply(review, names, choices=None, confirmed=False, merge_ids=None, confirm_
         groups.append(sorted(lark_names))
     completed, failed, updated, unchanged, normalization_results = [], [], [], [], {}
     batch = uuid.uuid4().hex
+    def _attach_completed(error):
+        error.operations = completed
+        error.updated = updated
+        error.new_session_agents = [a for item in completed for a in item.get('new_session_agents', [])]
+        error.operation_new_session_agents = {
+            item['id']: list(item.get('new_session_agents') or []) for item in completed if item.get('id')
+        }
     for index, group in enumerate(groups):
         try:
             if group[0] in lark_names and any(
@@ -561,12 +568,7 @@ def apply(review, names, choices=None, confirmed=False, merge_ids=None, confirm_
             if group[-1] in unchanged:
                 continue
         except operations.RollbackError as error:
-            error.operations = completed
-            error.updated = updated
-            error.new_session_agents = [a for item in completed for a in item.get('new_session_agents', [])]
-            error.operation_new_session_agents = {
-                item['id']: list(item.get('new_session_agents') or []) for item in completed if item.get('id')
-            }
+            _attach_completed(error)
             raise
         except (ValueError, OSError) as error:
             if len(names) == 1 and progress is None:
@@ -583,14 +585,9 @@ def apply(review, names, choices=None, confirmed=False, merge_ids=None, confirm_
         except Exception as error:
             unexecuted = [name for pending_group in groups[index:] for name in pending_group]
             if completed or unexecuted:
-                error.operations = completed
-                error.updated = updated
+                _attach_completed(error)
                 error.failed = failed + [{'name': name, 'error': '更新没能完成，请稍后重试。'} for name in unexecuted]
                 error.remaining = [row['name'] for row in error.failed]
-                error.new_session_agents = [a for item in completed for a in item.get('new_session_agents', [])]
-                error.operation_new_session_agents = {
-                    item['id']: list(item.get('new_session_agents') or []) for item in completed if item.get('id')
-                }
             raise
         else:
             completed.append({**result, 'skills': group})

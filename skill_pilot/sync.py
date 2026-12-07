@@ -1,7 +1,6 @@
 from .platform_support import readlink
 """M2 reconciliation keeps existing entry paths, including compatibility aliases."""
 import contextvars
-import os
 from contextlib import contextmanager
 from pathlib import Path
 
@@ -65,7 +64,7 @@ def reconcile(registry, home, guard):
     return changed
 
 
-def visibility(home, catalog=None):
+def visibility(home, catalog=None, *, digest=True, root_cache=None):
     """User skills only; no discovery, plugin execution or session startup."""
     from .scan import is_disabled, scan_root
     home = Path(home)
@@ -76,18 +75,34 @@ def visibility(home, catalog=None):
             raise ValueError(p['name'] + ' 的停用设置没能读懂，请先修复后再预览。')
     result = {}
     cache = {}
+    manifest_cache = {}
+    scanned = {} if root_cache is None else root_cache
     for profile in catalog:
         available, automatic, versions = {}, {}, {}
         for relative in profile["skill_roots"]:
             root = home / relative
-            inventory = scan_root(root, profile['nested'], cache, excluded=profiles.exclusions(root, home))
+            recursive = bool(profiles.root_nested(relative, catalog))
+            cache_key = (relative, recursive)
+            inventory = scanned.get(cache_key)
+            if inventory is None:
+                inventory = scan_root(
+                    root, recursive, cache,
+                    excluded=profiles.exclusions(root, home), digest=digest,
+                    manifest_cache=manifest_cache,
+                )
+                scanned[cache_key] = inventory
             if inventory["errors"]:
                 raise ValueError("有技能目录没能完整读取，请解决后重新预览。")
             for skill in inventory["skills"]:
-                if not skill["valid"] or (profile['disable'] and is_disabled(skill, disabled[profile['id']])):
+                if not skill["valid"]:
+                    continue
+                if not profile['nested'] and Path(skill["path"]).parent != root:
+                    continue
+                if profile['disable'] and is_disabled(skill, disabled[profile['id']]):
                     continue
                 available.setdefault(skill["name"], skill)
-                versions.setdefault(skill["name"], set()).add(skill["digest"])
+                if digest:
+                    versions.setdefault(skill["name"], set()).add(skill["digest"])
                 if profiles.manual_only(skill, profile):
                     continue
                 automatic.setdefault(skill["name"], skill)
@@ -109,23 +124,33 @@ def external_disable_rules(registry, home):
     return result
 
 
-def externally_disabled(name, skill, agent, home, rules, planned=False):
+def externally_disabled(name, skill, agent, home, rules, planned=False, *, catalog=None):
     from .scan import is_disabled
     if agent not in rules:
         return False
-    profile = profiles.by_id(home)[agent]
+    agent_rules = rules[agent]
+    if not agent_rules['names'] and not agent_rules['paths']:
+        return False
+    if name in agent_rules['names']:
+        return True
+    if not agent_rules['paths']:
+        return False
+    profile = (catalog if catalog is not None else profiles.by_id(home))[agent]
     entries = list(skill.get('entries', []))
     if planned:
         entries += assignment_entries(name, sorted(set(skill['assigned_agents']) | {agent}), home)
     paths = [Path(home) / '.skill-pilot/store' / name]
     paths += [Path(home) / e for e in entries if profiles.reads(profile, e)]
-    return any(is_disabled({'name': name, 'path': str(path)}, rules[agent]) for path in paths)
+    return any(is_disabled({'name': name, 'path': str(path)}, agent_rules) for path in paths)
 
 
-def effective_assignments(registry, home, rules=None):
+def effective_assignments(registry, home, rules=None, *, catalog=None):
     rules = external_disable_rules(registry, home) if rules is None else rules
+    if not any(r['names'] or r['paths'] for r in rules.values()):
+        return {name: list(skill['assigned_agents']) for name, skill in registry['skills'].items()}
+    catalog = profiles.by_id(home) if catalog is None else catalog
     return {name: [agent for agent in skill['assigned_agents']
-                   if not externally_disabled(name, skill, agent, home, rules)]
+                   if not externally_disabled(name, skill, agent, home, rules, catalog=catalog)]
             for name, skill in registry['skills'].items()}
 
 
@@ -222,9 +247,10 @@ def assignment_entries(name, agents, home=None, catalog=None):
 def disabled_lists(registry, home, agent_ids=None):
     catalog = profiles.managed(home, agent_ids)
     external = external_disable_rules(registry, home)
+    by_id = {p['id']: p for p in catalog}
     return {p['id']: sorted(name for name, skill in registry['skills'].items()
                            if p['id'] not in skill['assigned_agents'] and
-                           not externally_disabled(name, skill, p['id'], home, external) and
+                           not externally_disabled(name, skill, p['id'], home, external, catalog=by_id) and
                            any(profiles.reads(p, entry) and
                                any(q['id'] in skill['assigned_agents'] and profiles.reads(q, entry) for q in catalog)
                                for entry in skill.get('entries', [])))
@@ -240,14 +266,35 @@ def reconcile_disabled(registry, home, checked):
 
 def cell_notes(registry, home, agent_ids=None):
     catalog = profiles.managed(home, agent_ids)
-    result = {}
-    for name, skill in registry['skills'].items():
-        assigned = set(skill['assigned_agents'])
-        entries = assignment_entries(name, assigned, home, catalog)
-        result[name] = {p['id']: p['name'] + ' 里已自动停用' for p in catalog
-                        if p['disable'] and p['id'] not in assigned and
-                        any(profiles.reads(p, entry) for entry in entries)}
-    return result
+    disableable = [p for p in catalog if p['disable']]
+    if not disableable:
+        return {name: {} for name in registry['skills']}
+    def build():
+        memo = {}
+        result = {}
+        for name, skill in registry['skills'].items():
+            assigned = set(skill['assigned_agents'])
+            single = bool(name) and name not in ('.', '..') and '/' not in name and '\\' not in name
+            if single:
+                key = frozenset(assigned)
+                cached = memo.get(key)
+                if cached is None:
+                    entries = assignment_entries(name, assigned, home, catalog)
+                    cached = {p['id']: p['name'] + ' 里已自动停用' for p in disableable
+                              if p['id'] not in assigned and
+                              any(profiles.reads(p, entry) for entry in entries)}
+                    memo[key] = cached
+                result[name] = dict(cached)
+            else:
+                entries = assignment_entries(name, assigned, home, catalog)
+                result[name] = {p['id']: p['name'] + ' 里已自动停用' for p in disableable
+                                if p['id'] not in assigned and
+                                any(profiles.reads(p, entry) for entry in entries)}
+        return result
+    if _resolved_dirs.get() is not None:
+        return build()
+    with reuse_directory_lookups():
+        return build()
 
 
 def notes(home, agent_ids=None):

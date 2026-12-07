@@ -108,63 +108,86 @@ def sync_running_build():
     return dict(RUNNING_BUILD)
 
 
+_PATH_CLAUSE_RE = re.compile(r"(?<![\w.])(?:[A-Za-z]:[\\/]|\\\\|/|~[\\/])[^\r\n'\"<>|，；：。]*")
+_SECRET_KEY_RE = re.compile(r'key|token|secret|password|url|name', re.I)
+
+
+class _Sanitizer:
+    __slots__ = ('variants', 'variants_re', 'hosts_re', 'host_res', 'user_res')
+
+    def __init__(self, home, extra_secrets=()):
+        private = Path(home) / '.skill-pilot'
+        hidden = {value for value in extra_secrets if isinstance(value, str) and value}
+        def secrets_in(value, key=''):
+            if isinstance(value, dict):
+                for name, item in value.items():
+                    secrets_in(item, name)
+            elif isinstance(value, str) and value and _SECRET_KEY_RE.search(key):
+                hidden.add(value)
+        for name in ('settings.json', 'team.json'):
+            secrets_in(read_json(private / name))
+        hosts = set()
+        for value in list(hidden):
+            try:
+                address = urllib.parse.urlsplit(value)
+                if address.hostname:
+                    hosts.add(address.hostname)
+                    hosts.add(address.hostname.encode('idna').decode('ascii'))
+                    for credential in (address.username, address.password):
+                        if credential:
+                            hidden.update((credential, urllib.parse.unquote(credential)))
+            except (ValueError, UnicodeError):
+                pass
+        hidden.update(hosts)
+        registry = read_json(private / 'registry.json')
+        for field in ('skills', 'external_skills'):
+            skills = registry.get(field, {})
+            if isinstance(skills, dict):
+                hidden.update(skills)
+        for name in ('store', 'bases'):
+            try:
+                hidden.update(p.name for p in (private / name).iterdir())
+            except OSError:
+                pass
+        variants = set(hidden)
+        # Wrapped network exceptions may escape an already escaped credential again.
+        for _ in range(2):
+            for secret in list(variants):
+                variants.update({repr(secret)[1:-1], repr(secret.encode('utf-8'))[2:-1],
+                                 json.dumps(secret, ensure_ascii=False)[1:-1],
+                                 json.dumps(secret, ensure_ascii=True)[1:-1]})
+        self.variants = tuple(name for name in sorted(variants, key=len, reverse=True) if name)
+        self.variants_re = (re.compile('|'.join(re.escape(v) for v in self.variants))
+                            if self.variants else None)
+        sorted_hosts = tuple(h for h in sorted(hosts, key=len, reverse=True) if h)
+        self.hosts_re = (re.compile('|'.join(re.escape(h) for h in sorted_hosts), re.I)
+                         if sorted_hosts else None)
+        self.host_res = tuple(re.compile(re.escape(h), re.I) for h in sorted_hosts)
+        user_names = {Path(home).name, Path.home().name, os.environ.get('USERNAME', ''), os.environ.get('USER', '')}
+        self.user_res = tuple(re.compile(r'(?<![\w])' + re.escape(name) + r'(?![\w])')
+                              for name in user_names if name)
+
+    def clean(self, value, limit=6000):
+        text = str(value)
+        if self.variants_re and self.variants_re.search(text):
+            for name in self.variants:
+                text = text.replace(name, '[私人内容已隐藏]')
+        if self.hosts_re and self.hosts_re.search(text):
+            for host_re in self.host_res:
+                text = host_re.sub('[私人内容已隐藏]', text)
+        text = hide_credentials(text)
+        # Hide a whole path clause, including terminal filenames containing spaces.
+        text = _PATH_CLAUSE_RE.sub('[路径已隐藏]', text)
+        text = _hide_paths_outside_home(text)
+        for user_re in self.user_res:
+            text = user_re.sub('[用户]', text)
+        text = ''.join(c for c in text if c in '\n\t' or (ord(c) >= 32 and ord(c) != 127))
+        return text[:limit]
+
+
 def sanitize(value, home, limit=6000, *, extra_secrets=()):
     """Redact before truncating, including configured secrets without a prefix."""
-    text = str(value)
-    private = Path(home) / '.skill-pilot'
-    hidden = {value for value in extra_secrets if isinstance(value, str) and value}
-    def secrets_in(value, key=''):
-        if isinstance(value, dict):
-            for name, item in value.items():
-                secrets_in(item, name)
-        elif isinstance(value, str) and value and re.search(r'key|token|secret|password|url|name', key, re.I):
-            hidden.add(value)
-    for name in ('settings.json', 'team.json'):
-        secrets_in(read_json(private / name))
-    hosts = set()
-    for value in list(hidden):
-        try:
-            address = urllib.parse.urlsplit(value)
-            if address.hostname:
-                hosts.add(address.hostname)
-                hosts.add(address.hostname.encode('idna').decode('ascii'))
-                for credential in (address.username, address.password):
-                    if credential:
-                        hidden.update((credential, urllib.parse.unquote(credential)))
-        except (ValueError, UnicodeError):
-            pass
-    hidden.update(hosts)
-    registry = read_json(private / 'registry.json')
-    for field in ('skills', 'external_skills'):
-        skills = registry.get(field, {})
-        if isinstance(skills, dict):
-            hidden.update(skills)
-    for name in ('store', 'bases'):
-        try:
-            hidden.update(p.name for p in (private / name).iterdir())
-        except OSError:
-            pass
-    variants = set(hidden)
-    # Wrapped network exceptions may escape an already escaped credential again.
-    for _ in range(2):
-        for secret in list(variants):
-            variants.update({repr(secret)[1:-1], repr(secret.encode('utf-8'))[2:-1],
-                             json.dumps(secret, ensure_ascii=False)[1:-1],
-                             json.dumps(secret, ensure_ascii=True)[1:-1]})
-    for name in sorted(variants, key=len, reverse=True):
-        if name:
-            text = text.replace(name, '[私人内容已隐藏]')
-    for host in sorted(hosts, key=len, reverse=True):
-        text = re.sub(re.escape(host), '[私人内容已隐藏]', text, flags=re.I)
-    text = hide_credentials(text)
-    # Hide a whole path clause, including terminal filenames containing spaces.
-    text = re.sub(r"(?<![\w.])(?:[A-Za-z]:[\\/]|\\\\|/|~[\\/])[^\r\n'\"<>|，；：。]*", '[路径已隐藏]', text)
-    text = _hide_paths_outside_home(text)
-    for name in {Path(home).name, Path.home().name, os.environ.get('USERNAME', ''), os.environ.get('USER', '')}:
-        if name:
-            text = re.sub(r'(?<![\w])' + re.escape(name) + r'(?![\w])', '[用户]', text)
-    text = ''.join(c for c in text if c in '\n\t' or (ord(c) >= 32 and ord(c) != 127))
-    return text[:limit]
+    return _Sanitizer(home, extra_secrets=extra_secrets).clean(value, limit)
 
 
 def causes(error):
@@ -212,16 +235,17 @@ def recent(home, *, sanitize_records=True):
     except OSError:
         return []
     rows = []
+    sanitizer = _Sanitizer(home) if sanitize_records else None
     for line in lines:
         try:
             row = json.loads(line)
             if not isinstance(row, dict) or not re.fullmatch(r'[a-f0-9]{32}', row.get('error_id', '')):
                 continue
-            clean = {k: (sanitize(row.get(k, ''), home) if sanitize_records else row.get(k, '')) for k in
+            clean = {k: (sanitizer.clean(row.get(k, '')) if sanitizer is not None else row.get(k, '')) for k in
                      ('error_id', 'fingerprint', 'time', 'source', 'action', 'user_message', 'error_type', 'detail')}
             snapshot = row.get('environment')
             if isinstance(snapshot, dict):
-                clean['environment'] = {k: (sanitize(snapshot[k], home, 160) if sanitize_records else snapshot[k][:160])
+                clean['environment'] = {k: (sanitizer.clean(snapshot[k], 160) if sanitizer is not None else snapshot[k][:160])
                                         for k in SNAPSHOT_FIELDS
                                         if isinstance(snapshot.get(k), str)}
             rows.append(clean)

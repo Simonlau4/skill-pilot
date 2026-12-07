@@ -5,21 +5,38 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from . import profiles
-from .scan import scan_root
+from .scan import content_digest, scan_root
 from .store import remove
 from .sync import visibility
 
 
-def entries(home, names):
+def entries(home, names, *, digest=True, scanned_roots=None):
     catalog = profiles.all_profiles(home)
     found = {name: [] for name in names}
+    if not found:
+        return found
+    digest_cache = {}
     for relative in sorted({r for p in catalog for r in p['skill_roots']}):
         root = home / relative
-        inventory = scan_root(root, profiles.root_nested(relative, catalog), excluded=profiles.exclusions(root, home))
+        recursive = bool(profiles.root_nested(relative, catalog))
+        cache_key = (relative, recursive)
+        if scanned_roots is not None and cache_key in scanned_roots:
+            inventory = scanned_roots[cache_key]
+        else:
+            inventory = scan_root(root, recursive,
+                                  excluded=profiles.exclusions(root, home), digest=False)
         if inventory['errors']:
             raise ValueError('有技能目录没能完整读取，请解决后再退出托管。')
         for skill in inventory['skills']:
             if skill['name'] in found:
+                if digest and skill['digest'] is None and not skill['broken']:
+                    real = skill['resolved_path']
+                    if real not in digest_cache:
+                        try:
+                            digest_cache[real] = content_digest(Path(skill['path']))
+                        except OSError:
+                            digest_cache[real] = None
+                    skill = {**skill, 'digest': digest_cache[real]}
                 found[skill['name']].append(skill)
     return found
 
@@ -85,12 +102,12 @@ def release(name, confirmed=False, home=None, expected=None, plan_id=None):
                            preserve_paths=view['entries'])
 
 
-def rows(home, registry, agents, actual):
+def rows(home, registry, agents, actual, *, scanned_roots=None):
     from .operations import listing_tokens
     records = registry.get('external_skills', {})
     if not records:
         return []
-    copies = entries(home, records)
+    copies = entries(home, records, digest=False, scanned_roots=scanned_roots)
     result = []
     for name, record in sorted(records.items()):
         valid = [s for s in copies[name] if s['valid']]

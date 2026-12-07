@@ -2,7 +2,6 @@ from .platform_support import rmtree
 """Portable source lists; importing only adds skills and assignments."""
 import json
 import re
-import shutil
 import unicodedata
 from datetime import datetime, timezone
 from pathlib import Path, PurePosixPath
@@ -166,23 +165,6 @@ def _blocked(rows, registry, unavailable=()):
         if len(blocked) == before:
             break
     return blocked
-
-
-def local_status(data, home=None):
-    """Skill availability without mapping the sharer's agents onto this computer."""
-    validate(data)
-    home, registry, agents = operations.load(home)
-    rows = {s['name']: s for s in data['skills']}
-    blocked = _blocked(rows, registry)
-    for name, row in rows.items():
-        if name not in registry['skills'] and not row['local_modified'] and row['source']['kind'] == 'manual':
-            reason = row['source'].get('reason')
-            blocked[name] = reason if isinstance(reason, str) and reason else '自制或来源不明，需要另行提供技能文件。'
-    return {name: {'status': 'needs_files' if name in blocked else
-                           'installed' if name in registry['skills'] else 'installable',
-                   'label': '需要另外补齐' if name in blocked else
-                            '本机已有' if name in registry['skills'] else '可以装',
-                   'reason': blocked.get(name, '')} for name in rows}
 
 
 def _plan(data, registry, agents, assigned):
