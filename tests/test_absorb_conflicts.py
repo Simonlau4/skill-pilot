@@ -155,6 +155,24 @@ class AbsorbConflictTests(unittest.TestCase):
         operations.undo(json.loads(result.stdout)['id'], home=self.home)
         self.assertEqual(self.fingerprint(), before)
 
+    def test_preview_absorb_marks_external_symlink_copy_unsafe_without_crashing(self):
+        incoming = self.external()
+        (incoming / 'nested').symlink_to(self.home / '.skill-pilot/store/other', target_is_directory=True)
+        self.external('grilling')
+        before = self.fingerprint()
+        review = preview_absorb(self.home)
+        self.assertEqual(self.fingerprint(), before)
+        by_name = {c['name']: c for c in review['conflicts']}
+        self.assertEqual(set(by_name), {'other', 'grilling'})
+        unsafe_option = next(o for o in by_name['other']['options'] if o['value'] == '.agents/skills/other')
+        self.assertIn('文件夹外', unsafe_option['unsafe'])
+        self.assertIn('nested', unsafe_option['unsafe'])
+        self.assertIn('警告：', unsafe_option['comparison'])
+        result = self.adopt(review, {'other': 'store', 'grilling': 'store'})
+        self.assertIn('id', result)
+        operations.undo(result['id'], home=self.home)
+        self.assertEqual(self.fingerprint(), before)
+
 
 class AbsorbHttpTests(unittest.TestCase):
     setUp = test_jobs.JobTests.setUp

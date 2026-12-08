@@ -345,9 +345,12 @@ def reconcile_assignments(registry, home, checked, changed_names, entries_overri
         if not entries_override or name not in entries_override:
             watched = {Path(path) for rules in external.values() for path in rules.get('entry_paths', [])}
             # Keep a user-disabled alias when adding another reader. Removing it
-            # would make the old path rule stop applying to the shared copy.
+            # would make the old path rule stop applying to the shared copy, unless
+            # an unassigned non-disableable reader shares that alias.
+            blocked = {p['id'] for p in catalog if p['id'] not in skill['assigned_agents'] and not p['disable']}
             protected = [entry for entry in entries[name]
-                         if home / entry in watched or home / entry / 'SKILL.md' in watched]
+                         if (home / entry in watched or home / entry / 'SKILL.md' in watched) and
+                         not any(profiles.reads(p, entry) for p in catalog if p['id'] in blocked)]
             desired = sorted(set(desired) | set(protected))
         desired = [entry for entry in desired if entry not in preserved]
         # Validate the entire chain before rewriting or removing any entry.

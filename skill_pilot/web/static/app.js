@@ -3403,7 +3403,7 @@ $('new-absorb').addEventListener('click', async event => {
           <label>统一使用
             <select class="input" data-absorb-choice="${escape(conflict.name)}" aria-label="${escape(conflict.name)} 保留版本">
               <option value="">请选择核对过的版本</option>
-              ${conflict.options.map(option => `<option value="${escape(option.value)}">${escape(option.label)}</option>`).join('')}
+              ${conflict.options.map(option => `<option value="${escape(option.value)}"${option.unsafe ? ' disabled' : ''}>${escape(option.label)}${option.unsafe ? '（含外部链接，不可采用）' : ''}</option>`).join('')}
             </select>
           </label>
           ${conflict.options.filter(option => option.comparison).map(option => `<details class="fold fold-inner">
