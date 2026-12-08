@@ -838,6 +838,20 @@ class TeamHubTests(unittest.TestCase):
                 self.assertEqual(restarted.store._package(self.first['id'], 'example')['files'], listing(kind='files')['source']['files'])
 
 
+class WindowsReservedNameTests(unittest.TestCase):
+    def test_reserved_names_match_windows_rules_without_pathlib(self):
+        for name in ('CON', 'con.txt', 'Nul', 'COM1', 'com1.json', 'COM\xb9', 'LPT9', 'AUX ', 'CONIN$',
+                     'conout$.txt', 'nul:', 'CON .txt', 'CON.'):
+            self.assertTrue(team_hub.windows_reserved(name), name)
+        for name in ('LPT0', 'COM0', 'COM10', 'console', 'foo.CON', 'normal', ''):
+            self.assertFalse(team_hub.windows_reserved(name), name)
+        with self.assertRaisesRegex(ValueError, '系统保留'):
+            team_hub.clean_doc_id('aux')
+        with self.assertRaises(ValueError):
+            team_hub._check_relative_path('docs/nul.md', 'bad', windows_safe=True)
+        self.assertEqual(team_hub._check_relative_path('docs/null.md', 'bad', windows_safe=True), 'docs/null.md')
+
+
 class TeamHubCliTests(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory(prefix='skill pilot hub cli ')
