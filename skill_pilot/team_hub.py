@@ -25,7 +25,7 @@ from contextlib import contextmanager
 from datetime import date, datetime, timedelta, timezone
 from http.client import HTTPException
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from pathlib import Path, PureWindowsPath
+from pathlib import Path
 
 from . import feedback, sharing, tags
 from .scan import metadata
@@ -108,10 +108,19 @@ def discussion_excerpt(text, limit=60):
     return compact if len(compact) <= limit else compact[:limit - 1] + '…'
 
 
+# Windows 不允许用作文件名的名字；沿用 PureWindowsPath.is_reserved 的规则，3.15 起那个方法已移除。
+_WINDOWS_RESERVED = frozenset({'CON', 'PRN', 'AUX', 'NUL', 'CONIN$', 'CONOUT$'} |
+                              {f'{d}{n}' for d in ('COM', 'LPT') for n in '123456789\xb9\xb2\xb3'})
+
+
+def windows_reserved(name):
+    return name.partition('.')[0].partition(':')[0].rstrip(' ').upper() in _WINDOWS_RESERVED
+
+
 def clean_doc_id(identity):
     if not isinstance(identity, str) or not re.fullmatch(DOC_ID, identity):
         raise ValueError('文档编号只能用字母、数字、点、横线和下划线，最多 64 个字符。')
-    if PureWindowsPath(identity).is_reserved() or PureWindowsPath(identity + '.json').is_reserved():
+    if windows_reserved(identity):
         raise ValueError('文档编号不能使用系统保留名称，请换一个编号。')
     return identity
 DOC_IMAGE_TYPES = {
@@ -162,7 +171,7 @@ def _check_relative_path(value, message, *, windows_safe=False):
             any(unicodedata.category(c) in _UNSAFE_CHARS for c in value)):
         raise ValueError(message)
     if windows_safe:
-        if (any(p.endswith((' ', '.')) or PureWindowsPath(p).is_reserved() for p in parts) or
+        if (any(p.endswith((' ', '.')) or windows_reserved(p) for p in parts) or
                 re.search(r'[<>:"\\|?*]', value)):
             raise ValueError(message)
     elif '\\' in value:
