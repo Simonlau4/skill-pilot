@@ -396,20 +396,65 @@ class DeliverableDashboardTests(unittest.TestCase):
         self.assertEqual(result['verification']['changed'], ['assets/v.mp4'])
         self.assertTrue(team.verify(self.other, 'demo-one', root)['matches'])
 
-    def test_older_hub_rejects_before_upload(self):
-        self.configure()
-        root = self.folder()
-        me = team._me
+    def old_hub(self):
+        """A hub from before per-file manifests: no capability flag and no file list in a deliverable reply."""
+        me, request = team._me, team._request
 
         def old_me(config, capabilities=False):
             result = me(config, capabilities)
-            return {**result, 'deliverable_file_manifest': False}
+            return {**result, 'deliverable_file_manifest': False} if capabilities else result
 
-        with patch.object(team, '_me', side_effect=old_me), patch.object(team, '_upload_missing') as upload:
-            with self.assertRaisesRegex(ValueError, '分享站版本较旧'):
-                self.publish(root)
-        upload.assert_not_called()
-        self.assertEqual(self.ok(self.b, '/api/team/catalog')['deliverables'], [])
+        def old_request(config, route, *args, **kwargs):
+            result = request(config, route, *args, **kwargs)
+            if isinstance(result, dict) and re.fullmatch(r'/api/deliverables/[0-9a-f]{32}/[^/]+', route):
+                result = {k: v for k, v in result.items() if k != 'files'}
+            return result
+        return patch.object(team, '_me', side_effect=old_me), patch.object(team, '_request', side_effect=old_request)
+
+    def test_older_hub_uploads_then_checks_every_file_one_by_one(self):
+        self.configure()
+        root = self.folder()
+        me, request = self.old_hub()
+        with me, request:
+            result = self.publish(root)
+            self.assertTrue(result['matches'], result)
+            self.assertTrue(result['verification']['one_by_one'])
+            self.assertIn('逐个取回核对，和本机一模一样（3 个文件）', result['message'])
+            self.assertEqual(self.ok(self.b, '/api/team/catalog')['deliverables'][0]['file_count'], 3)
+            checked = team.verify(self.other, 'demo-one', root)
+            self.assertTrue(checked['matches'] and checked['one_by_one'], checked)
+
+    def test_older_hub_names_missing_and_changed_files_and_counts_extras(self):
+        self.configure()
+        root = self.folder()
+        read = self.hub.store._deliverable
+
+        def altered(*args):
+            saved = read(*args)
+            files = dict(saved['files'])
+            files['assets/extra.png'] = files.pop('assets/a.png')
+            files['assets/v.mp4'] = files['index.html']
+            files['assets/more.png'] = files['index.html']
+            return {**saved, 'files': files, 'file_count': len(files)}
+
+        me, request = self.old_hub()
+        with me, request, patch.object(self.hub.store, '_deliverable', side_effect=altered):
+            result = self.publish(root)
+        verification = result['verification']
+        self.assertFalse(result['matches'])
+        self.assertEqual(verification['missing'], ['assets/a.png'])
+        self.assertEqual(verification['changed'], ['assets/v.mp4'])
+        self.assertEqual((verification['extra'], verification['extra_unnamed']), ([], 2))
+        self.assertIn('分享站多出 2 个文件', verification['message'])
+
+    def test_older_hub_check_failure_is_reported_after_upload(self):
+        self.configure()
+        root = self.folder()
+        me, request = self.old_hub()
+        with me, request, patch.object(team, '_open_deliverable_path', side_effect=OSError('reset')):
+            result = self.publish(root)
+        self.assertFalse(result['matches'])
+        self.assertIn('未能从分享站核对文件', result['message'])
 
     def test_a_first_upload_of_the_most_files_allowed_goes_through(self):
         # The hub names every missing file on the first try; that list outgrows a 64 KB read past ~1000 files.

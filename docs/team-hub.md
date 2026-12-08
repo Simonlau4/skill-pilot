@@ -169,7 +169,7 @@ python3 -m skill_pilot hub remove-member <成员编号> --data "/srv/Team Hub Da
 
 连接好以后，也可以在对话里让 agent 用命令完成：`skill-pilot team list` 查看商店；`skill-pilot team publish <技能...>` 上架本机在用的技能，可加 `--note 技能=推荐语`；`skill-pilot team unpublish <技能...>` 下架；`skill-pilot team install <技能名或中文名> --agent <编号>` 装上并分配，有重名时加 `--author <上架人>`。讨论区和分享文档也能在对话里处理：`skill-pilot team comments` 列出有留言的技能、成品和分享文档，`team comments <skill|deliverable|doc> <名称或编号>` 看某一处的留言；`team comment <类型> <名称或编号> <内容>` 留言，加 `--reply-to <留言编号>` 回复；`team comment-delete <留言编号>` 删除；`team doc-show <编号>` 阅读分享文档，`team deliverable-list` 列出成品；自己发出的改进建议可用 `team review <编号> --withdraw` 撤回。这些命令不带 `--yes` 只预览：上架预览列出要上传的文件、被拦下的疑似密钥文件、一起上架的所需技能和建议的技能包（不要时加 `--skip-pack <编号>`；想自己指定时加 `--pack <包名>`，这次列出的技能会组成这个包，包名已有时加进去）；带 `--yes` 才执行，上架和下架后会再读一次分享站确认。
 
-技能和成品上架时会列出拦下的文件和原因。看板技能预览可明确选择「省略拦下的文件并上架」，命令行须在 `--yes` 外再加 `--allow-omissions <预览中的核对编号>`。分享站保存后，程序读回文件清单并逐个核对内容编号。全部一致会显示文件数。若有省略、差异或读回失败，命令行返回 1，此时分享站可能已保存。
+技能和成品上架时会列出拦下的文件和原因。看板技能预览可明确选择「省略拦下的文件并上架」，命令行须在 `--yes` 外再加 `--allow-omissions <预览中的核对编号>`。分享站保存后，程序读回文件清单并逐个核对内容编号。旧版分享站不给成品的文件清单，成品改为按本机路径逐个取回文件核对，多出的文件只能报个数、说不出名字。全部一致会显示文件数。若有省略、差异或读回失败，命令行返回 1，此时分享站可能已保存。
 
 随时可运行 `skill-pilot team verify <技能名或成品编号> --folder "<本机文件夹>"` 重新核对。重名时加 `--type skill`、`--type deliverable` 或 `--author <上架人>`。核对会自动跳过 `.DS_Store`、`.git`、`__pycache__` 和 `node_modules` 等系统与缓存目录，只比较应上传的文件，并列出被拦下的敏感文件或无效链接。只有名称和来源的技能没有线上文件可核对。成品上架和事后核对需要更新到支持返回逐文件清单的分享站。
 

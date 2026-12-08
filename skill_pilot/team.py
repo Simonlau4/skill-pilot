@@ -1218,6 +1218,49 @@ def _deliverable_manifest(config, member_id, identity):
         raise ValueError('分享站返回的成品文件清单有问题，请联系管理员检查。') from None
 
 
+def _deliverable_files_one_by_one(config, member_id, identity, paths):
+    """Older hubs list no files: fetch each path, and let the listed file count reveal files only the hub has."""
+    row = _request(config, '/api/deliverables/' + member_id + '/' + identity)
+    count = row.get('file_count')
+    if type(count) is not int or count < 0:
+        raise ValueError('分享站返回的成品信息有问题，请联系管理员检查。')
+    remote = {}
+    for relative in sorted(paths):
+        try:
+            with _open_deliverable_path(config, member_id, identity, relative) as response:
+                digest, size = hashlib.sha256(), 0
+                for chunk in iter(lambda: response.read(1024 * 1024), b''):
+                    digest.update(chunk)
+                    size += len(chunk)
+        except RequestError as error:
+            if error.status == 404:
+                continue
+            raise ValueError(str(error)) from None
+        except (OSError, HTTPException):
+            raise ValueError('从分享站取回文件时连接中断，请稍后重新核对。') from None
+        remote[relative] = {'sha256': digest.hexdigest(), 'size': size}
+    return remote, max(count - len(remote), 0)
+
+
+def _deliverable_readback(config, member_id, identity, local, blocked, manifest_supported):
+    if manifest_supported:
+        return _readback(lambda: _deliverable_manifest(config, member_id, identity), local, blocked)
+    try:
+        remote, unnamed = _deliverable_files_one_by_one(
+            config, member_id, identity, set(local) | {row['path'] for row in blocked})
+    except (ValueError, OSError) as error:
+        return {'matches': False, 'error': str(error), 'message': '未能从分享站核对文件。' + str(error)}
+    result = _file_comparison(local, remote, blocked)
+    result['one_by_one'] = True
+    if unnamed:
+        note = f'分享站多出 {unnamed} 个文件（分享站是旧版，说不出是哪些）。'
+        result.update(matches=False, extra_unnamed=unnamed, file_count=len(remote) + unnamed,
+                      message=note if result['matches'] else result['message'] + note)
+    if result['matches']:
+        result['message'] = f'逐个取回核对，和本机一模一样（{len(remote)} 个文件）。'
+    return result
+
+
 def publish_deliverable(home, folder, identity, title, version='', summary='', skills=(), recipe='', confirmed=False,
                         *, allow_omissions=''):
     """Preview, upload missing contents, and read back the saved manifest."""
@@ -1247,13 +1290,13 @@ def publish_deliverable(home, folder, identity, title, version='', summary='', s
     guard(home / '.skill-pilot', home)
     config = _connection(home)
     capabilities = _me(config, capabilities=True)
-    if not capabilities['deliverable_file_manifest']:
-        raise ValueError(DELIVERABLE_VERIFY_UNSUPPORTED)
     member_id = capabilities['member']['id']
     by_digest = {f['sha256']: (root, relative, f['size']) for relative, f in files.items()}
     saved, uploaded = _upload_missing(config, '/api/deliverables/me/' + identity, manifest, by_digest,
                                       read=_read_publication_file)
-    verification = _readback(lambda: _deliverable_manifest(config, member_id, identity), files, blocked)
+    # Older hubs keep no per-file list; their files are fetched back one by one instead.
+    verification = _deliverable_readback(config, member_id, identity, files, blocked,
+                                         capabilities['deliverable_file_manifest'])
     return {**result, 'key': saved['key'], 'uploaded': uploaded, 'verification': verification,
             'matches': verification['matches'], 'message': f'成品「{checked["title"]}」已提交。' + verification['message']}
 
@@ -1323,7 +1366,10 @@ def remove_deliverable(home, identity, confirmed=False):
 
 def open_deliverable_file(home, member_id, identity, path, byte_range=None):
     """The hub's reply for one demo file, left open for streaming; the caller closes it."""
-    config = _connection(home)
+    return _open_deliverable_path(_connection(home), member_id, identity, path, byte_range)
+
+
+def _open_deliverable_path(config, member_id, identity, path, byte_range=None):
     headers = {'Authorization': 'Bearer ' + config['key']}
     if byte_range:
         headers['Range'] = byte_range
@@ -1859,6 +1905,14 @@ def verify(home, name, folder, kind=None, author=None):
         raise ValueError(f'分享站里有多个「{name}」（上架人：{authors}），请用 --type 或 --author 指定要核对的版本。')
     kind, member, identity = matches[0]
     skill = kind == 'skill'
+    if not skill and not _me(config, capabilities=True)['deliverable_file_manifest']:
+        blocked, local = [], {}
+        for relative, path in _publication_paths(root, blocked, skill=False):
+            local[relative] = _file_fingerprint(path)
+        result = _deliverable_readback(config, member['id'], identity, local, blocked, False)
+        if 'error' in result:
+            raise ValueError(result['error'])
+        return {'type': kind, 'name': identity, 'author': member['name'], 'blocked': blocked, **result}
     read_manifest = _skill_manifest if skill else _deliverable_manifest
     remote = read_manifest(config, member['id'], identity)
     blocked, local = [], {}
