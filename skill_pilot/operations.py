@@ -504,14 +504,13 @@ def _recheck_assignment_body(changes, home, registry, agents, cancelled):
             else:
                 kept.add(entry)
                 covered.update(readers & assigned)
-        # An independent copy does not replace this reader's existing store version.
+        # An independent copy does not replace this reader's existing store version,
+        # unless removing an unassigned non-disableable reader requires unlinking it.
         retained = set()
         for entry in live_entries.get(name, set()):
             readers = {p['id'] for p in catalog if profiles.reads(p, entry)}
-            if readers & covered:
+            if readers & covered and not any(p['id'] in readers - assigned and not p['disable'] for p in catalog):
                 retained.add(entry)
-                if any(p['id'] in readers - assigned and not p['disable'] for p in catalog):
-                    changing_copy = True
         covered.update(p['id'] for p in catalog if p['id'] in assigned and
                        any(profiles.reads(p, entry) for entry in retained))
         desired = sorted(set(assignment_entries(name, sorted(assigned - covered), home)) | retained)

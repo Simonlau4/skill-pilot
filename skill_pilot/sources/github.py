@@ -56,11 +56,18 @@ def parse_url(url):
 
 
 def safe_skill(path):
+    root = path.resolve()
     for base, dirs, files in os.walk(path, followlinks=False):
         for name in dirs + files:
             child = Path(base) / name
-            if child.is_symlink() and not child.resolve().is_relative_to(path.resolve()):
-                raise ValueError('这个技能引用了文件夹外的文件，已停止安装。')
+            if child.is_symlink():
+                try:
+                    outside = not child.resolve().is_relative_to(root)
+                except (OSError, RuntimeError):
+                    outside = True
+                if outside:
+                    rel = child.relative_to(path).as_posix()
+                    raise ValueError(f'「{path.name}」内的 {rel} 引用了文件夹外的文件，已停止安装。')
 
 
 def inspect(url):
