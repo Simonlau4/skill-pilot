@@ -9,6 +9,8 @@
 
 Token 是衡量文本长度的单位；看板按技能说明的长度估算，用来比较单次对话的上下文占用。
 
+52 秒产品演示视频：[docs/brand/skill-pilot-promo.mp4](docs/brand/skill-pilot-promo.mp4)（画面中的技能、同事和评价均为演示数据）。
+
 ## 怎么用
 
 - **打开看板**：
