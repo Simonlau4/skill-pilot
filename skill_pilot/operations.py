@@ -3,7 +3,7 @@ from .platform_support import rmtree
 """M3 assignment, installation, absorption and reversible local operations."""
 import copy
 from contextvars import ContextVar
-from .platform_support import fcntl, is_junction
+from .platform_support import fcntl, is_junction, readlink
 import hashlib
 import json
 import logging
@@ -245,6 +245,44 @@ def table(home=None):
                            for group in groups if any(n in row_names for n in group['skills'])],
                 'labels_pending': sum(labels.needs_work(display.get(row['name'])) for row in rows if not row.get('read_only')),
                 'llm_configured': bool(labels.settings(home).get('api_key'))}
+
+
+def plugins(home):
+    home = Path(home).resolve()
+    registry = {'skills': {}}
+    managed = []
+    if (home / '.skill-pilot/registry.json').is_file():
+        home, registry, agents = load(home)
+        managed = profiles.managed(home, agents)
+    active = effective_assignments(registry, home)
+    local = {profile['id']: set() for profile in managed}
+    if active:
+        _, inventories = _scan_managed_roots(home, list(local), catalog=managed)
+        targets = {name: (home / '.skill-pilot/store' / name).resolve() for name in active}
+        for inventory in inventories:
+            for skill in inventory['skills']:
+                name = skill['name']
+                if not skill['valid'] or skill['kind'] != 'link' or targets.get(name) != Path(skill['resolved_path']):
+                    continue
+                entry = Path(skill['path']).relative_to(home)
+                for profile in managed:
+                    agent = profile['id']
+                    if agent in active[name] and profiles.reads(profile, entry.as_posix()):
+                        local[agent].add(name)
+    result = []
+    for profile in managed:
+        agent = profile['id']
+        cards = []
+        for name, skills in sorted(plugin_skills.installed(home, profile).items()):
+            rows = [{**skill, 'local_duplicate': skill_name in local[agent]}
+                    for skill_name, skill in sorted(skills.items())]
+            cards.append({'name': name, 'skills': rows, 'skill_count': len(rows),
+                          'description_tokens': sum(row['description_tokens'] for row in rows if not row['manual_only']),
+                          'duplicate_count': sum(row['local_duplicate'] for row in rows)})
+        result.append({'id': agent, 'name': profile['name'], 'plugins': cards,
+                       'plugin_count': len(cards), 'skill_count': sum(card['skill_count'] for card in cards),
+                       'duplicate_count': sum(card['duplicate_count'] for card in cards)})
+    return {'agents': result, 'write_allowed': write_allowed(home)}
 
 
 def history(home=None):
@@ -503,6 +541,10 @@ def _recheck_assignment_body(changes, home, registry, agents, cancelled, review_
     _stop_if_superseded(cancelled)
     # Any external replacement of a selected entry needs a source decision.
     foreign, live_entries = _assignment_skill_entries(home, agents, catalog=catalog, scanned_roots=scanned_roots)
+    duplicate_removals = [c for c in valid if not c['enabled'] and c.get('local_duplicate') is True]
+    readonly = [(home / root).resolve() for root in profiles.readonly_roots(home)] if duplicate_removals else []
+    plugin_matches = (plugin_skills.matches(home, catalog, {c['skill'] for c in duplicate_removals})
+                      if duplicate_removals else {})
     placements, preserved = {}, {}
     for name in plan['changed']:
         target = home / '.skill-pilot/store' / name
@@ -533,6 +575,22 @@ def _recheck_assignment_body(changes, home, registry, agents, cancelled, review_
                        any(profiles.reads(p, entry) for entry in retained))
         desired = sorted(set(assignment_entries(name, sorted(assigned - covered), home)) | retained)
         placements[name], preserved[name] = desired, kept
+        for change in duplicate_removals:
+            if change['skill'] != name:
+                continue
+            profile = next(p for p in catalog if p['id'] == change['agent'])
+            existing = live_entries.get(name, set())
+            removed = existing - set(desired)
+            safe = (set(desired) <= existing and bool(removed) and
+                    all(profiles.reads(profile, entry) for entry in removed) and
+                    not any(profiles.reads(profile, entry) for entry in desired) and
+                    all((home / entry).is_symlink() and readlink(home / entry) == str(target) for entry in desired) and
+                    not any((home / entry).parent.resolve().is_relative_to(root)
+                            for entry in removed for root in readonly))
+            if change['agent'] not in plugin_matches.get(name, {}):
+                conflict(change, '这个插件已没有同名技能，请刷新插件页后重新查看。')
+            elif not safe:
+                conflict(change, '这份本地技能与其他 Agent 共用，或位置已变化，无法单独撤下。')
         entries = (set(registry['skills'][name].get('entries', [])) | set(desired)) - kept
         replaced = changing_copy or any((p.exists() or p.is_symlink()) and
             (not p.is_symlink() or p.resolve() != target.resolve()) for p in (home / e for e in entries))
@@ -547,6 +605,7 @@ def _recheck_assignment_body(changes, home, registry, agents, cancelled, review_
                 adapter = profiles.adapter(profile)
                 path = home / adapter.CONFIG_PATH
                 original = path.read_bytes() if path.exists() else b''
+                before_config = original
                 ownership = plan['registry'].get(profile['disable'])
                 if profile['id'] == 'codex' and plan['release_warnings']:
                     if path.resolve() != path or path.stat().st_nlink > 1:
@@ -563,6 +622,9 @@ def _recheck_assignment_body(changes, home, registry, agents, cancelled, review_
                     original, ownership = codex_config.remove_external(original, ownership, matches)
                     plan['_released_config'] = original, ownership
                 rendered, _ = adapter.render(original, ownership, desired[profile['id']])
+                if rendered != before_config:
+                    for change in duplicate_removals:
+                        conflict(change, '这次应用需要调整 Agent 的设置，无法只撤下本地版。')
                 disabled = read_disabled(path, home, text=rendered.decode('utf-8'))
                 for name in plan['changed']:
                     if profile['id'] not in plan['registry']['skills'][name]['assigned_agents']:
