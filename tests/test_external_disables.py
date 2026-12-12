@@ -4,7 +4,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from skill_pilot import operations, store
+from skill_pilot import operations, plugin_skills, profiles, store
 from skill_pilot.platform_support import rmtree
 from skill_pilot.sources import github
 from skill_pilot.sync import visibility
@@ -64,6 +64,92 @@ class ExternalDisableTests(unittest.TestCase):
             operations.assignment_plan(registry, agents, [{'skill': 'grill-me', 'agent': 'codex', 'enabled': True}], self.home)
         self.assertEqual(self.fingerprint(), before)
         self.assertEqual((self.home / '.codex/config.toml').read_bytes(), config)
+
+    def test_explicit_release_and_undo_preserve_other_entries_and_comments(self):
+        path = self.home / '.codex/config.toml'
+        changes = [{'skill': 'grilling', 'agent': 'codex', 'enabled': True}]
+        for table in (False, True):
+            for key, value in (
+                    ('name', 'grilling'), ('path', '~/.codex/skills/grilling/SKILL.md')):
+                with self.subTest(table=table, key=key):
+                    target = f'{key} = "{value}"'
+                    if table:
+                        original = ('# heading\r\n[[skills.config]] # target\r\n' + target +
+                                    ' # preserve this\r\nenabled = false\r\n'
+                                    '[[skills.config]] # another\r\nname = "other"\r\nenabled = false\r\n'
+                                    '[other]\r\nvalue = "keep exactly"\r\n')
+                    else:
+                        original = ('# heading\r\n[skills]\r\nconfig = [\r\n'
+                                    '  {' + target + ', enabled = false}, # preserve this\r\n'
+                                    '  {name = "other", enabled = false}, # another\r\n'
+                                    ']\r\n[other]\r\nvalue = "keep exactly"\r\n')
+                    path.write_bytes(original.encode())
+                    before = self.fingerprint()
+                    review = operations.preview_assign(changes, self.home, review_external=True)
+                    json.dumps(review)  # The dashboard and CLI must both be able to return the preview.
+                    self.assertFalse(review['conflicts'])
+                    self.assertEqual(review['release_warnings'][0]['skill'], 'grilling')
+                    self.assertEqual(self.fingerprint(), before)
+                    result = operations.apply_assign(changes, review['revision'], True, self.home,
+                                                     review_external=True)
+                    self.assertTrue(result['needs_confirmation'])
+                    self.assertEqual(self.fingerprint(), before)
+                    result = operations.apply_assign(changes, review['revision'], True, self.home,
+                                                     confirm_external=True)
+                    config = path.read_bytes().decode()
+                    self.assertNotIn(target, config)
+                    self.assertIn('# preserve this\r\n', config)
+                    self.assertIn('name = "other"', config)
+                    self.assertTrue(config.endswith('[other]\r\nvalue = "keep exactly"\r\n'))
+                    self.assertIn('grilling', visibility(self.home)['codex']['available'])
+                    self.assertNotIn('other', visibility(self.home)['codex']['available'])
+                    operations.undo(result['id'], home=self.home)
+                    self.assertEqual(self.fingerprint(), before)
+                    self.assertEqual(path.read_bytes(), original.encode())
+
+    def test_same_name_plugin_notes_respect_codex_settings(self):
+        for relative, name in (
+                ('.codex/plugins/user/personal/skills/other', 'other'),
+                ('.codex/plugins/cache/openai-curated-remote/desktop/1/skills/grilling', 'grilling'),
+                ('.codex/plugins/cache/openai-bundled/stock/1/skills/other', 'other'),
+                ('.codex/plugins/cache/openai-curated/disabled/1/skills/other', 'other'),
+                ('.codex/plugins/cache/openai-primary-runtime/tools/1/skills/other', 'other'),
+                ('.claude/plugins/cache/community/writer/1/skills/other', 'other')):
+            self.skill(self.home / relative, name)
+        (self.home / '.codex/plugins/cache/openai-curated-remote/desktop/.codex-remote-plugin-install.json').write_text('{}')
+        self.disable({'name': 'stock:other', 'enabled': False})
+        self.disable({'name': 'grilling', 'enabled': False})
+        rows = {r['name']: r for r in operations.table(self.home)['skills']}
+        self.assertEqual(rows['grilling']['plugin_notes']['codex'], 'Codex 插件已启用同名技能（desktop）')
+        path = self.home / '.codex/config.toml'
+        with path.open('a') as stream:
+            stream.write('\n[plugins."disabled@openai-curated"]\nenabled = false\n')
+        rows = {r['name']: r for r in operations.table(self.home)['skills']}
+        self.assertEqual(rows['other']['plugin_notes']['codex'], 'Codex 插件已启用同名技能（personal、tools）')
+        self.assertEqual(rows['other']['plugin_notes']['claude'], 'Claude 插件已启用同名技能（writer）')
+        review = operations.preview_assign([{'skill': 'grilling', 'agent': 'codex', 'enabled': True}],
+                                           self.home, review_external=True)
+        self.assertIn('可能与插件版重复加载', review['release_warnings'][0]['message'])
+
+    def test_plugin_market_catalogs_do_not_produce_plugin_notes(self):
+        for relative in (
+                '.workbuddy/skills-marketplace/skills/other',
+                '.workbuddy/connectors-marketplace/market/plugin/skills/other',
+                '.workbuddy/plugins/marketplaces/market/plugin/skills/other',
+                '.claude/plugins/marketplaces/market/plugin/skills/other',
+                '.cursor/plugins/skills/other',
+                '.cursor/plugins/local/skills/other',
+                '.claude/plugins/cache/skills/other'):
+            self.skill(relative, 'other')
+        catalog = profiles.by_id(self.home)
+        agents = [catalog[agent] for agent in ('workbuddy', 'claude', 'cursor')]
+        self.assertEqual(plugin_skills.matches(self.home, agents, {'other'}), {})
+
+        self.skill('.cursor/plugins/local/local-writer/skills/other', 'other')
+        self.skill('.cursor/plugins/cache/market/cached-writer/1/skills/other', 'other')
+        self.assertEqual(plugin_skills.matches(self.home, agents, {'other'}), {
+            'other': {'cursor': 'Cursor 插件已启用同名技能（cached-writer、local-writer）'},
+        })
 
     def test_preexisting_path_disable_for_new_skill_is_respected(self):
         self.disable({'path': str(self.home / '.codex/skills/installed/SKILL.md'), 'enabled': False})

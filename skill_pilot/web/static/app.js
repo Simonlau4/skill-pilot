@@ -1027,6 +1027,8 @@ function jobImpactGroups(impacts) {
     const value = impact.value;
     if (impact.field === 'changes' && value && typeof value === 'object') {
       add('新的分配改动', {name: value.skill, note: `${nameOf(value.agent)}：${value.enabled ? '启用' : '撤下'}`});
+    } else if (impact.field === 'release_warnings') {
+      add('需要解除停用', {name: value.message});
     } else if (impact.field === 'dependency_warnings') {
       add('新的依赖提醒', {name: String(value || '')});
     } else if (impact.field === 'path_warnings') {
@@ -1043,6 +1045,7 @@ function jobImpactText(impact) {
   if (impact.field === 'changes' && value && typeof value === 'object') {
     return `给 ${nameOf(value.agent)} ${value.enabled ? '启用' : '撤下'}「${titleOf(value.skill)}」`;
   }
+  if (impact.field === 'release_warnings') return value.message;
   if (impact.field === 'dependency_warnings') return String(value || '');
   if (impact.field === 'path_warnings') {
     const entries = (value?.entries || []).join('、');
@@ -2289,6 +2292,7 @@ function skillRowHtml(skill, agent) {
       <button class="skill-name" data-open="${escape(skill.name)}"><span class="t">${escape(skill.title || skill.name)}</span>${skill.title ? `<span class="skill-id">${escape(skill.name)}</span>` : ''}${flags}</button>
       <span class="skill-sub"><span class="skill-sum" title="${escape(sum)}">${escape(sum)}</span>${tags ? `<span class="row-tags">${tags}</span>` : ''}</span>
       ${status}
+      ${skill.plugin_notes?.[agent.id] ? `<span class="row-note">${escape(skill.plugin_notes[agent.id])}</span>` : ''}
     </div>
     <span class="meta num" data-hint="${escape(TOKEN_HINT)}">${tokenText(skill.description_tokens)} Token</span>
     <span class="row-end">
@@ -2886,7 +2890,7 @@ function changeSummary(changes) {
 
 /* 后台的说法是“将给 Claude 加 2 个”；做完以后改成过去时。 */
 function pastTense(message) {
-  return String(message || '').replace(/将给/g, '给').replace(/加 (\d+) 个/g, '加了 $1 个').replace(/撤下 (\d+) 个/g, '撤下了 $1 个');
+  return String(message || '').replace(/将给/g, '给').replace(/将解除/g, '已解除').replace(/加 (\d+) 个/g, '加了 $1 个').replace(/撤下 (\d+) 个/g, '撤下了 $1 个');
 }
 
 /* 底部托盘：每一处改动一行，自动带上的写明原因；手动改的每处都能单独“不改这处”。 */
@@ -2905,8 +2909,11 @@ function renderSkillsActionBar() {
     const why = conflict ? `<small class="warn">${escape(conflict.message)}</small>`
       : because ? `<small>依赖关联：「${escape(titleOf(because))}」需要此技能，已自动勾选</small>`
       : users.length ? `<small class="warn">注意：${escape(users.join(''))}仍依赖此技能</small>` : '';
+    const release = state.pending?.release_warnings?.find(w => w.skill === change.skill && w.agent === change.agent);
+    const plugin = state.table.skills.find(skill => skill.name === change.skill)?.plugin_notes?.[change.agent];
+    const pluginNote = release?.message || plugin;
     return `<li><span class="action-agent">${swatch(change.agent)}${escape(agent?.name || change.agent)}</span>
-      <p>${change.enabled ? '启用' : '<span class="verb-off">撤下</span>'}「${escape(titleOf(change.skill))}」${why}</p>
+      <p>${change.enabled ? '启用' : '<span class="verb-off">撤下</span>'}「${escape(titleOf(change.skill))}」${why}${pluginNote ? `<small class="warn">${escape(pluginNote)}</small>` : ''}</p>
       ${because && !conflict ? '' : `<button class="btn btn-quiet btn-small" data-revert-skill="${escape(change.skill)}" data-revert-agent="${escape(change.agent)}" ${assignmentSubmitting ? 'disabled' : ''}>放弃此项</button>`}</li>`;
   }).join('');
   const paths = state.pending?.path_warnings || [];
@@ -2993,7 +3000,7 @@ async function runPreview() {
   if (state.page === 'skills') renderSkillsActionBar();
   try {
     const result = await api('/api/assignment/preview', {
-      changes: [...state.assignmentIntents.values()], recheck: true,
+      changes: [...state.assignmentIntents.values()], recheck: true, review_external: true,
     }, {signal: controller.signal});
     if (sequence !== previewSequence) return;
     if (result?.superseded) {
@@ -3147,7 +3154,7 @@ async function applyAssignment(button) {
         previewController = controller;
         const timer = setTimeout(() => controller.abort(), PREVIEW_TIMEOUT_MS);
         return api('/api/assignment/preview', {
-          changes: [...state.assignmentIntents.values()], recheck: true,
+          changes: [...state.assignmentIntents.values()], recheck: true, review_external: true,
         }, {signal: controller.signal}).finally(() => {
           clearTimeout(timer);
           if (previewController === controller) previewController = null;
@@ -3184,13 +3191,14 @@ async function applyAssignment(button) {
     const newWarnings = (plan.dependency_warnings || []).filter(w => !seenWarnings.has(w));
     const newPaths = (plan.path_warnings || []).filter(w => !seenPaths.has(JSON.stringify(w)));
     const newImpact = extra.length || newWarnings.length || newPaths.length;
-    if (changes.length && (removed.length || newImpact)) {
+    const releases = plan.release_warnings || [];
+    if (changes.length && (removed.length || newImpact || releases.length)) {
       const ok = await confirmDialog({
-        title: newImpact ? '最新状态里有新的影响' : '撤下这些技能',
-        lines: [changeSummary(changes) + (removed.length ? '（撤下的技能保留在本地，随时可恢复）。' : ''), ...(plan.dependency_warnings || []), ...(newPaths.length ? ['新发现有文件引用会受影响，位置提示已保留在改动托盘里。'] : [])],
+        title: releases.length ? '解除停用并启用' : newImpact ? '最新状态里有新的影响' : '撤下这些技能',
+        lines: [changeSummary(changes) + (removed.length ? '（撤下的技能保留在本地，随时可恢复）。' : ''), ...(plan.dependency_warnings || []), ...releases.map(w => w.message), ...(newPaths.length ? ['新发现有文件引用会受影响，位置提示已保留在改动托盘里。'] : [])],
         groups: [...assignmentGroups(removed), ...(extra.filter(c => c.enabled).length ? [{label: '需要一并启用的依赖', items: extra.filter(c => c.enabled).map(c => ({name: c.skill, note: nameOf(c.agent)}))}] : [])],
         note: '你的选择已保留；取消也不用重选。处理完成后仍可撤销。',
-        okText: newImpact ? '继续应用' : '撤下',
+        okText: releases.length ? '确认解除并启用' : newImpact ? '继续应用' : '撤下',
       });
       if (!stillCurrent()) return;
       if (!ok) {
@@ -3213,6 +3221,7 @@ async function applyAssignment(button) {
       changes: submitted,
       seen: {
         changes,
+        release_warnings: releases,
         dependency_warnings: plan.dependency_warnings || [],
         path_warnings: plan.path_warnings || [],
       },
@@ -8793,6 +8802,7 @@ function renderDetail(assignmentsOnly = false) {
     else if (pending) text = pendingNote(skill.name, agent.id);
     else if (!on) text = cellNote(skill, agent) || (disabledFor.has(agent.id) ? `${agent.name} 中已停用` : '未启用');
     else text = '已启用';
+    if (skill.plugin_notes?.[agent.id]) text += '。' + skill.plugin_notes[agent.id];
     return `<div class="who-row${pending ? ' is-pending' : ''}${job ? ' is-job' : ''}">
       <span class="who-name">${swatch(agent.id)}${escape(agent.name)}</span>
       <p${pending ? ' class="is-pending"' : ''}>${escape(text)}</p>

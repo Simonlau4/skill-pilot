@@ -137,9 +137,16 @@ class SkillPilotGovernanceLintTests(unittest.TestCase):
         emoji_hits = EMOJI_ICON_RE.findall(ui_text)
         self.assertEqual(emoji_hits, [], f"Use SVG symbols instead of emoji icons: {emoji_hits}")
 
-        # Baseline had 2 legacy occurrences on one line ("助手共用，助手名单"); forbid adding any new ones.
-        helper_count = ui_text.count("助手")
-        self.assertLessEqual(helper_count, 2, f"UI copy must say 'Agent', not '助手' (found {helper_count})")
+        self.assertNotIn("助手", ui_text)
+
+    def test_user_copy_uses_agent(self) -> None:
+        for name in ("app.js", "diagnostics.js"):
+            self.assertNotIn("助手", (STATIC_DIR / name).read_text(encoding="utf-8"), name)
+        for path in PKG_DIR.rglob("*.py"):
+            tree = ast.parse(path.read_text(encoding="utf-8"))
+            for node in ast.walk(tree):
+                if isinstance(node, ast.Constant) and isinstance(node.value, str):
+                    self.assertNotIn("助手", node.value, f"{path}:{node.lineno}")
 
     def test_css_design_tokens_and_tabular_nums(self) -> None:
         """DESIGN.md: Core semantic CSS variables and tabular-nums must remain defined in app.css."""

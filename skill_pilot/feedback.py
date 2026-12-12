@@ -388,7 +388,7 @@ def envelope(report, attachments=()):
               '此记录未保存出错时的版本信息，版本取自本次反馈。') if row else '主动反馈，环境取自本次反馈。'
     if has_pending:
         timing += f' 已安装待刷新生效版本：{pending}。'
-    timing += ' 工具与助手摘要采集于本次反馈：' + report.get('environment_captured_at', '未记录时间')
+    timing += ' 工具与 Agent 摘要采集于本次反馈：' + report.get('environment_captured_at', '未记录时间')
     detail = (timing + '\n\n' + row.get('detail', '') if row
               else f'主动反馈，当前运行版本：{runtime.get("app_version", "")}；已安装待刷新生效版本：{pending}。' if has_pending else '')
     return clean({**row, 'occurred_at': row.get('time', ''),

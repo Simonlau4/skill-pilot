@@ -214,6 +214,8 @@ def main():
         if name in {'assign', 'unassign'}:
             command.add_argument('skill')
             command.add_argument('--yes', action='store_true')
+        if name == 'assign':
+            command.add_argument('--confirm-external', action='store_true', help='确认解除 Codex 中此技能的停用设置并启用')
         if name == 'absorb':
             command.add_argument('--all', action='store_true')
             command.add_argument('--yes', action='store_true')
@@ -758,8 +760,11 @@ def main():
                         raise ValueError('这个 agent 还没有接入。')
                     data = {'agent': args.agent, 'skills': [s for s in data['skills'] if args.agent in s['assigned_agents']]}
             elif args.command in {'assign', 'unassign'}:
-                data = operations.apply_assign([{'skill': args.skill, 'agent': args.agent,
-                                                  'enabled': args.command == 'assign'}], confirmed=args.yes)
+                changes = [{'skill': args.skill, 'agent': args.agent, 'enabled': args.command == 'assign'}]
+                confirm_external = getattr(args, 'confirm_external', False)
+                data = operations.apply_assign(changes, confirmed=args.yes or confirm_external,
+                                               confirm_external=confirm_external,
+                                               review_external=args.command == 'assign')
             elif args.command == 'absorb':
                 from .web.server import preview_absorb
                 if not args.yes:
@@ -819,8 +824,12 @@ def main():
                     print(line)
                 for warning in data.get('path_warnings', []):
                     print('受影响的文件：' + warning['file'])
+                releases = data.get('release_warnings', [])
+                for warning in releases:
+                    print(warning['message'])
                 if data.get('needs_confirmation'):
-                    print('请核对上述影响，加 --yes 执行。')
+                    flag = '--confirm-external' if releases else '--yes'
+                    print(f'请核对上述影响，加 {flag} 执行。')
                 for conflict in data.get('conflicts', []):
                     print(conflict['name'] + '：' + conflict['message'])
                     if conflict.get('comparison'):

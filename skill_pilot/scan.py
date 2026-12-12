@@ -216,8 +216,12 @@ def read_disabled(config_path, home, text=None):
         config = tomllib.loads(config_path.read_text() if text is None else text)
     except (OSError, tomllib.TOMLDecodeError) as error:
         return {"names": [], "paths": [], "error": str(error)}
+    return disabled_rules(config.get("skills", {}).get("config", []), config_path, home)
+
+
+def disabled_rules(entries, config_path, home):
     names, paths = set(), set()
-    for entry in config.get("skills", {}).get("config", []):
+    for entry in entries:
         if entry.get("enabled") is not False:
             continue
         if "name" in entry:

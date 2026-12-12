@@ -14,8 +14,8 @@ import threading
 from datetime import datetime, timezone
 from pathlib import Path
 
-from . import profiles
-from .scan import SKIP_CONTENT, content_digest, metadata, scan_root, tokens, read_disabled, is_disabled
+from . import codex_config, plugin_skills, profiles
+from .scan import SKIP_CONTENT, content_digest, metadata, scan_root, tokens, disabled_rules, read_disabled, is_disabled
 from .store import (PROJECT, _restore, backup, backup_kind, check_links, git_tree, guard, physical_state, remove,
                     target_home, transaction, write_allowed, write_json)
 from .sync import (assignment_entries, reconcile_assignments, visibility, cell_notes, notes,
@@ -191,6 +191,7 @@ def table(home=None):
     managed = [catalog[a] for a in agents]
     with reuse_directory_lookups():
         cells = cell_notes(registry, home, agents)
+        plugins = plugin_skills.matches(home, managed, registry['skills'])
         active = effective_assignments(registry, home, catalog=catalog)
         for name, skill in registry['skills'].items():
             for agent in set(skill['assigned_agents']) - set(active[name]):
@@ -219,7 +220,7 @@ def table(home=None):
                          'previous_agents': [a for a in skill.get('withdrawn_agents', []) if a in agents],
                          'update_watch': skill.get('update_watch') or 'all',
                          'local_modified': normalization.tree(path) != normalization.tree(home / '.skill-pilot/bases' / name),
-                         'cell_notes': cells[name]})
+                         'cell_notes': cells[name], 'plugin_notes': plugins.get(name, {})})
         scanned_roots = {}
         actual = visibility(home, managed, digest=False, root_cache=scanned_roots)
         from .external import rows as external_rows
@@ -320,15 +321,21 @@ def path_warnings(removed, home=None):
     return warnings
 
 
-def assignment_plan(registry, agents, changes, home=None):
+def assignment_plan(registry, agents, changes, home=None, *, review_external=False):
     home = target_home() if home is None else Path(home).resolve()
     catalog = profiles.by_id(home)
     managed = [catalog[a] for a in agents]
     result = copy.deepcopy(registry)
     external = external_disable_rules(registry, home)
-    def require_enabled(name, agent):
-        if externally_disabled(name, result['skills'][name], agent, home, external, planned=True, catalog=catalog):
-            raise ValueError(f'{catalog[agent]["name"]} 的独立停用设置中，「{name}」已由你停用，原设置已保留。请先在该助手中启用它，或取消给该助手安装。')
+    releases = set()
+    def require_enabled(name, agent, explicit=False):
+        if (name, agent) in releases or not externally_disabled(
+                name, result['skills'][name], agent, home, external, planned=True, catalog=catalog):
+            return
+        if review_external and explicit and agent == 'codex':
+            releases.add((name, agent))
+            return
+        raise ValueError(f'{catalog[agent]["name"]} 的独立停用设置中，「{name}」已由你停用，原设置已保留。请先在该 Agent 中启用它，或取消给该 Agent 安装。')
     explicit_removals, changed, reasons, auto_added = set(), set(), [], []
     for change in changes:
         name, agent, enabled = change['skill'], change['agent'], change['enabled']
@@ -336,7 +343,7 @@ def assignment_plan(registry, agents, changes, home=None):
             raise ValueError('请选择登记表里的技能和已接入的 agent。')
         assigned = set(result['skills'][name]['assigned_agents'])
         if enabled:
-            require_enabled(name, agent)
+            require_enabled(name, agent, explicit=True)
             assigned.add(agent)
             result['skills'][name].pop('withdrawn', None)
             result['skills'][name].pop('withdrawn_at', None)
@@ -389,8 +396,19 @@ def assignment_plan(registry, agents, changes, home=None):
             summary.append(f'将给 {catalog[agent]["name"]} 加 {len(added)} 个')
         if withdrawn:
             summary.append(f'从 {catalog[agent]["name"]} 撤下 {len(withdrawn)} 个')
+    release_warnings = []
+    if releases:
+        plugins = plugin_skills.matches(home, managed, {name for name, _ in releases})
+        for name, agent in sorted(releases):
+            message = f'「{name}」已在 Codex 中由你停用，确认后将解除停用并启用本地版。'
+            plugin = plugins.get(name, {}).get(agent)
+            if plugin:
+                message += f'{plugin}，启用本地版可能与插件版重复加载。'
+            release_warnings.append({'skill': name, 'agent': agent, 'message': message})
+        summary.append(f'将解除 Codex 中 {len(releases)} 个技能的停用设置')
     return {'registry': result, 'changed': sorted(changed), 'reasons': reasons, 'auto_added': auto_added,
             'dependency_warnings': dependency_warnings, 'path_warnings': path_warnings(removed, home),
+            'release_warnings': release_warnings,
             'message': '、'.join(summary) or '分配没有变化'}
 
 
@@ -424,11 +442,11 @@ def _assignment_skill_entries(home, agents, *, catalog=None, scanned_roots=None)
     return entries, links
 
 
-def preview_assign(changes, home=None, recheck=False, cancelled=None):
+def preview_assign(changes, home=None, recheck=False, cancelled=None, *, review_external=False):
     home, registry, agents = load(home)
     _stop_if_superseded(cancelled)
-    if recheck:
-        return _recheck_assignment(changes, home, registry, agents, cancelled)[0]
+    if recheck or review_external:
+        return _recheck_assignment(changes, home, registry, agents, cancelled, review_external)[0]
     with reuse_directory_lookups():
         plan = assignment_plan(registry, agents, changes, home)
         active = effective_assignments(plan['registry'], home)
@@ -442,13 +460,13 @@ def preview_assign(changes, home=None, recheck=False, cancelled=None):
                       for a in agents}}
 
 
-def _recheck_assignment(changes, home, registry, agents, cancelled=None):
+def _recheck_assignment(changes, home, registry, agents, cancelled=None, review_external=False):
     """Reapply only explicit intent to observed assignments, without adopting files."""
     with reuse_directory_lookups():
-        return _recheck_assignment_body(changes, home, registry, agents, cancelled)
+        return _recheck_assignment_body(changes, home, registry, agents, cancelled, review_external)
 
 
-def _recheck_assignment_body(changes, home, registry, agents, cancelled):
+def _recheck_assignment_body(changes, home, registry, agents, cancelled, review_external):
     _stop_if_superseded(cancelled)
     start = revision(home, agents)
     _stop_if_superseded(cancelled)
@@ -477,7 +495,7 @@ def _recheck_assignment_body(changes, home, registry, agents, cancelled):
         else:
             valid.append(change)
     try:
-        plan = assignment_plan(live, agents, valid, home)
+        plan = assignment_plan(live, agents, valid, home, review_external=review_external)
     except ValueError as error:
         for change in valid:
             conflict(change, str(error))
@@ -528,15 +546,35 @@ def _recheck_assignment_body(changes, home, registry, agents, cancelled):
             if profile['disable']:
                 adapter = profiles.adapter(profile)
                 path = home / adapter.CONFIG_PATH
-                rendered, _ = adapter.render(path.read_bytes() if path.exists() else b'',
-                                            plan['registry'].get(profile['disable']), desired[profile['id']])
+                original = path.read_bytes() if path.exists() else b''
+                ownership = plan['registry'].get(profile['disable'])
+                if profile['id'] == 'codex' and plan['release_warnings']:
+                    if path.resolve() != path or path.stat().st_nlink > 1:
+                        for warning in plan['release_warnings']:
+                            conflict(warning, 'Codex 的停用设置与其他文件共用，无法安全解除并撤销。')
+                        continue
+
+                    def matches(entry):
+                        if ':' in entry.get('name', ''):
+                            return False
+                        rules = {'codex': disabled_rules([entry], path, home)}
+                        return any(externally_disabled(w['skill'], plan['registry']['skills'][w['skill']],
+                            'codex', home, rules, planned=True) for w in plan['release_warnings'])
+                    original, ownership = codex_config.remove_external(original, ownership, matches)
+                    plan['_released_config'] = original, ownership
+                rendered, _ = adapter.render(original, ownership, desired[profile['id']])
                 disabled = read_disabled(path, home, text=rendered.decode('utf-8'))
                 for name in plan['changed']:
                     if profile['id'] not in plan['registry']['skills'][name]['assigned_agents']:
                         continue
                     entries = assignment_entries(name, plan['registry']['skills'][name]['assigned_agents'], home)
                     readable = [entry for entry in entries if profiles.reads(profile, entry)]
-                    if readable and all(is_disabled({'name': name, 'path': str(home / entry)}, disabled) for entry in readable):
+                    if (profile['id'] == 'codex' and plan['release_warnings'] and
+                            any(w['skill'] == name for w in plan['release_warnings']) and
+                            externally_disabled(name, plan['registry']['skills'][name], 'codex', home,
+                                                {'codex': disabled}, planned=True)) or (
+                            readable and all(is_disabled({'name': name, 'path': str(home / entry)}, disabled)
+                                             for entry in readable)):
                         for change in [c for c in valid if c['skill'] == name] or valid:
                             conflict(change, profile['name'] + ' 的独立停用设置仍关着「' + name + '」，无法应用这处选择。')
     except ValueError:
@@ -546,7 +584,7 @@ def _recheck_assignment_body(changes, home, registry, agents, cancelled):
     effects = [{'skill': n, 'agent': a, 'enabled': a in assignments[n]}
                for n in assignments for a in agents if (a in base[n]) != (a in assignments[n])]
     _stop_if_superseded(cancelled)
-    result = {k: v for k, v in plan.items() if k != 'registry'} | {
+    result = {k: v for k, v in plan.items() if k != 'registry' and not k.startswith('_')} | {
         'revision': start, 'base_assignments': base, 'assignments': assignments, 'changes': effects,
         'conflicts': conflicts, 'cell_notes': cell_notes(plan['registry'], home, agents)}
     plan['_placements'], plan['_preserved_entries'] = placements, preserved
@@ -734,13 +772,14 @@ def _run(home, registry, agents, expected, message, mutation, undo_of=None, extr
                 'new_session_agents': new_session}
 
 
-def apply_assign(changes, expected=None, confirmed=False, home=None, recheck=False, review_check=None):
+def apply_assign(changes, expected=None, confirmed=False, home=None, recheck=False, review_check=None, *, confirm_external=False, review_external=False):
     home, registry, agents = load(home)
     guard(home / '.skill-pilot', home)
     # CLI callers use the same observed starting state as dashboard jobs.
     if not recheck and expected is None:
         expected = revision(home, agents)
-    review, plan, before = _recheck_assignment(changes, home, registry, agents)
+    review, plan, before = _recheck_assignment(changes, home, registry, agents, None,
+                                                confirm_external or review_external)
     if expected != review['revision']:
         if recheck:
             raise AssignmentChanged('状态又有变化，正在重新核对；你的选择已保留。')
@@ -753,6 +792,8 @@ def apply_assign(changes, expected=None, confirmed=False, home=None, recheck=Fal
         attention = review_check(review)
         if attention:
             return attention
+    if plan['release_warnings'] and not (confirmed and confirm_external):
+        return {'needs_confirmation': True, **review}
     if (plan['dependency_warnings'] or plan['path_warnings']) and not confirmed:
         return {'needs_confirmation': True, **review}
     if not plan['changed']:
@@ -766,6 +807,10 @@ def apply_assign(changes, expected=None, confirmed=False, home=None, recheck=Fal
         return registry
     def apply_latest(current, checked):
         working = plan['registry']
+        if '_released_config' in plan:
+            config, ownership = plan['_released_config']
+            checked(home / codex_config.CONFIG_PATH).write_bytes(config)
+            working['codex_config'] = ownership
         reconcile_assignments(working, home, checked, plan['changed'],
                               placements=plan['_placements'], preserved_entries=plan['_preserved_entries'])
         for name in plan['changed']:

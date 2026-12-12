@@ -1,4 +1,4 @@
-"""Lossless edits of only the inline entries recorded as ours."""
+"""Lossless edits of managed exclusions and explicitly confirmed user settings."""
 from pathlib import Path
 import json
 import re
@@ -54,12 +54,12 @@ def copy_skills_config(source, destination, checked):
 
 
 def array_span(text):
-    section = re.search(r'(?m)^\[skills\][ \t\r]*(?:#[^\n]*)?$', text)
+    section = re.search(r'''(?m)^[ \t]*\[[ \t]*(?:skills|"skills"|'skills')[ \t]*\][ \t\r]*(?:#[^\n]*)?$''', text)
     if section is None:
         return None
-    end = re.search(r'(?m)^\[', text[section.end():])
+    end = re.search(r'(?m)^[ \t]*\[', text[section.end():])
     stop = section.end() + end.start() if end else len(text)
-    config = re.search(r'(?m)^config\s*=\s*\[', text[section.end():stop])
+    config = re.search(r'''(?m)^[ 	]*(?:config|"config"|'config')[ 	]*=[ 	]*\[''', text[section.end():stop])
     if config is None:
         return None
     start = section.end() + config.end() - 1
@@ -187,3 +187,65 @@ def write(home, registry, desired, checked):
                 path.unlink()
             raise ValueError('Codex 的配置文件改坏了，已经自动恢复原样。') from error
     registry['codex_config'] = ownership
+
+
+# Strings are single tokens so brackets and comment markers inside them stay literal.
+_TOML_TOKEN = re.compile(
+    r'(?s)"""(?:\\.|(?!""").)*"""|' + "'''.*?'''|" +
+    r'"(?:\\.|[^"\\])*"|\'[^\']*\'|#[^\r\n]*|\s+|.', re.DOTALL)
+_TABLE_HEADER = re.compile(r'(?m)^[ \t]*\[\[\s*(?:skills|"skills"|\'skills\')\s*\.\s*'
+                           r'(?:config|"config"|\'config\')\s*\]\]')
+
+
+def remove_external(original, ownership, matches):
+    """Strip matched user entries, preserving adjacent comments and other settings."""
+    clean, ownership = render(original, ownership, [])
+    text = clean.decode('utf-8')
+    parsed = tomllib.loads(text)
+    entries = parsed.get('skills', {}).get('config', [])
+    selected = {i for i, entry in enumerate(entries) if matches(entry)}
+    if not selected:
+        return clean, ownership
+
+    edits = []
+    span = array_span(text)
+    if span:
+        start, stop = span
+        depth, index, entry_start = 0, 0, None
+        for token in _TOML_TOKEN.finditer(text, start + 1, stop):
+            value = token.group()
+            if value == '{':
+                if depth == 0:
+                    entry_start = token.start()
+                depth += 1
+            elif value == '}':
+                depth -= 1
+                if depth == 0:
+                    if index in selected:
+                        edits.append((entry_start, token.end(), ''))
+                    index += 1
+            elif value == ',' and depth == 0 and index - 1 in selected:
+                edits.append((*token.span(), ''))
+    else:
+        headers = list(_TABLE_HEADER.finditer(text))
+        for index in selected:
+            if index >= len(headers):
+                raise ValueError('没能安全解除 Codex 的停用设置，文件没有改动。')
+            header = headers[index]
+            following = re.search(r'(?m)^[ \t]*\[', text[header.end():])
+            stop = header.end() + following.start() if following else len(text)
+            # Keep standalone comments and comments after each removed setting.
+            edits.append((*header.span(), ''))
+            for token in _TOML_TOKEN.finditer(text, header.end(), stop):
+                if not token.group().isspace() and not token.group().startswith('#'):
+                    edits.append((*token.span(), ''))
+    for start, stop, replacement in sorted(edits, reverse=True):
+        text = text[:start] + replacement + text[stop:]
+    remaining = [entry for i, entry in enumerate(entries) if i not in selected]
+    parsed['skills']['config'] = remaining
+    actual = tomllib.loads(text)
+    if not remaining and not span:
+        actual.setdefault('skills', {}).setdefault('config', [])
+    if actual != parsed:
+        raise ValueError('没能安全解除 Codex 的停用设置，文件没有改动。')
+    return text.encode('utf-8'), ownership
