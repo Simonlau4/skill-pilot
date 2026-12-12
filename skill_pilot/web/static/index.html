@@ -28,6 +28,9 @@
       <circle cx="12" cy="12" r="9"/>
       <path d="M12 16V8 M8.5 11.5 12 8l3.5 3.5"/>
     </symbol>
+    <symbol id="sp-plugins" viewBox="0 0 24 24">
+      <path d="M9 3v5m6-5v5M7 8h10v4a5 5 0 0 1-10 0V8Zm5 9v4"/>
+    </symbol>
     <symbol id="sp-cleanup" viewBox="0 0 24 24">
       <path d="m12 11 2.5-8a1.6 1.6 0 0 1 3 1L15 12 M7 10l12 3-3 8-12-3 3-8Z M9 16l-1 3 M13 17l-1 3"/>
     </symbol>
@@ -126,6 +129,7 @@
     <nav class="nav" aria-label="主导航">
       <button class="nav-item" data-page="home" aria-current="page"><svg class="nav-icon" aria-hidden="true" focusable="false"><use href="#sp-home"/></svg><span>首页</span></button>
       <button class="nav-item" data-page="skills"><svg class="nav-icon" aria-hidden="true" focusable="false"><use href="#sp-skills"/></svg><span>技能</span></button>
+      <button class="nav-item" data-page="plugins"><svg class="nav-icon" aria-hidden="true" focusable="false"><use href="#sp-plugins"/></svg><span>插件</span></button>
       <button class="nav-item" data-page="cleanup"><svg class="nav-icon" aria-hidden="true" focusable="false"><use href="#sp-cleanup"/></svg><span>清理</span></button>
       <button class="nav-item" data-page="team" hidden><svg class="nav-icon" aria-hidden="true" focusable="false"><use href="#sp-team"/></svg><span>团队</span></button>
       <button class="nav-item" data-page="tools" hidden><svg class="nav-icon" aria-hidden="true" focusable="false"><use href="#sp-jobs"/></svg><span>工具</span></button>
@@ -361,6 +365,16 @@
   </section>
 
   <!-- ========== 清理页 ========== -->
+  <section id="page-plugins" class="page-section" hidden>
+    <h1>插件</h1>
+    <p class="page-note">在原 Agent 里安装或开关插件。这里可以查看插件带来的技能，撤下 Skill Pilot 管理的同名本地版。</p>
+    <p class="page-note">Token 按技能名称和说明估算，插件合计只计入单次对话可自动调用的技能。</p>
+    <div class="plugin-layout">
+      <div id="plugin-agents" role="group" aria-label="按 Agent 查看插件"></div>
+      <div id="plugin-list" aria-live="polite"></div>
+    </div>
+  </section>
+
   <section id="page-cleanup" class="page-section" hidden>
     <div id="cleanup-pending" hidden>
       <p class="muted">完成首次整理后，即可查看和清理已启用的技能。</p>

@@ -205,7 +205,9 @@ def job_parameters(body):
         value = body.get('changes')
         if not changes(value) or not value or len({(c['skill'], c['agent']) for c in value}) != len(value):
             raise JobInputError('分配改动需逐项填写技能、Agent 和是否启用，同一处只能选择一次。')
-        result['changes'] = sorted([{k: c[k] for k in ('skill', 'agent', 'enabled')} for c in value],
+        result['changes'] = sorted([
+            {**{k: c[k] for k in ('skill', 'agent', 'enabled')},
+             **({'local_duplicate': True} if c.get('local_duplicate') is True else {})} for c in value],
                                    key=lambda c: (c['skill'], c['agent']))
     else:
         if not names(body.get('skills')):
@@ -2305,10 +2307,11 @@ class Handler(BaseHTTPRequestHandler):
                 review = (self.server.update_reviews.get(review_id) if review_id
                           else next(reversed(self.server.update_reviews.values()), None))
                 self.reply(200, updates.public(review) if review else None)
-        elif path in ('/api/table', '/api/log', '/api/agents', '/api/cleanup'):
+        elif path in ('/api/table', '/api/log', '/api/agents', '/api/cleanup', '/api/plugins'):
             try:
                 result = (operations.table(self.server.home) if path == '/api/table' else
                           self.server.agents_view() if path == '/api/agents' else
+                          operations.plugins(self.server.home) if path == '/api/plugins' else
                           cleanup.list_withdrawn(self.server.home) if path == '/api/cleanup' else operations.history(self.server.home))
                 self.reply(200, result)
             except (ValueError, OSError, KeyError) as error:

@@ -1213,6 +1213,7 @@ function renderJobState() {
     renderDetailJobState();
   }
   if (state.page === 'cleanup') { renderCleanup(); renderCleanupActionBar(); }
+  if (state.page === 'plugins') renderActionBar();
   if (state.page === 'team') renderStoreUpdateButton();
   renderUpdateBar();
   if ($('install-dialog').open) renderInstallApply();
@@ -1926,6 +1927,7 @@ function showPage(page) {
   }
   glideSelection(document.querySelector('.nav'));
   if (page === 'cleanup') { renderCleanup(); loadCleanup(); }
+  if (page === 'plugins') refreshPlugins();
   if (page === 'settings') renderSettings();
   if (page === 'team') enterTeam();
   if (page === 'tools') enterTools();
@@ -2062,8 +2064,90 @@ document.querySelector('.nav').addEventListener('click', event => {
   if (button) showPage(button.dataset.page);
 });
 
+const pluginView = {agent: null, data: null, request: 0, open: new Map()};
+
+function renderPlugins() {
+  if (!pluginView.data) return;
+  const agents = pluginView.data.agents;
+  const agent = agents.find(item => item.id === pluginView.agent) || agents[0];
+  pluginView.agent = agent?.id;
+  const focusedAgent = document.activeElement?.dataset?.pluginAgent;
+  const focusedCard = document.activeElement?.closest('#plugin-list [data-plugin]')?.dataset.plugin;
+  $('plugin-agents').innerHTML = agents.map(item => `<button type="button" class="rail-item plugin-agent"
+      data-plugin-agent="${escape(item.id)}" aria-current="${item === agent}">
+      <strong>${escape(item.name)}</strong>
+      <span>${number(item.plugin_count)} 个插件 · ${number(item.skill_count)} 个技能</span>
+      <span>${number(item.duplicate_count)} 个重名</span></button>`).join('');
+  if (focusedAgent) $('plugin-agents').querySelector('[aria-current="true"]')?.focus();
+  if (!agent?.plugins.length) {
+    $('plugin-list').innerHTML = `<div class="empty">${agent ? '这个 Agent 暂无可查看的插件。' : '接入 Agent 后，即可在这里查看它的插件。'}</div>`;
+    return;
+  }
+  const opened = pluginView.open.get(agent.id) || new Set();
+  const locked = !pluginView.data.write_allowed || !state.table?.write_allowed || writeBusy || jobsBlocked();
+  $('plugin-list').innerHTML = agent.plugins.map(plugin => `<details class="plugin-card" data-plugin="${escape(plugin.name)}"${opened.has(plugin.name) ? ' open' : ''}>
+    <summary><strong>${escape(plugin.name)}</strong>
+      <span>${number(plugin.skill_count)} 个技能 · 约 ${tokenText(plugin.description_tokens)} Token</span>
+      ${plugin.duplicate_count ? `<span class="plugin-duplicate">${number(plugin.duplicate_count)} 个与本地技能重名</span>` : ''}
+    </summary>
+    ${plugin.skills.length ? `<ul>${plugin.skills.map(skill => {
+      const pending = skill.local_duplicate && !assignedAfter(skill.name, agent.id);
+      const busy = skill.local_duplicate && assignmentJobAt(skill.name, agent.id);
+      return `<li><div><strong>${escape(skill.name)}</strong>
+        <span class="muted">约 ${tokenText(skill.description_tokens)} Token${skill.manual_only ? ' · 仅手动调用' : ''}</span>
+        ${skill.local_duplicate ? '<span class="plugin-duplicate">与本地技能重名</span>' : ''}
+        <p>${escape(skill.description)}</p></div>
+        ${skill.local_duplicate ? `<button class="btn btn-small" type="button" data-plugin-remove="${escape(skill.name)}"
+          ${locked || pending || busy ? 'disabled' : ''}>${busy ? '处理中' : pending && pluginView.data.write_allowed && state.table ? '待应用' : '撤下本地版'}</button>` : ''}</li>`;
+    }).join('')}</ul>` : '<p class="plugin-empty muted">这个插件暂无可查看的技能。</p>'}
+  </details>`).join('');
+  if (focusedCard) $('plugin-list').querySelector(`[data-plugin="${CSS.escape(focusedCard)}"] > summary`)?.focus();
+}
+
+async function refreshPlugins() {
+  const request = ++pluginView.request;
+  if (!pluginView.data) $('plugin-list').textContent = '正在读取插件…';
+  try {
+    const data = await api('/api/plugins');
+    if (request !== pluginView.request) return;
+    pluginView.data = data;
+    renderPlugins();
+  } catch (error) {
+    if (request !== pluginView.request) return;
+    pluginView.data = null;
+    $('plugin-agents').replaceChildren();
+    $('plugin-list').textContent = '插件没能读出来。请重新打开插件页再试。';
+    toast({error_id: error.error_id, text: error.message, tone: 'error'});
+  }
+}
+
+$('plugin-agents').addEventListener('click', event => {
+  const button = event.target.closest('[data-plugin-agent]');
+  if (!button) return;
+  pluginView.agent = button.dataset.pluginAgent;
+  renderPlugins();
+});
+
+$('plugin-list').addEventListener('toggle', event => {
+  const card = event.target.closest('[data-plugin]');
+  if (!card?.isConnected) return;
+  if (!pluginView.open.has(pluginView.agent)) pluginView.open.set(pluginView.agent, new Set());
+  const opened = pluginView.open.get(pluginView.agent);
+  if (card.open) opened.add(card.dataset.plugin);
+  else opened.delete(card.dataset.plugin);
+}, true);
+
+$('plugin-list').addEventListener('click', event => {
+  const button = event.target.closest('[data-plugin-remove]');
+  if (!button || button.disabled || !pluginView.data?.write_allowed || jobsBlocked()) return;
+  if (changeAssignments([button.dataset.pluginRemove], pluginView.agent, false, {localDuplicate: true})) {
+    $('action-summary').tabIndex = -1;
+    $('action-summary').focus();
+  }
+});
+
 function renderActionBar() {
-  if (state.page === 'skills') return renderSkillsActionBar();
+  if (state.page === 'skills' || state.page === 'plugins') return renderSkillsActionBar();
   if (state.page === 'cleanup') return renderCleanupActionBar();
   return hideActionBar();
 }
@@ -2895,6 +2979,7 @@ function pastTense(message) {
 
 /* 底部托盘：每一处改动一行，自动带上的写明原因；手动改的每处都能单独“不改这处”。 */
 function renderSkillsActionBar() {
+  if (state.page === 'plugins') renderPlugins();
   // 清理页有勾选时，底部只归清理页：后台任务结束后的分配预览不能把它换成技能页托盘。
   if (state.page === 'cleanup' && cleanupSelection().size) return renderCleanupActionBar();
   const changes = pendingChanges();
@@ -2958,7 +3043,7 @@ function schedulePreview({renderBar = true} = {}) {
   previewBusy = true;
   state.pending = null;
   previewTimer = setTimeout(runPreview, PREVIEW_DEBOUNCE_MS);
-  if (renderBar && state.table && state.page === 'skills') renderSkillsActionBar();
+  if (renderBar && state.table && (state.page === 'skills' || state.page === 'plugins')) renderSkillsActionBar();
 }
 
 function previewFailure(message) {
@@ -2997,7 +3082,7 @@ async function runPreview() {
   const controller = new AbortController();
   previewController = controller;
   const timer = setTimeout(() => controller.abort(), PREVIEW_TIMEOUT_MS);
-  if (state.page === 'skills') renderSkillsActionBar();
+  if (state.page === 'skills' || state.page === 'plugins') renderSkillsActionBar();
   try {
     const result = await api('/api/assignment/preview', {
       changes: [...state.assignmentIntents.values()], recheck: true, review_external: true,
@@ -3071,7 +3156,7 @@ function changeAssignment(name, agentId, enabled) {
   }
 }
 
-function changeAssignments(names, agentId, enabled) {
+function changeAssignments(names, agentId, enabled, {localDuplicate = false} = {}) {
   if (writeBusy || !state.table?.write_allowed) return false;
   let changed = false;
   for (const name of names) {
@@ -3079,7 +3164,8 @@ function changeAssignments(names, agentId, enabled) {
     if (state.skillIndex.get(name)?.read_only || submittingAssignmentKeys.has(key) || assignmentJobAt(name, agentId)) continue;
     setDraft(name, agentId, enabled);
     if (enabled === assignedNow(name, agentId)) state.assignmentIntents.delete(key);
-    else state.assignmentIntents.set(key, {skill: name, agent: agentId, enabled});
+    else state.assignmentIntents.set(key, {skill: name, agent: agentId, enabled,
+      ...(localDuplicate ? {local_duplicate: true} : {})});
     if (!enabled) revertAutos(name, agentId);
     changed = true;
   }
@@ -3511,6 +3597,7 @@ async function refreshTable(preserveDraft = true) {
   renderJobs();
   renderFooter();
   if (homeVisible) renderHome();
+  if (state.page === 'plugins') await refreshPlugins();
 }
 
 /* agent 目录与接入建议。页面里翻名字、设置页那一栏、新 agent 横幅都看它。 */

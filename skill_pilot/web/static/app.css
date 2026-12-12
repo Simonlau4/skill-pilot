@@ -3203,3 +3203,47 @@ p.store-queue-state { margin: var(--sp-2) 0 0; }
   font-size: var(--fs-small);
   color: var(--muted);
 }
+
+.plugin-layout {
+  display: grid;
+  grid-template-columns: minmax(160px, 220px) minmax(0, 1fr);
+  gap: var(--sp-5);
+  align-items: start;
+  font-variant-numeric: tabular-nums;
+  overflow-wrap: anywhere;
+}
+#plugin-agents, #plugin-list { display: grid; gap: var(--sp-3); min-width: 0; }
+.plugin-layout .plugin-agent { display: grid; gap: var(--sp-1); text-align: left; }
+.plugin-agent span { color: var(--muted); font-size: 13px; }
+.plugin-card {
+  background: var(--panel);
+  border: 1px solid var(--line);
+  border-radius: var(--radius-lg);
+  font-size: 13px;
+}
+.plugin-card summary { padding: var(--sp-4); cursor: pointer; }
+.plugin-card summary > span, .plugin-card li strong + span { margin-inline-start: var(--sp-2); }
+.plugin-card ul { list-style: none; margin: 0; padding: 0; }
+.plugin-card li {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: start;
+  justify-content: space-between;
+  gap: var(--sp-2);
+  padding: var(--sp-4);
+  border-top: 1px solid var(--line);
+}
+.plugin-card li > div { flex: 1 1 220px; min-width: 0; }
+.plugin-card li p { margin: var(--sp-2) 0 0; }
+.plugin-empty { padding: 0 var(--sp-4); }
+.plugin-duplicate {
+  display: inline-block;
+  margin-inline-start: var(--sp-2);
+  padding: 2px var(--sp-2);
+  border-radius: var(--radius-sm);
+  background: var(--warn-bg);
+  color: var(--warn-ink);
+}
+@media (max-width: 720px) {
+  .plugin-layout { grid-template-columns: minmax(0, 1fr); }
+}
