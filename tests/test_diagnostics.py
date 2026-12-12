@@ -1,4 +1,3 @@
-from contextlib import contextmanager
 import importlib.util
 import http.client
 import json
@@ -238,34 +237,20 @@ vm.runInNewContext(fs.readFileSync('skill_pilot/web/static/diagnostics.js', 'utf
             self.assertEqual(len({row['error_id'] for row in rows}), 24)
 
     def test_overlapping_rewrites_drop_a_record_when_the_lock_does_not_exclude(self):
-        barrier = threading.Barrier(2)
+        snapshots = []
 
-        def rewrite_stale_snapshot(path, line):
+        def prepare_rewrite(path, line):
             current = path.read_bytes() if path.is_file() else b''
-            barrier.wait(3)
-            diagnostics._rewrite_log(path, self.home, current + line)
+            snapshots.append((path, current + line))
 
-        @contextmanager
-        def no_lock(path, home):
-            path.parent.mkdir(parents=True, exist_ok=True)
-            yield
-
-        class NoThreadLock:
-            def __enter__(self):
-                return self
-
-            def __exit__(self, *args):
-                return False
-
-        with patch.object(diagnostics, '_append_line', rewrite_stale_snapshot), patch.object(
-                diagnostics, 'log_lock', no_lock), patch.object(diagnostics, 'LOCK', NoThreadLock()):
-            threads = [threading.Thread(target=self.record) for _ in range(2)]
-            for thread in threads:
-                thread.start()
-            for thread in threads:
-                thread.join(5)
-        self.assertTrue(all(not thread.is_alive() for thread in threads))
-        self.assertEqual(len(diagnostics.recent(self.home)), 1)
+        # Model two writers reading before either replaces the file.
+        with patch.object(diagnostics, '_append_line', prepare_rewrite):
+            first, second = self.record(), self.record()
+        self.assertNotEqual(first['error_id'], second['error_id'])
+        self.assertEqual(len(snapshots), 2)
+        for path, payload in snapshots:
+            diagnostics._rewrite_log(path, self.home, payload)
+        self.assertEqual([row['error_id'] for row in diagnostics.recent(self.home)], [second['error_id']])
 
     def test_log_directory_outside_home_is_not_written(self):
         outside = Path(self.temp.name) / 'outside'
