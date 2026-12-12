@@ -1422,7 +1422,7 @@ if (storeDeliverableMatches('提案').length !== 1 || storeDeliverableMatches('o
   fail('搜索应同时匹配成品标题、简介与技能名');
 }
 '''
-        result = subprocess.run(['node', '-e', script], capture_output=True, text=True)
+        result = subprocess.run(['node', '-'], input=script, capture_output=True, text=True)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
     def test_team_workspace_edge_cases_queue_focus_and_cover_retry(self):
