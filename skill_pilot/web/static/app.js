@@ -1904,7 +1904,7 @@ function friendlyDate(value) {
   return date.getFullYear() === new Date().getFullYear() ? text : `${date.getFullYear()} 年 ${text}`;
 }
 
-/* 地址里记着在哪一页、技能页选的哪个 agent、设置页看的哪一块，刷新后回到原处。 */
+/* 地址里记着当前页和分区，刷新时仍从首页开始。 */
 function rememberPlace() {
   const place = state.page === 'skills' && state.agent ? `skills/${state.agent}`
     : state.page === 'settings' ? `settings/${state.settingsBlock}`
@@ -1912,7 +1912,7 @@ function rememberPlace() {
   history.replaceState(null, '', location.pathname + location.search + '#' + place);
 }
 
-function showPage(page) {
+function showPage(page, teamReady) {
   state.page = page;
   if (page !== 'team') stopGithubDigestPolling();
   homeVisible = page === 'home';
@@ -1927,7 +1927,6 @@ function showPage(page) {
   glideSelection(document.querySelector('.nav'));
   if (page === 'cleanup') { renderCleanup(); loadCleanup(); }
   if (page === 'settings') renderSettings();
-  if (page === 'team') enterTeam();
   if (page === 'tools') enterTools();
   if (page === 'home') {
     // 先回到顶部再量下面两栏的位置，免得从别页滚下来时误以为它们已经在眼前。
@@ -1949,6 +1948,7 @@ function showPage(page) {
     fitFilterRail();
   }
   if (page === 'home') requestAnimationFrame(() => refreshHomeScroll());
+  if (page === 'team') return enterTeam(teamReady);
 }
 
 /* 跳到某一页；设置页还可以点名去哪一块（data-goto="settings/agents"）。 */
@@ -4184,9 +4184,9 @@ function pingTeamActivity() {
 }
 
 /* 进团队页：先画已知的，再读最新状态和商店目录。 */
-async function enterTeam() {
+async function enterTeam(teamReady) {
   renderTeam();
-  await refreshTeam();
+  await (teamReady || refreshTeam());
   if (state.team?.configured && !state.team.error) {
     pingTeamActivity();
     await loadStore();
@@ -5474,7 +5474,7 @@ function renderTeamRail(cards) {
   const repos = githubRepos();
   const visible = {
     overview: true,
-    deliverables: deliverables.length > 0,
+    deliverables: deliverables.length > 0 || state.storeView === 'deliverables',
     docs: docs.length > 0,
     packs: packs.length > 0,
     skills: true,
@@ -5582,7 +5582,7 @@ function renderStoreShelves(cards) {
   if (state.storeMine) { box.innerHTML = ''; return; }
   const deliverables = state.store?.deliverables || [];
   if (state.storeView === 'deliverables') {
-    box.innerHTML = storeDeliverablesShelfHtml();
+    box.innerHTML = storeDeliverablesShelfHtml() || `<div class="empty">${emptyInner('file-kept', '暂无成品')}</div>`;
     primeDeliverableCovers(deliverables);
     return;
   }
@@ -13083,6 +13083,56 @@ async function refreshProgram() {
   }
 }
 
+async function openStartupLink(teamReady) {
+  const url = new URL(location.href);
+  const target = url.searchParams.get('open');
+  if (target === null) return;
+  const token = url.searchParams.get('token');
+  url.search = token === null ? '' : new URLSearchParams({token}).toString();
+  history.replaceState(null, '', url);
+
+  if (target === 'skills') {
+    showPage('skills');
+    return;
+  }
+  const skill = /^team\/skill\/([^/]+)$/.exec(target)?.[1];
+  const deliverable = /^team\/deliverable\/(.+)\/discuss$/.exec(target)?.[1].trim();
+  if (target !== 'team' && !skill && !deliverable) return;
+
+  await teamReady;
+  if (state.page !== 'home') return;
+  if (!state.team?.configured || !state.team.member || state.team.error) {
+    toast({text: '请先在设置里连接团队分享站。'});
+    return;
+  }
+  await showPage('team', teamReady);
+  if (state.page !== 'team') return;
+  if (state.storeError) {
+    toast({text: '团队目录没能打开，请稍后重试。'});
+    return;
+  }
+  if (skill) {
+    const cards = state.store?.cards || [];
+    const card = cards.find(item => item.key === skill)
+      || cards.find(item => item.name.toLowerCase() === skill.toLowerCase());
+    if (card) openStoreDetail(card.key);
+    else toast({text: '团队里没有找到链接指向的技能。'});
+  }
+  if (deliverable) {
+    setStoreView('deliverables');
+    const rows = state.store?.deliverables || [];
+    const title = deliverable.toLowerCase();
+    const matches = rows.filter(row => row.title.trim().toLowerCase().includes(title));
+    const row = rows.find(item => item.key === deliverable)
+      || rows.find(item => item.id === deliverable || item.key.split(':').pop() === deliverable)
+      || rows.find(item => item.title.trim().toLowerCase() === title)
+      || (matches.length === 1 ? matches[0] : null);
+    if (!row) toast({text: '团队里没有找到链接指向的成品。'});
+    else if (!state.store.discussions_supported) toast({text: '当前团队分享站还没有讨论区。'});
+    else await openDeliverable(row.key, 'discuss');
+  }
+}
+
 async function start() {
   heartbeat();
   setInterval(heartbeat, 10000);
@@ -13106,7 +13156,7 @@ async function start() {
   // 打开或刷新看板时读一次后台任务；有等待或处理中的任务再每秒轮询。
   readJobs({force: true});
   // 连没连上分享站决定页头有没有「团队」；分享站慢也不挡页面。
-  refreshTeam();
+  const teamReady = refreshTeam();
   // 先问 /api/agents：还没整理过时，技能页要显示首次整理，不去读还没有的技能表。
   await refreshAgents().catch(() => {});
   renderFooter();
@@ -13119,6 +13169,7 @@ async function start() {
   refreshMigrationStatus();
   // 打开看板和刷新页面都先到首页，不再看地址栏停在哪一页。
   showPage('home');
+  await openStartupLink(teamReady).catch(() => toast({text: '链接没能打开，请稍后重试。'}));
 }
 
 start();

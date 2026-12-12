@@ -23,6 +23,88 @@ def extract_function(source, signature):
 
 
 class NavStaticTests(unittest.TestCase):
+    def test_startup_links_are_consumed_once_and_open_only_supported_targets(self):
+        source = (STATIC / 'app.js').read_text()
+        start = extract_function(source, 'async function start(')
+        self.assertLess(start.index("showPage('home')"), start.index('openStartupLink(teamReady)'))
+        function = extract_function(source, 'async function openStartupLink(')
+        script = function + r'''
+const assert = require('node:assert/strict');
+let location, actions;
+const store = {
+  cards: [{key: 'other', name: 'first-mile'}, {key: 'first-mile', name: 'alias'}],
+  deliverables: [
+    {key: 'deliverable:a:show', id: 'show', title: ' 商业展厅（内部） '},
+    {key: 'deliverable:b:second', id: 'second', title: 'Other Demo'},
+  ],
+  discussions_supported: true,
+};
+const state = {};
+const history = {replaceState: (_, __, url) => { location = new URL(url); }};
+async function showPage(page) {
+  state.page = page;
+  location.hash = page;
+  actions.push(page);
+  if (page === 'team') {
+    await Promise.resolve();
+    state.store = store;
+  }
+}
+const setStoreView = view => actions.push(view);
+const openStoreDetail = key => actions.push(key);
+const openDeliverable = (key, tab) => actions.push(key, tab);
+const toast = ({text}) => actions.push(text);
+
+async function check(target, expected, team = {configured: true, member: {name: '示例'}}) {
+  location = new URL('http://localhost/?token=example#skills');
+  if (target !== null) {
+    location.searchParams.set('open', target);
+    location.searchParams.set('extra', 'discard');
+  }
+  actions = [];
+  delete state.store;
+  delete state.team;
+  await showPage('home');
+  await openStartupLink(Promise.resolve().then(() => { state.team = team; }));
+  assert.deepEqual(actions, ['home', ...expected], target);
+  assert.equal(location.search, '?token=example');
+  assert.equal(location.hash, '#' + state.page);
+  actions = [];
+  await showPage('home');
+  await openStartupLink(Promise.resolve());
+  assert.deepEqual(actions, ['home']);
+}
+
+(async () => {
+  await check(null, []);
+  await check('home', []);
+  await check('team/skill/first-mile/extra', []);
+  await check('team/deliverable//discuss', []);
+  await check('skills', ['skills']);
+  await check('team', ['team']);
+  await check('team/skill/first-mile', ['team', 'first-mile']);
+  await check('team/skill/FIRST-MILE', ['team', 'other']);
+  for (const target of ['deliverable:a:show', 'show', '商业展厅（内部）', '商业展厅']) {
+    await check('team/deliverable/' + target + '/discuss',
+      ['team', 'deliverables', 'deliverable:a:show', 'discuss']);
+  }
+  await check('team/deliverable/other demo/discuss',
+    ['team', 'deliverables', 'deliverable:b:second', 'discuss']);
+  await check('team', ['请先在设置里连接团队分享站。'], {configured: false});
+  await check('team/skill/first-mile', ['请先在设置里连接团队分享站。'], {configured: true});
+  await check('team/skill/missing', ['team', '团队里没有找到链接指向的技能。']);
+  store.deliverables.push({key: 'deliverable:a:another', title: '商业展厅（外部）'});
+  for (const target of ['missing', '商业展厅']) {
+    await check('team/deliverable/' + target + '/discuss',
+      ['team', 'deliverables', '团队里没有找到链接指向的成品。']);
+  }
+  store.discussions_supported = false;
+  await check('team/deliverable/show/discuss', ['team', 'deliverables', '当前团队分享站还没有讨论区。']);
+})().catch(error => { console.error(error); process.exit(1); });
+'''
+        result = subprocess.run(['node', '-'], input=script, capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
     def test_header_starts_at_home_and_start_always_shows_home(self):
         html = (STATIC / 'index.html').read_text()
         nav = re.search(r'<nav class="nav"[\s\S]*?</nav>', html)
