@@ -4,7 +4,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from skill_pilot import operations, store
+from skill_pilot import operations, plugin_skills, profiles, store
 from skill_pilot.platform_support import rmtree
 from skill_pilot.sources import github
 from skill_pilot.sync import visibility
@@ -116,11 +116,11 @@ class ExternalDisableTests(unittest.TestCase):
                 ('.codex/plugins/cache/openai-primary-runtime/tools/1/skills/other', 'other'),
                 ('.claude/plugins/cache/community/writer/1/skills/other', 'other')):
             self.skill(self.home / relative, name)
-        (self.home / '.codex/plugins/cache/openai-curated-remote/desktop/1/.codex-remote-plugin-install.json').write_text('{}')
+        (self.home / '.codex/plugins/cache/openai-curated-remote/desktop/.codex-remote-plugin-install.json').write_text('{}')
         self.disable({'name': 'stock:other', 'enabled': False})
         self.disable({'name': 'grilling', 'enabled': False})
         rows = {r['name']: r for r in operations.table(self.home)['skills']}
-        self.assertIn('desktop', rows['grilling']['plugin_notes']['codex'])
+        self.assertEqual(rows['grilling']['plugin_notes']['codex'], 'Codex 插件已启用同名技能（desktop）')
         path = self.home / '.codex/config.toml'
         with path.open('a') as stream:
             stream.write('\n[plugins."disabled@openai-curated"]\nenabled = false\n')
@@ -130,6 +130,26 @@ class ExternalDisableTests(unittest.TestCase):
         review = operations.preview_assign([{'skill': 'grilling', 'agent': 'codex', 'enabled': True}],
                                            self.home, review_external=True)
         self.assertIn('可能与插件版重复加载', review['release_warnings'][0]['message'])
+
+    def test_plugin_market_catalogs_do_not_produce_plugin_notes(self):
+        for relative in (
+                '.workbuddy/skills-marketplace/skills/other',
+                '.workbuddy/connectors-marketplace/market/plugin/skills/other',
+                '.workbuddy/plugins/marketplaces/market/plugin/skills/other',
+                '.claude/plugins/marketplaces/market/plugin/skills/other',
+                '.cursor/plugins/skills/other',
+                '.cursor/plugins/local/skills/other',
+                '.claude/plugins/cache/skills/other'):
+            self.skill(relative, 'other')
+        catalog = profiles.by_id(self.home)
+        agents = [catalog[agent] for agent in ('workbuddy', 'claude', 'cursor')]
+        self.assertEqual(plugin_skills.matches(self.home, agents, {'other'}), {})
+
+        self.skill('.cursor/plugins/local/local-writer/skills/other', 'other')
+        self.skill('.cursor/plugins/cache/market/cached-writer/1/skills/other', 'other')
+        self.assertEqual(plugin_skills.matches(self.home, agents, {'other'}), {
+            'other': {'cursor': 'Cursor 插件已启用同名技能（cached-writer、local-writer）'},
+        })
 
     def test_preexisting_path_disable_for_new_skill_is_respected(self):
         self.disable({'path': str(self.home / '.codex/skills/installed/SKILL.md'), 'enabled': False})

@@ -7,6 +7,10 @@ from .codex_config import CONFIG_PATH
 from .scan import disabled_rules, is_disabled, scan_root
 
 
+_MARKET_DIRECTORIES = {'marketplaces', 'skills-marketplace', 'connectors-marketplace'}
+_PLUGIN_CONTAINERS = _MARKET_DIRECTORIES | {'skills', 'cache', 'local'}
+
+
 def matches(home, catalog, names):
     result = defaultdict(dict)
     for profile in catalog:
@@ -25,22 +29,32 @@ def matches(home, catalog, names):
             config_path, home)
         found = defaultdict(set)
         for relative, category in profile['readonly_roots']:
-            if category not in {'plugin', 'plugin_cache'}:
+            if category not in {'plugin', 'plugin_cache'} or _MARKET_DIRECTORIES.intersection(Path(relative).parts):
                 continue
             root = home / relative
             if agent == 'codex' and category == 'plugin_cache':
                 sources = ((folder, folder.parent.parent.parent.name, folder.parent.parent.name)
-                           for folder in root.glob('*/*/*/skills'))
+                           for folder in root.glob('*/*/*/skills')
+                           if folder.parent.parent.parent.name not in _MARKET_DIRECTORIES)
             else:
                 sources = ((root, None, None),)
             for folder, marketplace, plugin in sources:
-                for skill in scan_root(folder, user_root=False, digest=False)['skills']:
+                for skill in scan_root(folder, user_root=False, digest=False,
+                                       excluded=[root / part for part in _MARKET_DIRECTORIES])['skills']:
                     name = skill['name']
                     if not skill['valid'] or name not in names:
                         continue
                     locations = Path(skill['path']).relative_to(root).parts
-                    owner = plugin or (locations[2] if locations[:1] == ('cache',) and len(locations) > 2
-                                       else locations[0] if locations else name)
+                    if plugin:
+                        owner = plugin
+                    else:
+                        first = locations[0] if locations else ''
+                        owner_index = {'cache': 2, 'local': 1}.get(first, 0)
+                        if len(locations) <= owner_index or (first == 'cache' and len(locations) == 3):
+                            continue
+                        owner = locations[owner_index]
+                    if owner in _PLUGIN_CONTAINERS:
+                        continue
                     if agent == 'codex':
                         settings = config.get('plugins', {})
                         key = owner + '@' + (marketplace or 'user')
