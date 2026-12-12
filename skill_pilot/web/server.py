@@ -239,7 +239,9 @@ def job_parameters(body):
     if kind in {'assignment', 'cleanup_withdraw', 'cleanup_delete'}:
         seen = body.get('seen')
         fields = ['dependency_warnings', 'path_warnings']
-        if kind == 'assignment': fields.append('changes')
+        if kind == 'assignment': fields.extend(('changes', 'release_warnings'))
+        if kind == 'assignment' and isinstance(seen, dict):
+            seen = {'release_warnings': [], **seen}
         if kind == 'cleanup_delete': fields.append('irreplaceable')
         if not isinstance(seen, dict) or any(not isinstance(seen.get(k), list) for k in fields):
             raise JobInputError('请带上确认时看到的全部改动和提醒。')
@@ -247,6 +249,9 @@ def job_parameters(body):
                 any(not isinstance(w, dict) or not text(w.get('file')) or not names(w.get('entries'), empty=True)
                     for w in seen['path_warnings']) or
                 ('changes' in fields and not changes(seen['changes'])) or
+                ('release_warnings' in fields and any(
+                    not isinstance(w, dict) or not all(text(w.get(k)) for k in ('skill', 'agent', 'message'))
+                    for w in seen['release_warnings'])) or
                 ('irreplaceable' in fields and not names(seen['irreplaceable'], empty=True))):
             raise JobInputError('确认时的改动或提醒格式不正确，请重新核对。')
         result['seen'] = {k: copy.deepcopy(seen[k]) for k in fields}
@@ -515,7 +520,7 @@ class Dashboard(ThreadingHTTPServer):
                 self.activity_unsupported_connection = connection
                 self.activity_unsupported_until = finished_mono + self.activity_unsupported_cooldown
 
-    def preview_assignment(self, changes, recheck):
+    def preview_assignment(self, changes, recheck, review_external=False):
         """Run one read-only assignment check. A newer check replaces an older one."""
         with self.preview_generation_lock:
             self.preview_generation += 1
@@ -528,6 +533,8 @@ class Dashboard(ThreadingHTTPServer):
             if cancelled():
                 return {'superseded': True}
             try:
+                if review_external:
+                    return operations.preview_assign(changes, self.home, recheck, cancelled, review_external=True)
                 return operations.preview_assign(changes, self.home, recheck, cancelled)
             except operations.PreviewSuperseded:
                 return {'superseded': True}
@@ -1194,7 +1201,10 @@ class Dashboard(ThreadingHTTPServer):
     @staticmethod
     def confirmation_changes(plan, seen):
         reasons = {'changes': '执行前出现了新的分配改动。', 'dependency_warnings': '有技能需要使用它，影响有变化。',
-                   'path_warnings': '有新的文件引用受到影响。', 'irreplaceable': '有新增的技能删除后无法重新获取。'}
+                   'path_warnings': '有新的文件引用受到影响。',
+                   'release_warnings': '有需要解除的停用设置，请确认后启用。', 'irreplaceable': '有新增的技能删除后无法重新获取。'}
+        if plan.get('release_warnings'):
+            seen = {'release_warnings': [], **seen}
         impacts = []
         for field, old in seen.items():
             for value in plan.get(field, []):
@@ -1346,7 +1356,7 @@ class Dashboard(ThreadingHTTPServer):
                                         {a for n in names for a in registry.get(n, {}).get('withdrawn_agents', [])})
         if kind == 'assignment':
             for _ in range(3):
-                plan = operations.preview_assign(parameters['changes'], self.home, recheck=True)
+                plan = operations.preview_assign(parameters['changes'], self.home, recheck=True, review_external=True)
                 if plan['conflicts']:
                     return {'status': 'attention', 'attention': 'conflict', 'conflicts': plan['conflicts'],
                             'message': '部分选择与当前状态冲突，文件没有改动，请先处理这些选择。'}
@@ -1354,7 +1364,8 @@ class Dashboard(ThreadingHTTPServer):
                 if attention: return attention
                 try:
                     result = operations.apply_assign(parameters['changes'], plan['revision'], True, self.home, recheck=True,
-                        review_check=lambda current: self.confirmation_changes(current, parameters['seen']))
+                        review_check=lambda current: self.confirmation_changes(current, parameters['seen']),
+                        confirm_external=True)
                 except operations.AssignmentChanged:
                     continue
                 if result.get('needs_attention'):
@@ -2684,7 +2695,8 @@ class Handler(BaseHTTPRequestHandler):
                 self.reply(200, result)
                 return
             if path == '/api/assignment/preview':
-                self.reply(200, self.server.preview_assignment(body['changes'], body.get('recheck') is True))
+                self.reply(200, self.server.preview_assignment(body['changes'], body.get('recheck') is True,
+                                                                   body.get('review_external') is True))
                 return
             if path == '/api/config/preview':
                 self.reply(200, sharing.preview_import(body.get('config'), body.get('agents'), self.server.home))
@@ -2762,7 +2774,8 @@ class Handler(BaseHTTPRequestHandler):
                         self.server.jobs_version += 1
                 elif path == '/api/assignment/apply':
                     result = operations.apply_assign(body['changes'], body['revision'], True, self.server.home,
-                                                     body.get('recheck') is True)
+                                                     body.get('recheck') is True,
+                                                     confirm_external=body.get('confirm_external') is True)
                 elif path == '/api/config/apply':
                     result = sharing.import_config(body.get('config'), body.get('agents'), self.server.home, body['revision'])
                 elif path == '/api/agents/join/apply':
