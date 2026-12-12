@@ -151,7 +151,8 @@ class PluginWebTests(unittest.TestCase):
     def test_shared_entry_cannot_be_removed_by_changing_codex_configuration(self):
         self.skill('.agents/skills/shared', 'shared')
         self.skill('.codex/plugins/user/example/skills/shared', 'shared')
-        operations.absorb(selected=['.agents/skills/shared'], home=self.home)
+        with patch.object(operations.github, 'verify_source', return_value={'source': '自制'}):
+            operations.absorb(selected=['.agents/skills/shared'], home=self.home)
         self.assertEqual(self.inventory()['codex']['duplicate_count'], 2)
         before = self.fingerprint()
         changes = [{'skill': 'shared', 'agent': 'codex', 'enabled': False, 'local_duplicate': True}]
