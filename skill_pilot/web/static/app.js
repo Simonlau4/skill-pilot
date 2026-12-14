@@ -55,7 +55,7 @@ function renderButtons(container, markup, key) {
     if (container.children[index] !== button) container.insertBefore(button, container.children[index] || null);
   }
   for (const button of existing.values()) button.remove();
-  if (container.matches('#agent-rail, #skills-tabs, #cleanup-tabs, .filter-group-list, .filter-tag-list')) glideSelection(container);
+  if (container.matches('#agent-rail, #skills-tabs, #cleanup-tabs, #plugin-agents, #plugin-tabs, .filter-group-list, .filter-tag-list')) glideSelection(container);
 }
 
 const selectionMotions = new WeakMap();
@@ -592,6 +592,7 @@ function autoDismiss(item, delay) {
 const tip = $('tip');
 let tipOwner = null;
 let tipTimer = null;
+let tipPinned = false;
 const TIP_HOVER_MS = 250;
 if (!tip.showPopover) tip.hidden = true;   // 太老的浏览器没有 popover，就用 hidden 开关
 
@@ -618,6 +619,7 @@ function showTip(owner) {
 
 function hideTip() {
   clearTimeout(tipTimer);
+  tipPinned = false;
   if (!tipOwner) return;
   tipOwner.removeAttribute('aria-describedby');
   tipOwner = null;
@@ -640,14 +642,28 @@ document.addEventListener('mouseout', event => {
   const owner = hintOwner(event);
   if (!owner || owner.contains(event.relatedTarget)) return;
   clearTimeout(tipTimer);
-  if (owner === tipOwner && !owner.matches(':focus-visible')) hideTip();
+  if (owner === tipOwner && !tipPinned && !owner.matches(':focus-visible')) hideTip();
 });
-// 键盘 Tab 到的才立刻显示；鼠标点中不算，免得点一下就弹出来。
+document.addEventListener('click', event => {
+  const button = event.target.closest?.('button.hint[data-hint]') || null;
+  if (!button) {
+    if (tipPinned) hideTip();
+    return;
+  }
+  clearTimeout(tipTimer);
+  if (tipOwner === button && tipPinned) {
+    hideTip();
+    return;
+  }
+  showTip(button);
+  tipPinned = true;
+});
+// 键盘 Tab 到的立刻显示；鼠标点击由上面的 click 监听负责开关。
 document.addEventListener('focusin', event => {
   const owner = hintOwner(event);
   if (owner?.matches(':focus-visible')) showTip(owner);
 });
-document.addEventListener('focusout', event => { if (event.target === tipOwner) hideTip(); });
+document.addEventListener('focusout', event => { if (event.target === tipOwner && !tipPinned) hideTip(); });
 document.addEventListener('keydown', event => { if (event.key === 'Escape') hideTip(); });
 document.addEventListener('scroll', hideTip, true);
 // 列表重画后，原来那个图标已经不在页面上了，别让浮层留在原地。
@@ -2064,49 +2080,188 @@ document.querySelector('.nav').addEventListener('click', event => {
   if (button) showPage(button.dataset.page);
 });
 
-const pluginView = {agent: null, data: null, request: 0, open: new Map()};
+const pluginView = {agent: null, data: null, request: 0, open: new Map(), tab: 'all'};
+const PLUGIN_SCOPE_HINT = '插件由原 Agent 管理，Skill Pilot 仅做只读盘点，不会修改插件目录或原 Agent 配置；如果插件技能与 Skill Pilot 管理的本地技能重名，可在此一键撤下本地版。';
+const PLUGIN_TOKEN_HINT = 'Token 按插件技能的名称和说明估算，合计只计入单次对话可自动调用的技能。';
+
+function pluginAgentColor(id, index = 0) {
+  if (state.agents.some(agent => agent.id === id)) return agentColor(id);
+  return AGENT_COLORS[index % AGENT_COLORS.length];
+}
+
+const pluginSwatch = (id, index = 0) => `<span class="swatch" style="--c:${pluginAgentColor(id, index)}" aria-hidden="true"></span>`;
+
+function pluginAgentTokens(agent) {
+  return (agent?.plugins || []).reduce((sum, plugin) => sum + (plugin.description_tokens || 0), 0);
+}
+
+function pluginLoadMax(agents) {
+  const top = Math.max(2000, ...(agents || []).map(pluginAgentTokens));
+  return Math.ceil(top / 2000) * 2000;
+}
+
+function pluginLoadHtml(agent, index, max, big = false) {
+  const total = pluginAgentTokens(agent);
+  const pct = value => `${(value / max * 100).toFixed(2)}%`;
+  const segs = (agent.plugins || [])
+    .filter(plugin => (plugin.description_tokens || 0) > 0)
+    .sort((a, b) => b.description_tokens - a.description_tokens)
+    .map(plugin => `<span class="load-seg" style="width:${pct(plugin.description_tokens)}" title="${escape(plugin.name)}：${tokenText(plugin.description_tokens)} Token"></span>`)
+    .join('');
+  const ticks = [];
+  for (let at = 5000; at < max; at += 5000) ticks.push(`<i style="left:${pct(at)}"></i>`);
+  return `<div class="load${big ? ' load-big' : ''}" style="--c:${pluginAgentColor(agent.id, index)}">
+    <div class="load-track" role="img" aria-label="插件预占约 ${tokenText(total)} Token">${segs}<span class="load-ticks">${ticks.join('')}</span></div>
+    <span class="load-text"${big ? '' : ` title="${escape(PLUGIN_TOKEN_HINT)}"`}>${big ? '单次对话插件预占约' : '占用'} <b>${tokenText(total)} Token</b>${big ? hint(PLUGIN_TOKEN_HINT) : ''}</span>
+  </div>`;
+}
+
+function filterPlugins(agent, tab, query) {
+  const plugins = agent?.plugins || [];
+  const inTab = plugins.filter(plugin => {
+    if (tab === 'with-skills') return plugin.skill_count > 0;
+    if (tab === 'duplicates') return plugin.duplicate_count > 0;
+    return true;
+  });
+  if (!query) return inTab.map(plugin => ({plugin, skills: plugin.skills, autoOpen: false}));
+  const entries = [];
+  for (const plugin of inTab) {
+    if ((plugin.name || '').toLowerCase().includes(query)) {
+      entries.push({plugin, skills: plugin.skills, autoOpen: false});
+      continue;
+    }
+    const matched = (plugin.skills || []).filter(skill =>
+      (skill.name || '').toLowerCase().includes(query) || (skill.description || '').toLowerCase().includes(query));
+    if (matched.length) entries.push({plugin, skills: matched, autoOpen: true});
+  }
+  return entries;
+}
+
+function syncPluginToggleAll() {
+  const button = $('plugin-toggle-all');
+  const cards = [...$('plugin-list').querySelectorAll('details.plugin-item')];
+  button.hidden = !cards.length;
+  if (!cards.length) return;
+  const allOpen = cards.every(card => card.open);
+  button.textContent = allOpen ? '全部收起' : '全部展开';
+  button.dataset.pluginToggleAll = allOpen ? 'close' : 'open';
+}
 
 function renderPlugins() {
   if (!pluginView.data) return;
-  const agents = pluginView.data.agents;
-  const agent = agents.find(item => item.id === pluginView.agent) || agents[0];
-  pluginView.agent = agent?.id;
-  const focusedAgent = document.activeElement?.dataset?.pluginAgent;
-  const focusedCard = document.activeElement?.closest('#plugin-list [data-plugin]')?.dataset.plugin;
-  $('plugin-agents').innerHTML = agents.map(item => `<button type="button" class="rail-item plugin-agent"
+  const agents = pluginView.data.agents || [];
+  let agentIndex = agents.findIndex(item => item.id === pluginView.agent);
+  if (agentIndex < 0) agentIndex = 0;
+  const agent = agents[agentIndex] || null;
+  pluginView.agent = agent?.id || null;
+  const focusedSummary = document.activeElement?.matches?.('#plugin-list details[data-plugin] > summary')
+    ? document.activeElement.closest('[data-plugin]')?.dataset.plugin : '';
+  const max = pluginLoadMax(agents);
+  const rail = $('plugin-agents');
+  if (agents.length) {
+    renderButtons(rail, agents.map((item, idx) => `<button type="button" class="rail-item"
       data-plugin-agent="${escape(item.id)}" aria-current="${item === agent}">
-      <strong>${escape(item.name)}</strong>
-      <span>${number(item.plugin_count)} 个插件 · ${number(item.skill_count)} 个技能</span>
-      <span>${number(item.duplicate_count)} 个重名</span></button>`).join('');
-  if (focusedAgent) $('plugin-agents').querySelector('[aria-current="true"]')?.focus();
-  if (!agent?.plugins.length) {
-    $('plugin-list').innerHTML = `<div class="empty">${agent ? '这个 Agent 暂无可查看的插件。' : '接入 Agent 后，即可在这里查看它的插件。'}</div>`;
+      <span class="rail-name"><span>${pluginSwatch(item.id, idx)}${escape(item.name)}</span><small>${number(item.plugin_count)} 个</small></span>
+      ${pluginLoadHtml(item, idx, max, false)}
+      ${item.duplicate_count ? `<span class="plugin-rail-dup">${number(item.duplicate_count)} 个重名</span>` : ''}
+    </button>`).join(''), 'data-plugin-agent');
+  } else {
+    rail.innerHTML = '<p class="item-note">暂无可查看的 Agent</p>';
+  }
+  if (!agent) {
+    $('plugin-head').innerHTML = '';
+    $('plugin-tabs').innerHTML = '';
+    $('plugin-clear-filters').hidden = true;
+    $('plugin-toggle-all').hidden = true;
+    $('plugin-result-title').textContent = '全部插件';
+    $('plugin-result-count').textContent = '0 个插件';
+    $('plugin-list').innerHTML = `<div class="empty">${emptyInner('plugins', '接入 Agent 后，即可在这里查看它的插件。')}</div>`;
+    return;
+  }
+  const facts = [
+    `${number(agent.plugin_count)} 个插件`,
+    `${number(agent.skill_count)} 个技能`,
+    agent.duplicate_count ? `${number(agent.duplicate_count)} 个重名` : '',
+  ].filter(Boolean).join(' · ');
+  $('plugin-head').innerHTML = `<h2>${pluginSwatch(agent.id, agentIndex)}${escape(agent.name)}</h2>
+    <p><span>${escape(facts)}</span><span class="agent-share">在原 Agent 里安装或开关插件${hint(PLUGIN_SCOPE_HINT)}</span></p>
+    ${pluginLoadHtml(agent, agentIndex, max, true)}`;
+
+  const nAll = agent.plugins.length;
+  const nWithSkills = agent.plugins.filter(plugin => plugin.skill_count > 0).length;
+  const nDuplicates = agent.plugins.filter(plugin => plugin.duplicate_count > 0).length;
+  renderButtons($('plugin-tabs'), `<button type="button" class="seg" data-plugin-tab="all" aria-pressed="${pluginView.tab === 'all'}">全部<span class="n">${number(nAll)}</span></button>
+    <button type="button" class="seg" data-plugin-tab="with-skills" aria-pressed="${pluginView.tab === 'with-skills'}">含技能<span class="n">${number(nWithSkills)}</span></button>
+    <button type="button" class="seg" data-plugin-tab="duplicates" aria-pressed="${pluginView.tab === 'duplicates'}">有重名<span class="n">${number(nDuplicates)}</span></button>`, 'data-plugin-tab');
+  $('plugin-search').placeholder = `搜索 ${agent.name} 的插件或技能`;
+
+  const query = $('plugin-search').value.trim().toLowerCase();
+  const entries = filterPlugins(agent, pluginView.tab, query);
+  const tabTitle = pluginView.tab === 'with-skills' ? '含技能插件' : pluginView.tab === 'duplicates' ? '有重名插件' : '全部插件';
+  $('plugin-result-title').textContent = query ? `${tabTitle} · 搜索结果` : tabTitle;
+  $('plugin-clear-filters').hidden = pluginView.tab === 'all' && !query;
+  const shownSkills = entries.reduce((sum, entry) => sum + entry.skills.length, 0);
+  $('plugin-result-count').textContent = `${number(entries.length)} 个插件 · ${number(shownSkills)} 个技能`;
+
+  if (!agent.plugins.length) {
+    $('plugin-toggle-all').hidden = true;
+    $('plugin-list').innerHTML = `<div class="empty">${emptyInner('plugins', `${agent.name} 暂无可查看的插件`)}</div>`;
+    return;
+  }
+  if (!entries.length) {
+    $('plugin-toggle-all').hidden = true;
+    $('plugin-list').innerHTML = `<div class="empty">${emptyInner(query ? 'search' : 'plugins',
+      query ? '未找到匹配的插件或技能' : '当前筛选下暂无插件',
+      '<button class="link-btn" type="button" data-plugin-reset="1">查看全部插件</button>')}</div>`;
     return;
   }
   const opened = pluginView.open.get(agent.id) || new Set();
   const locked = !pluginView.data.write_allowed || !state.table?.write_allowed || writeBusy || jobsBlocked();
-  $('plugin-list').innerHTML = agent.plugins.map(plugin => `<details class="plugin-card" data-plugin="${escape(plugin.name)}"${opened.has(plugin.name) ? ' open' : ''}>
-    <summary><strong>${escape(plugin.name)}</strong>
-      <span>${number(plugin.skill_count)} 个技能 · 约 ${tokenText(plugin.description_tokens)} Token</span>
-      ${plugin.duplicate_count ? `<span class="plugin-duplicate">${number(plugin.duplicate_count)} 个与本地技能重名</span>` : ''}
-    </summary>
-    ${plugin.skills.length ? `<ul>${plugin.skills.map(skill => {
-      const pending = skill.local_duplicate && !assignedAfter(skill.name, agent.id);
-      const busy = skill.local_duplicate && assignmentJobAt(skill.name, agent.id);
-      return `<li><div><strong>${escape(skill.name)}</strong>
-        <span class="muted">约 ${tokenText(skill.description_tokens)} Token${skill.manual_only ? ' · 仅手动调用' : ''}</span>
-        ${skill.local_duplicate ? '<span class="plugin-duplicate">与本地技能重名</span>' : ''}
-        <p>${escape(skill.description)}</p></div>
-        ${skill.local_duplicate ? `<button class="btn btn-small" type="button" data-plugin-remove="${escape(skill.name)}"
-          ${locked || pending || busy ? 'disabled' : ''}>${busy ? '处理中' : pending && pluginView.data.write_allowed && state.table ? '待应用' : '撤下本地版'}</button>` : ''}</li>`;
-    }).join('')}</ul>` : '<p class="plugin-empty muted">这个插件暂无可查看的技能。</p>'}
-  </details>`).join('');
-  if (focusedCard) $('plugin-list').querySelector(`[data-plugin="${CSS.escape(focusedCard)}"] > summary`)?.focus();
+  $('plugin-list').innerHTML = entries.map(({plugin, skills, autoOpen}) => {
+    const isOpen = autoOpen || opened.has(plugin.name);
+    const hasSkills = plugin.skill_count > 0;
+    return `<details class="plugin-item${hasSkills ? '' : ' is-empty'}${plugin.duplicate_count ? ' has-dup' : ''}" data-plugin="${escape(plugin.name)}"${isOpen ? ' open' : ''}>
+      <summary class="plugin-row">
+        <span class="plugin-row-main">
+          <span class="plugin-name">${escape(plugin.name)}</span>
+          ${hasSkills ? `<span class="tag tag-quiet">${number(plugin.skill_count)} 个技能</span>` : '<span class="plugin-count-muted">0 个技能</span>'}
+          ${plugin.duplicate_count ? `<span class="tag tag-warn">${number(plugin.duplicate_count)} 个与本地重名</span>` : ''}
+        </span>
+        <span class="plugin-row-end">
+          <span class="plugin-tokens">${plugin.description_tokens ? `约 ${tokenText(plugin.description_tokens)} Token` : '0 Token'}</span>
+          ${icon('chevron-down', 'plugin-chevron')}
+        </span>
+      </summary>
+      ${skills.length ? `<div class="plugin-skills">${skills.map(skill => {
+        const pending = skill.local_duplicate && !assignedAfter(skill.name, agent.id);
+        const busy = skill.local_duplicate && assignmentJobAt(skill.name, agent.id);
+        return `<div class="plugin-skill-row${pending ? ' is-pending' : ''}${busy ? ' is-job' : ''}">
+          <div class="skill-cell">
+            <div class="plugin-skill-head">
+              <strong class="plugin-skill-name">${escape(skill.name)}</strong>
+              ${skill.manual_only ? '<span class="flag">仅手动调用</span>' : ''}
+              ${skill.local_duplicate ? '<span class="tag tag-warn">与本地技能重名</span>' : ''}
+            </div>
+            <span class="plugin-skill-desc">${escape(skill.description || '暂无说明')}</span>
+            ${busy ? '<span class="row-note is-job">处理中：正在撤下本地版</span>' : pending && pluginView.data.write_allowed && state.table ? '<span class="row-note is-pending">待应用：即将撤下本地版（保留本地文件）</span>' : ''}
+          </div>
+          <div class="plugin-skill-end">
+            <span class="meta num">约 ${tokenText(skill.description_tokens)} Token</span>
+            ${skill.local_duplicate ? `<button class="btn btn-small" type="button" data-plugin-remove="${escape(skill.name)}"
+              ${locked || pending || busy ? 'disabled' : ''}>${busy ? '处理中' : pending && pluginView.data.write_allowed && state.table ? '待应用' : '撤下本地版'}</button>` : ''}
+          </div>
+        </div>`;
+      }).join('')}</div>` : '<p class="plugin-empty muted">这个插件暂无可查看的技能。</p>'}
+    </details>`;
+  }).join('');
+  syncPluginToggleAll();
+  if (focusedSummary) $('plugin-list').querySelector(`[data-plugin="${CSS.escape(focusedSummary)}"] > summary`)?.focus();
 }
 
 async function refreshPlugins() {
   const request = ++pluginView.request;
-  if (!pluginView.data) $('plugin-list').textContent = '正在读取插件…';
+  if (pluginView.data) renderPlugins();
+  else $('plugin-list').innerHTML = '<div class="empty">正在读取插件…</div>';
   try {
     const data = await api('/api/plugins');
     if (request !== pluginView.request) return;
@@ -2116,7 +2271,11 @@ async function refreshPlugins() {
     if (request !== pluginView.request) return;
     pluginView.data = null;
     $('plugin-agents').replaceChildren();
-    $('plugin-list').textContent = '插件没能读出来。请重新打开插件页再试。';
+    $('plugin-head').replaceChildren();
+    $('plugin-tabs').replaceChildren();
+    $('plugin-toggle-all').hidden = true;
+    $('plugin-clear-filters').hidden = true;
+    $('plugin-list').innerHTML = '<div class="empty">插件没能读出来。请重新打开插件页再试。</div>';
     toast({error_id: error.error_id, text: error.message, tone: 'error'});
   }
 }
@@ -2128,16 +2287,55 @@ $('plugin-agents').addEventListener('click', event => {
   renderPlugins();
 });
 
+$('plugin-tabs').addEventListener('click', event => {
+  const button = event.target.closest('[data-plugin-tab]');
+  if (!button) return;
+  pluginView.tab = button.dataset.pluginTab;
+  renderPlugins();
+});
+
+debounceInput($('plugin-search'), renderPlugins);
+
+$('plugin-clear-filters').addEventListener('click', () => {
+  pluginView.tab = 'all';
+  $('plugin-search').value = '';
+  renderPlugins();
+  $('plugin-search').focus({preventScroll: true});
+});
+
+$('plugin-toggle-all').addEventListener('click', event => {
+  if (!pluginView.agent) return;
+  const openAll = event.currentTarget.dataset.pluginToggleAll !== 'close';
+  if (!pluginView.open.has(pluginView.agent)) pluginView.open.set(pluginView.agent, new Set());
+  const opened = pluginView.open.get(pluginView.agent);
+  for (const card of $('plugin-list').querySelectorAll('details.plugin-item')) {
+    card.open = openAll;
+    if (openAll) opened.add(card.dataset.plugin);
+    else opened.delete(card.dataset.plugin);
+  }
+  syncPluginToggleAll();
+});
+
+$('plugin-refresh').addEventListener('click', event => withBusy(event.currentTarget, '', () => refreshPlugins()));
+
 $('plugin-list').addEventListener('toggle', event => {
   const card = event.target.closest('[data-plugin]');
-  if (!card?.isConnected) return;
+  if (!card?.isConnected || !pluginView.agent) return;
   if (!pluginView.open.has(pluginView.agent)) pluginView.open.set(pluginView.agent, new Set());
   const opened = pluginView.open.get(pluginView.agent);
   if (card.open) opened.add(card.dataset.plugin);
   else opened.delete(card.dataset.plugin);
+  syncPluginToggleAll();
 }, true);
 
 $('plugin-list').addEventListener('click', event => {
+  if (event.target.closest('[data-plugin-reset]')) {
+    pluginView.tab = 'all';
+    $('plugin-search').value = '';
+    renderPlugins();
+    $('plugin-search').focus({preventScroll: true});
+    return;
+  }
   const button = event.target.closest('[data-plugin-remove]');
   if (!button || button.disabled || !pluginView.data?.write_allowed || jobsBlocked()) return;
   if (changeAssignments([button.dataset.pluginRemove], pluginView.agent, false, {localDuplicate: true})) {
