@@ -729,3 +729,174 @@ if (box.innerHTML.split('data-home-agent="custom"')[1].includes('home-agent-act'
 '''
         result = subprocess.run(['node', '-e', script], capture_output=True, text=True)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    def test_plugins_page_matches_skills_design_system_and_filters(self):
+        html = (STATIC / 'index.html').read_text(encoding='utf-8')
+        section = re.search(r'<section id="page-plugins"[\s\S]*?</section>', html)
+        self.assertIsNotNone(section, '插件页节点不见了')
+        markup = section.group(0)
+        self.assertNotIn('<h1>插件</h1>', markup)
+        self.assertNotIn('plugin-layout', markup)
+        for token in (
+            'class="skills-split"',
+            'class="rail"',
+            'id="plugin-agents" class="rail-list"',
+            'class="skills-main"',
+            'id="plugin-head" class="agent-head"',
+            'class="toolbar"',
+            'id="plugin-search"',
+            'id="plugin-tabs" class="segmented"',
+            'id="plugin-toggle-all"',
+            'id="plugin-refresh"',
+            'class="skills-results plugin-results"',
+            'class="skills-results-head"',
+            'id="plugin-result-title"',
+            'id="plugin-clear-filters"',
+            'id="plugin-result-count"',
+            'id="plugin-list" class="skills-list plugin-list"',
+        ):
+            self.assertIn(token, markup, f'插件页缺少统一样式钩子：{token}')
+        self.assertIn('id="sp-chevron-down"', html)
+
+        css = (STATIC / 'app.css').read_text(encoding='utf-8')
+        self.assertIn('#agent-rail > .selection-plate, #plugin-agents > .selection-plate', css)
+        plugin_css = css[css.index('/* ---------- 插件页：'):]
+        self.assertNotRegex(plugin_css, r'#[0-9a-fA-F]{3,8}\b', '插件页新增样式不能硬编码色值')
+        self.assertNotRegex(plugin_css, r'\brgba?\s*\(', '插件页新增样式不能硬编码 rgb/rgba 色值')
+
+        source = (STATIC / 'app.js').read_text(encoding='utf-8')
+        self.assertIn('#plugin-agents, #plugin-tabs', source)
+        functions = '\n'.join(extract_function(source, sig) for sig in (
+            'function pluginAgentColor(',
+            'function pluginAgentTokens(',
+            'function pluginLoadMax(',
+            'function pluginLoadHtml(',
+            'function filterPlugins(',
+            'function syncPluginToggleAll(',
+            'function renderPlugins(',
+        ))
+        script = r'''
+const assert = require('node:assert/strict');
+const AGENT_COLORS = ['#2F5BD3', '#C4552B', '#6D4BC2'];
+const state = {
+  agents: [{id: 'codex', name: 'Codex'}, {id: 'claude', name: 'Claude'}],
+  table: {write_allowed: true},
+};
+const agentColor = id => ({codex: '#2F5BD3', claude: '#C4552B'}[id] || '#6D4BC2');
+const escape = v => String(v ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+const number = n => String(n ?? 0);
+const tokenText = n => String(n ?? 0);
+const icon = (name, extra = '') => `<svg class="ico${extra ? ' ' + extra : ''}"><use href="#sp-${name}"/></svg>`;
+const hint = text => `<button type="button" class="hint" data-hint="${escape(text)}"></button>`;
+const emptyInner = (name, text, extra = '') => `${icon(name, 'ico-lg')}<span>${escape(text)}</span>${extra}`;
+const PLUGIN_SCOPE_HINT = 'scope-hint';
+const PLUGIN_TOKEN_HINT = 'token-hint';
+const pluginSwatch = (id, index = 0) => `<span class="swatch" style="--c:${pluginAgentColor(id, index)}"></span>`;
+const pluginView = {agent: null, data: null, request: 0, open: new Map(), tab: 'all'};
+const writeBusy = null;
+const jobsBlocked = () => false;
+let pendingRemoved = new Set();
+const assignedAfter = (name, agent) => !pendingRemoved.has(name + '|' + agent);
+const assignmentJobAt = () => null;
+const document = {activeElement: null};
+const nodes = new Map();
+const makeNode = id => ({
+  id, innerHTML: '', textContent: '', value: '', placeholder: '', hidden: false, dataset: {},
+  querySelector: () => null,
+  querySelectorAll: () => [],
+});
+const $ = id => {
+  if (!nodes.has(id)) nodes.set(id, makeNode(id));
+  return nodes.get(id);
+};
+const renderButtons = (container, markup) => { container.innerHTML = markup; };
+''' + functions + r'''
+const sampleData = {
+  write_allowed: true,
+  agents: [
+    {
+      id: 'codex', name: 'Codex', plugin_count: 3, skill_count: 3, duplicate_count: 1,
+      plugins: [
+        {
+          name: 'alpha-kit', skill_count: 2, description_tokens: 180, duplicate_count: 1,
+          skills: [
+            {name: 'dup-skill', description: '重复技能说明', description_tokens: 100, manual_only: false, local_duplicate: true},
+            {name: 'manual-skill', description: '仅手动说明', description_tokens: 80, manual_only: true, local_duplicate: false},
+          ],
+        },
+        {
+          name: 'beta-tools', skill_count: 1, description_tokens: 120, duplicate_count: 0,
+          skills: [
+            {name: 'chart-helper', description: '图表渲染工具', description_tokens: 120, manual_only: false, local_duplicate: false},
+          ],
+        },
+        {name: 'empty-pack', skill_count: 0, description_tokens: 0, duplicate_count: 0, skills: []},
+      ],
+    },
+    {
+      id: 'claude', name: 'Claude', plugin_count: 1, skill_count: 0, duplicate_count: 0,
+      plugins: [{name: 'quiet-pack', skill_count: 0, description_tokens: 0, duplicate_count: 0, skills: []}],
+    },
+  ],
+};
+
+// 1. filterPlugins: 标签筛选 + 按插件名/技能名/说明搜索
+const codex = sampleData.agents[0];
+assert.equal(filterPlugins(codex, 'all', '').length, 3);
+assert.equal(filterPlugins(codex, 'with-skills', '').length, 2);
+assert.equal(filterPlugins(codex, 'duplicates', '').length, 1);
+const bySkill = filterPlugins(codex, 'all', '图表');
+assert.equal(bySkill.length, 1);
+assert.equal(bySkill[0].plugin.name, 'beta-tools');
+assert.equal(bySkill[0].autoOpen, true);
+const byPlugin = filterPlugins(codex, 'all', 'alpha');
+assert.equal(byPlugin.length, 1);
+assert.equal(byPlugin[0].skills.length, 2);
+assert.equal(byPlugin[0].autoOpen, false);
+
+// 2. renderPlugins: 左侧栏不刷屏 "0 个重名"，头部带同款色点与 Token 分布条，重名插件与空插件分层清晰
+pluginView.data = sampleData;
+renderPlugins();
+assert.equal(pluginView.agent, 'codex');
+assert.ok($('plugin-agents').innerHTML.includes('1 个重名'));
+assert.ok(!$('plugin-agents').innerHTML.includes('0 个重名'));
+assert.ok($('plugin-head').innerHTML.includes('--c:#2F5BD3'));
+assert.ok($('plugin-head').innerHTML.includes('单次对话插件预占约'));
+assert.ok($('plugin-head').innerHTML.includes('在原 Agent 里安装或开关插件'));
+assert.equal($('plugin-result-title').textContent, '全部插件');
+assert.equal($('plugin-result-count').textContent, '3 个插件 · 3 个技能');
+assert.equal($('plugin-clear-filters').hidden, true);
+assert.ok($('plugin-list').innerHTML.includes('class="plugin-item is-empty"'));
+assert.ok($('plugin-list').innerHTML.includes('1 个与本地重名'));
+assert.ok($('plugin-list').innerHTML.includes('仅手动调用'));
+assert.ok($('plugin-list').innerHTML.includes('撤下本地版'));
+
+// 3. 搜索与筛选空态
+$('plugin-search').value = '图表';
+renderPlugins();
+assert.equal($('plugin-result-title').textContent, '全部插件 · 搜索结果');
+assert.equal($('plugin-result-count').textContent, '1 个插件 · 1 个技能');
+assert.equal($('plugin-clear-filters').hidden, false);
+assert.ok($('plugin-list').innerHTML.includes('data-plugin="beta-tools" open'));
+
+$('plugin-search').value = '不存在的插件';
+renderPlugins();
+assert.ok($('plugin-list').innerHTML.includes('未找到匹配的插件或技能'));
+assert.ok($('plugin-list').innerHTML.includes('data-plugin-reset="1"'));
+
+// 4. 待应用与只读态保护
+$('plugin-search').value = '';
+pluginView.tab = 'duplicates';
+pendingRemoved.add('dup-skill|codex');
+renderPlugins();
+assert.equal($('plugin-result-title').textContent, '有重名插件');
+assert.ok($('plugin-list').innerHTML.includes('待应用'));
+
+pendingRemoved.clear();
+pluginView.data = {...sampleData, write_allowed: false};
+renderPlugins();
+assert.ok($('plugin-list').innerHTML.includes('data-plugin-remove="dup-skill"'));
+assert.ok($('plugin-list').innerHTML.includes('disabled'));
+'''
+        result = subprocess.run(['node', '-e', script], capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)

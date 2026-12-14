@@ -107,6 +107,9 @@
     <symbol id="sp-chevron-left" viewBox="0 0 24 24">
       <path d="m14 6-6 6 6 6"/>
     </symbol>
+    <symbol id="sp-chevron-down" viewBox="0 0 24 24">
+      <path d="m6 9 6 6 6-6"/>
+    </symbol>
     <symbol id="sp-close" viewBox="0 0 24 24">
       <path d="M6 6l12 12 M18 6 6 18"/>
     </symbol>
@@ -364,16 +367,41 @@
     </div>
   </section>
 
-  <!-- ========== 清理页 ========== -->
+  <!-- ========== 插件页 ========== -->
   <section id="page-plugins" class="page-section" hidden>
-    <h1>插件</h1>
-    <p class="page-note">在原 Agent 里安装或开关插件。这里可以查看插件带来的技能，撤下 Skill Pilot 管理的同名本地版。</p>
-    <p class="page-note">Token 按技能名称和说明估算，插件合计只计入单次对话可自动调用的技能。</p>
-    <div class="plugin-layout">
-      <div id="plugin-agents" role="group" aria-label="按 Agent 查看插件"></div>
-      <div id="plugin-list" aria-live="polite"></div>
+    <div id="plugins-split" class="skills-split">
+      <aside class="rail">
+        <nav id="plugin-agents" class="rail-list" aria-label="按 Agent 查看插件"></nav>
+      </aside>
+
+      <div class="skills-main">
+        <div id="plugin-head" class="agent-head"></div>
+
+        <div class="toolbar">
+          <label class="search-field">
+            <svg class="ico" aria-hidden="true" focusable="false"><use href="#sp-search"/></svg>
+            <input id="plugin-search" type="search" class="input input-search" placeholder="搜索插件或技能名称" aria-label="搜索插件或技能" autocomplete="off" spellcheck="false">
+          </label>
+          <div id="plugin-tabs" class="segmented" role="group" aria-label="插件状态筛选"></div>
+          <span class="toolbar-end">
+            <button id="plugin-toggle-all" class="btn btn-quiet" type="button" hidden>全部展开</button>
+            <button id="plugin-refresh" class="btn btn-quiet btn-iconic" type="button" aria-label="重新盘点" title="重新盘点：重新读取各 Agent 的已安装插件"><svg class="btn-icon" aria-hidden="true" focusable="false"><use href="#sp-scan"/></svg></button>
+          </span>
+        </div>
+
+        <div class="skills-results plugin-results">
+          <div class="skills-results-head">
+            <h3 id="plugin-result-title">全部插件</h3>
+            <button id="plugin-clear-filters" class="link-btn" type="button" hidden>清除筛选</button>
+            <span id="plugin-result-count" role="status" aria-atomic="true"></span>
+          </div>
+          <div id="plugin-list" class="skills-list plugin-list" aria-live="polite"></div>
+        </div>
+      </div>
     </div>
   </section>
+
+  <!-- ========== 清理页 ========== -->
 
   <section id="page-cleanup" class="page-section" hidden>
     <div id="cleanup-pending" hidden>
