@@ -50,6 +50,32 @@ class WebTests(unittest.TestCase):
             policy = response.headers.get("Content-Security-Policy", "")
         self.assertIn("img-src 'self' data:", policy)
         self.assertIn("script-src 'self'", policy)
+        self.assertIn("frame-ancestors 'none'", policy)
+
+    def test_cross_site_navigation_requires_home_document_and_query_token(self):
+        cross_site = {"Sec-Fetch-Site": "cross-site"}
+        navigation = {**cross_site, "Sec-Fetch-Mode": "navigate", "Sec-Fetch-Dest": "document"}
+        query = "?token=" + self.server.token + "&open=team"
+        self.assertEqual(self.request("/" + query, navigation)[0], 200)
+        self.assertEqual(self.request("/" + query, {**navigation, "Origin": self.server.origin})[0], 200)
+
+        rejected = (
+            ("/" + query, {**navigation, "Sec-Fetch-Mode": "cors"}, "GET"),
+            ("/" + query, {**navigation, "Sec-Fetch-Dest": "iframe"}, "GET"),
+            ("/" + query, cross_site, "GET"),
+            ("/" + query, {**navigation, "Origin": "null"}, "GET"),
+            ("/" + query, {**navigation, "Host": "example.invalid"}, "GET"),
+            ("/?token=wrong&open=team", navigation, "GET"),
+            ("/?token=%E4%B8%AD", navigation, "GET"),
+            ("/", {**navigation, "X-Skill-Pilot-Token": self.server.token}, "GET"),
+            ("/" + query, navigation, "POST"),
+            ("/api/status" + query, navigation, "GET"),
+            ("/app.js" + query, navigation, "GET"),
+            ("/favicon.ico" + query, navigation, "GET"),
+        )
+        for path, headers, method in rejected:
+            with self.subTest(path=path.split("?")[0], method=method):
+                self.assertEqual(self.request(path, headers, method)[0], 403)
 
     def test_only_heartbeat_post_is_allowed(self):
         headers = {"X-Skill-Pilot-Token": self.server.token, "Origin":self.server.origin}

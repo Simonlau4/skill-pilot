@@ -2007,17 +2007,25 @@ class Handler(BaseHTTPRequestHandler):
         # URLs contain a session secret; never put them in access logs.
         pass
 
-    def authorized(self):
+    def authorized(self, allow_top_level_navigation=False):
         if self.headers.get("Host") != self.server.origin.removeprefix("http://"):
             return False
         origin = self.headers.get("Origin")
-        if origin is not None and origin != self.server.origin:
+        cross_site = self.headers.get("Sec-Fetch-Site") == "cross-site"
+        if origin not in (None, self.server.origin) and not (cross_site and origin == ""):
             return False
-        if self.headers.get("Sec-Fetch-Site") == "cross-site":
+        if cross_site and not (
+            allow_top_level_navigation
+            and self.command == "GET"
+            and self.headers.get("Sec-Fetch-Mode") == "navigate"
+            and self.headers.get("Sec-Fetch-Dest") == "document"
+        ):
             return False
         query = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
-        token = self.headers.get("X-Skill-Pilot-Token") or query.get("token", [""])[0]
-        return secrets.compare_digest(token, self.server.token)
+        token = query.get("token", [""])[0]
+        if not cross_site:
+            token = self.headers.get("X-Skill-Pilot-Token") or token
+        return secrets.compare_digest(token.encode(), self.server.token.encode())
 
     def reply(self, status, body, content_type="application/json; charset=utf-8"):
         error = sys.exception()
@@ -2171,7 +2179,7 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         path = urllib.parse.urlsplit(self.path).path
         # 浏览器会自己来要 /favicon.ico，不带本次口令。只放行这一个地址，避免控制台报错。
-        if path == "/favicon.ico":
+        if path == "/favicon.ico" and self.headers.get("Sec-Fetch-Site") != "cross-site":
             self.reply(204, b"")
             return
         if path.startswith('/d/'):
@@ -2180,7 +2188,7 @@ class Handler(BaseHTTPRequestHandler):
         if path.startswith('/doc-file/'):
             self.serve_doc_file(path)
             return
-        if not self.authorized():
+        if not self.authorized(allow_top_level_navigation=path == "/"):
             self.reply(403, {"error": "此页面只允许本机本次打开的浏览器访问。"})
             return
         if path == '/api/diagnostics/errors':
