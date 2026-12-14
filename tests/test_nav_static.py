@@ -897,6 +897,119 @@ pluginView.data = {...sampleData, write_allowed: false};
 renderPlugins();
 assert.ok($('plugin-list').innerHTML.includes('data-plugin-remove="dup-skill"'));
 assert.ok($('plugin-list').innerHTML.includes('disabled'));
+
+// 5. syncPluginToggleAll 必须覆盖 0 技能插件：全部收起时不能漏掉手动展开的空插件
+const cards = [
+  {open: false, dataset: {plugin: 'alpha-kit'}},
+  {open: false, dataset: {plugin: 'beta-tools'}},
+  {open: true, dataset: {plugin: 'empty-pack'}},
+];
+$('plugin-list').querySelectorAll = selector => {
+  assert.equal(selector, 'details.plugin-item');
+  return cards;
+};
+syncPluginToggleAll();
+assert.equal($('plugin-toggle-all').hidden, false);
+assert.equal($('plugin-toggle-all').textContent, '全部展开');
+assert.equal($('plugin-toggle-all').dataset.pluginToggleAll, 'open');
+for (const card of cards) card.open = true;
+syncPluginToggleAll();
+assert.equal($('plugin-toggle-all').textContent, '全部收起');
+assert.equal($('plugin-toggle-all').dataset.pluginToggleAll, 'close');
+for (const card of cards) card.open = false;
+syncPluginToggleAll();
+assert.equal($('plugin-toggle-all').textContent, '全部展开');
+assert.equal($('plugin-toggle-all').dataset.pluginToggleAll, 'open');
+'''
+        result = subprocess.run(['node', '-e', script], capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    def test_hint_tooltip_supports_direct_click_and_dismiss(self):
+        source = (STATIC / 'app.js').read_text(encoding='utf-8')
+        start = source.index("const tip = $('tip');")
+        end = source.index('/* index.html 里写死的说明图标只有 data-hint', start)
+        snippet = source[start:end]
+        script = r'''
+const assert = require('node:assert/strict');
+const listeners = new Map();
+const document = {
+  addEventListener(type, fn) {
+    if (!listeners.has(type)) listeners.set(type, []);
+    listeners.get(type).push(fn);
+  },
+};
+const fire = (type, event) => { for (const fn of listeners.get(type) || []) fn(event); };
+let popoverOpen = false;
+const tipEl = {
+  textContent: '',
+  style: {},
+  hidden: true,
+  showPopover() { popoverOpen = true; },
+  hidePopover() { popoverOpen = false; },
+  getBoundingClientRect: () => ({width: 200, height: 40}),
+};
+const $ = id => { assert.equal(id, 'tip'); return tipEl; };
+const innerHeight = 900, innerWidth = 1440;
+let pendingTimer = null;
+const setTimeout = fn => { pendingTimer = fn; return 1; };
+const clearTimeout = () => { pendingTimer = null; };
+const setInterval = () => 1;
+''' + snippet + r'''
+const makeHint = text => {
+  const attrs = new Map();
+  return {
+    isConnected: true,
+    dataset: {hint: text},
+    focusedVisible: false,
+    setAttribute(k, v) { attrs.set(k, v); },
+    removeAttribute(k) { attrs.delete(k); },
+    getAttribute(k) { return attrs.get(k); },
+    getBoundingClientRect: () => ({top: 100, bottom: 124, left: 200, width: 24, height: 24}),
+    matches(sel) { return sel === ':focus-visible' ? this.focusedVisible : sel === 'button.hint[data-hint]'; },
+    contains(other) { return other === this; },
+    closest(sel) { return sel === 'button.hint[data-hint]' || sel === '[data-hint]' ? this : null; },
+  };
+};
+const blank = {closest: () => null};
+const h1 = makeHint('范围说明');
+const h2 = makeHint('Token 说明');
+
+// 1. 直接点击立即打开，移出鼠标仍保持显示，再次点击关闭
+fire('mouseover', {target: h1});
+assert.equal(popoverOpen, false, '未到悬停延时前不应提前打开');
+fire('click', {target: h1});
+assert.equal(popoverOpen, true, '直接点击应立即打开提示');
+assert.equal(tipEl.textContent, '范围说明');
+fire('mouseout', {target: h1, relatedTarget: blank});
+assert.equal(popoverOpen, true, '点击固定后移出鼠标不应立刻关闭');
+fire('click', {target: h1});
+assert.equal(popoverOpen, false, '再次点击应关闭提示');
+
+// 2. 点击打开后点空白处关闭；再点另一枚后按 Esc 关闭
+fire('click', {target: h2});
+assert.equal(popoverOpen, true);
+assert.equal(tipEl.textContent, 'Token 说明');
+fire('click', {target: blank});
+assert.equal(popoverOpen, false, '点击空白处应关闭提示');
+
+fire('click', {target: h1});
+assert.equal(popoverOpen, true);
+fire('keydown', {key: 'Escape'});
+assert.equal(popoverOpen, false, '按 Esc 应关闭提示');
+
+// 3. 既有悬停与 Tab 聚焦仍正常
+fire('mouseover', {target: h1});
+assert.ok(pendingTimer);
+pendingTimer();
+assert.equal(popoverOpen, true);
+fire('mouseout', {target: h1, relatedTarget: blank});
+assert.equal(popoverOpen, false);
+
+h2.focusedVisible = true;
+fire('focusin', {target: h2});
+assert.equal(popoverOpen, true);
+fire('focusout', {target: h2});
+assert.equal(popoverOpen, false);
 '''
         result = subprocess.run(['node', '-e', script], capture_output=True, text=True)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)

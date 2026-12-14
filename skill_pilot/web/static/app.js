@@ -592,6 +592,7 @@ function autoDismiss(item, delay) {
 const tip = $('tip');
 let tipOwner = null;
 let tipTimer = null;
+let tipPinned = false;
 const TIP_HOVER_MS = 250;
 if (!tip.showPopover) tip.hidden = true;   // 太老的浏览器没有 popover，就用 hidden 开关
 
@@ -618,6 +619,7 @@ function showTip(owner) {
 
 function hideTip() {
   clearTimeout(tipTimer);
+  tipPinned = false;
   if (!tipOwner) return;
   tipOwner.removeAttribute('aria-describedby');
   tipOwner = null;
@@ -640,14 +642,28 @@ document.addEventListener('mouseout', event => {
   const owner = hintOwner(event);
   if (!owner || owner.contains(event.relatedTarget)) return;
   clearTimeout(tipTimer);
-  if (owner === tipOwner && !owner.matches(':focus-visible')) hideTip();
+  if (owner === tipOwner && !tipPinned && !owner.matches(':focus-visible')) hideTip();
 });
-// 键盘 Tab 到的才立刻显示；鼠标点中不算，免得点一下就弹出来。
+document.addEventListener('click', event => {
+  const button = event.target.closest?.('button.hint[data-hint]') || null;
+  if (!button) {
+    if (tipPinned) hideTip();
+    return;
+  }
+  clearTimeout(tipTimer);
+  if (tipOwner === button && tipPinned) {
+    hideTip();
+    return;
+  }
+  showTip(button);
+  tipPinned = true;
+});
+// 键盘 Tab 到的立刻显示；鼠标点击由上面的 click 监听负责开关。
 document.addEventListener('focusin', event => {
   const owner = hintOwner(event);
   if (owner?.matches(':focus-visible')) showTip(owner);
 });
-document.addEventListener('focusout', event => { if (event.target === tipOwner) hideTip(); });
+document.addEventListener('focusout', event => { if (event.target === tipOwner && !tipPinned) hideTip(); });
 document.addEventListener('keydown', event => { if (event.key === 'Escape') hideTip(); });
 document.addEventListener('scroll', hideTip, true);
 // 列表重画后，原来那个图标已经不在页面上了，别让浮层留在原地。
@@ -2123,7 +2139,7 @@ function filterPlugins(agent, tab, query) {
 
 function syncPluginToggleAll() {
   const button = $('plugin-toggle-all');
-  const cards = [...$('plugin-list').querySelectorAll('details.plugin-item:not(.is-empty)')];
+  const cards = [...$('plugin-list').querySelectorAll('details.plugin-item')];
   button.hidden = !cards.length;
   if (!cards.length) return;
   const allOpen = cards.every(card => card.open);
@@ -2292,7 +2308,7 @@ $('plugin-toggle-all').addEventListener('click', event => {
   const openAll = event.currentTarget.dataset.pluginToggleAll !== 'close';
   if (!pluginView.open.has(pluginView.agent)) pluginView.open.set(pluginView.agent, new Set());
   const opened = pluginView.open.get(pluginView.agent);
-  for (const card of $('plugin-list').querySelectorAll('details.plugin-item:not(.is-empty)')) {
+  for (const card of $('plugin-list').querySelectorAll('details.plugin-item')) {
     card.open = openAll;
     if (openAll) opened.add(card.dataset.plugin);
     else opened.delete(card.dataset.plugin);
