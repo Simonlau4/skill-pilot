@@ -192,9 +192,15 @@ def table(home=None):
     with reuse_directory_lookups():
         cells = cell_notes(registry, home, agents)
         plugins = plugin_skills.matches(home, managed, registry['skills'])
-        active = effective_assignments(registry, home, catalog=catalog)
+        rules = external_disable_rules(registry, home)
+        active = effective_assignments(registry, home, rules, catalog=catalog)
+        # 用户在 Agent 自己的设置里停用的格子：批量启用时跳过，不替用户解除。
+        user_disabled = {}
         for name, skill in registry['skills'].items():
-            for agent in set(skill['assigned_agents']) - set(active[name]):
+            off = set(skill['assigned_agents']) - set(active[name])
+            off |= {agent for agent in agents if agent in rules and name in rules[agent]['names']}
+            user_disabled[name] = sorted(off)
+            for agent in off:
                 cells[name][agent] = catalog[agent]['name'] + ' 中已由你停用，原设置保持不变'
         # 看板上的中文名和分组只用于显示；没写的技能显示原名。
         groups = labels.read(home)
@@ -220,7 +226,8 @@ def table(home=None):
                          'previous_agents': [a for a in skill.get('withdrawn_agents', []) if a in agents],
                          'update_watch': skill.get('update_watch') or 'all',
                          'local_modified': normalization.tree(path) != normalization.tree(home / '.skill-pilot/bases' / name),
-                         'cell_notes': cells[name], 'plugin_notes': plugins.get(name, {})})
+                         'cell_notes': cells[name], 'plugin_notes': plugins.get(name, {}),
+                         'user_disabled': user_disabled[name]})
         scanned_roots = {}
         actual = visibility(home, managed, digest=False, root_cache=scanned_roots)
         from .external import rows as external_rows

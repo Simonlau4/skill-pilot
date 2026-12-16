@@ -52,6 +52,17 @@ class ExternalDisableTests(unittest.TestCase):
         operations.undo(result['id'], home=self.home)
         self.assertEqual(self.fingerprint(), before)
 
+    def test_table_lists_user_disabled_agents_for_batch_enable(self):
+        """批量「启用到…」靠这一栏跳过用户自己停用的格子，不替用户解除。"""
+        self.disable({'name': 'other', 'enabled': False})
+        self.disable({'path': str(self.home / '.codex/skills/grilling/SKILL.md'), 'enabled': False})
+        before = self.fingerprint()
+        rows = {row['name']: row for row in operations.table(self.home)['skills']}
+        self.assertEqual(rows['other']['user_disabled'], ['codex'])
+        self.assertEqual(rows['grilling']['user_disabled'], ['codex'])
+        self.assertEqual(rows['grill-me']['user_disabled'], [])
+        self.assertEqual(self.fingerprint(), before, 'Reading the table must not write back')
+
     def test_user_disabled_selection_and_dependency_are_not_silently_enabled(self):
         config = self.disable({'name': 'grilling', 'enabled': False})
         before = self.fingerprint()
