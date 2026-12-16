@@ -669,6 +669,10 @@ input[type="checkbox"]:disabled { cursor: default; }
 #skills-result-count, #plugin-result-count { margin-left: auto; flex: none; color: var(--muted); font-size: var(--fs-small); line-height: 20px; }
 .skills-selection { display: flex; flex-wrap: wrap; align-items: center; gap: var(--sp-2) var(--sp-3); margin: 0 var(--sp-3) 6px; font-size: var(--fs-small); }
 .skills-selection .check-hit { gap: var(--sp-2); padding: 0 var(--sp-2); }
+.skills-selection select.input { width: auto; min-width: 0; max-width: 100%; }
+.assign-to-agents { display: grid; gap: var(--sp-1); }
+.assign-to-agents .check-hit { justify-content: flex-start; gap: var(--sp-2); padding: var(--sp-1) var(--sp-2); }
+.assign-to-agents .assign-to-note { color: var(--muted); font-size: var(--fs-small); margin-left: auto; text-align: right; }
 #skills-selected-count { color: var(--muted); }
 #filters-show { flex: none; min-height: 32px; padding: 0 var(--sp-2); font-size: var(--fs-body); line-height: 20px; }
 #filters-show:not([hidden]) + h3 { padding-left: var(--sp-3); border-left: 1px solid var(--line-strong); }

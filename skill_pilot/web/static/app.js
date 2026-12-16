@@ -3014,35 +3014,179 @@ function renderSkillList(markup, rowEntries = null) {
   });
 }
 
-let skillSelectionScope = '';
+/* 勾选的技能跨搜索、分类、标签、页签和 Agent 都保留；只有用户清空、技能已不在或只读、
+   或交给待应用栏之后才移出。「全选当前列表」只增减眼前这几项，不动看不见的已选。 */
 const skillSelectionBoxes = () => [...$('skills-list').querySelectorAll('[data-skill-select]')];
 const skillSelectionLocked = () => Boolean(writeBusy) || jobsBlocked() || !state.table?.write_allowed;
+const batchSelectable = name => {
+  const skill = state.skillIndex.get(name);
+  return Boolean(skill) && !skill.read_only;
+};
+const userDisabledAt = (name, agentId) => (state.skillIndex.get(name)?.user_disabled || []).includes(agentId);
+
+/* 给某个 Agent 启用这些技能时逐项归类：正在处理、已启用、已由你停用（不替你解除）的跳过，其余新增。 */
+function batchSplit(names, agentId) {
+  const split = {adds: [], on: 0, busy: 0, off: 0};
+  for (const name of names) {
+    if (!batchSelectable(name)) continue;
+    if (assignmentJobAt(name, agentId)) split.busy++;
+    else if (assignedAfter(name, agentId)) split.on++;
+    else if (userDisabledAt(name, agentId)) split.off++;
+    else split.adds.push(name);
+  }
+  return split;
+}
+const batchAdds = (names, agentId) => batchSplit(names, agentId).adds;
+
+/* 撤下只算当前 Agent 在用、且没在处理中的；按钮上的数和真正处理的是同一批。 */
+const batchRemovals = agentId => [...state.skillSelected].filter(name => batchSelectable(name)
+  && assignedAfter(name, agentId) && !assignmentJobAt(name, agentId));
+
+/* 「参照其他 Agent 选」：那个 Agent 有、当前 Agent 还没有且能加的。 */
+function likeCandidates(fromId, toId) {
+  return (state.table?.skills || []).filter(skill => !skill.read_only && assignedAfter(skill.name, fromId)
+    && !assignedAfter(skill.name, toId) && !assignmentJobAt(skill.name, toId) && !userDisabledAt(skill.name, toId))
+    .map(skill => skill.name);
+}
 
 function renderSkillSelection(agent) {
-  const scope = agent ? agent.id + '|' + state.tab : '';
-  if (scope !== skillSelectionScope) state.skillSelected.clear();
-  skillSelectionScope = scope;
-  const boxes = skillSelectionBoxes();
-  const names = new Set(boxes.map(box => box.dataset.skillSelect));
-  for (const name of state.skillSelected) {
-    if (!names.has(name)) state.skillSelected.delete(name);
+  // 列表还在读取时不清理，免得刷新一下就把选择丢掉。
+  if (state.table) {
+    for (const name of [...state.skillSelected]) {
+      if (!batchSelectable(name)) state.skillSelected.delete(name);
+    }
   }
-  const count = state.skillSelected.size;
+  const boxes = skillSelectionBoxes();
+  const boxNames = new Set(boxes.map(box => box.dataset.skillSelect));
+  const shownRows = new Set([...$('skills-list').querySelectorAll('[data-row]')].map(row => row.dataset.row));
+  const picked = [...state.skillSelected];
+  const count = picked.length;
+  const hidden = picked.filter(name => !shownRows.has(name)).length;
+  const waiting = picked.filter(name => shownRows.has(name) && !boxNames.has(name)).length;
+  const shownPicked = boxes.filter(box => state.skillSelected.has(box.dataset.skillSelect)).length;
   const locked = skillSelectionLocked();
   for (const box of boxes) {
     box.checked = state.skillSelected.has(box.dataset.skillSelect);
     box.disabled = locked;
   }
-  $('skills-selection').hidden = !state.table?.write_allowed || !boxes.length;
+  $('skills-selection').hidden = !state.table?.write_allowed || !agent || (!boxes.length && !count);
   const all = $('skills-select-all');
-  all.checked = boxes.length > 0 && count === boxes.length;
-  all.indeterminate = count > 0 && count < boxes.length;
+  all.checked = boxes.length > 0 && shownPicked === boxes.length;
+  all.indeterminate = shownPicked > 0 && shownPicked < boxes.length;
   all.disabled = locked || !boxes.length;
-  $('skills-selected-count').textContent = `已选 ${count} 个`;
+  const parts = [hidden ? `${hidden} 个不在当前列表` : '', waiting ? `${waiting} 个待应用或处理中` : ''].filter(Boolean);
+  $('skills-selected-count').textContent = (!count ? '未选择'
+    : `已选 ${count} 个${parts.length ? `，其中 ${parts.join('、')}` : ''}`)
+    + (locked && count ? '；正在处理其他改动，完成后可继续' : '');
+  $('skills-selection-clear').hidden = !count;
+  $('skills-selection-clear').disabled = locked;
+  $('skills-assign-to').disabled = locked || !count;
+  // 撤下只作用于当前 Agent，按钮写清改谁、改几个。
   const stage = $('skills-stage-selected');
-  stage.textContent = state.tab === 'on' ? '批量撤下' : '批量启用';
-  stage.disabled = locked || !count;
+  const removable = agent && state.tab === 'on' ? batchRemovals(agent.id).length : 0;
+  stage.hidden = !agent || state.tab !== 'on';
+  stage.textContent = agent ? `从 ${agent.name} 撤下${removable ? ` ${removable} 个` : ''}` : '';
+  stage.disabled = locked || !removable;
+  const like = $('skills-select-like');
+  const others = agent && state.tab === 'off' ? state.agents.filter(item => item.id !== agent.id) : [];
+  like.hidden = !others.length;
+  like.disabled = locked;
+  if (others.length) {
+    const options = [`<option value="">参照其他 Agent 选…</option>`, ...others.map(item => {
+      const n = likeCandidates(item.id, agent.id).length;
+      return `<option value="${escape(item.id)}"${n ? '' : ' disabled'}>${escape(n ? `选中 ${item.name} 有、这里还没有的 ${n} 个` : `${item.name} 有的这里都有`)}</option>`;
+    })].join('');
+    // 和上次拼的比，不和读回来的 innerHTML 比；内容没变就不重写，免得展开中的下拉被收起。
+    if (like.dataset.options !== options) {
+      like.innerHTML = options;
+      like.dataset.options = options;
+      like.value = '';
+    }
+  }
 }
+
+/* 启用到…：技能只选一次、Agent 只选一次，确认后统一放进待应用栏，一次应用、整批撤销。 */
+function assignToNote(split) {
+  return [split.adds.length ? `新增 ${split.adds.length} 个` : '没有要新增的',
+    split.on ? `${split.on} 个已启用` : '', split.busy ? `${split.busy} 个正在处理` : '',
+    split.off ? `${split.off} 个已由你停用，跳过` : ''].filter(Boolean).join('，');
+}
+
+function renderAssignTo(names) {
+  const current = currentAgent();
+  $('assign-to-agents').innerHTML = state.agents.map(agent => {
+    const split = batchSplit(names, agent.id);
+    const adds = split.adds.length;
+    const on = adds && state.tab === 'off' && agent.id === current?.id;
+    return `<label class="check-hit">${swatch(agent.id)}<input type="checkbox" data-assign-to="${escape(agent.id)}"${on ? ' checked' : ''}${adds ? '' : ' disabled'}>
+      <span>${escape(agent.name)}</span><span class="assign-to-note">${escape(assignToNote(split))}</span></label>`;
+  }).join('');
+  $('assign-to-skills').innerHTML = `<summary>查看已选的 ${names.length} 个技能</summary>
+    <ul class="confirm-items">${confirmItems(names.map(name => ({name})))}</ul>`;
+  $('assign-to-skills').open = false;
+  updateAssignToOk(names);
+}
+
+const assignToPicked = () => [...$('assign-to-agents').querySelectorAll('[data-assign-to]:checked')].map(input => input.dataset.assignTo);
+
+function updateAssignToOk(names) {
+  const picked = assignToPicked();
+  const total = picked.reduce((sum, id) => sum + batchAdds(names, id).length, 0);
+  const ok = $('assign-to-ok');
+  ok.disabled = !picked.length;
+  ok.textContent = picked.length ? `给 ${picked.length} 个 Agent 启用（共 ${total} 处）` : '请选择 Agent';
+  $('assign-to-summary').textContent = `已选 ${names.length} 个技能，选择要启用到哪些 Agent。`;
+}
+
+function openAssignTo() {
+  if (skillSelectionLocked()) return;
+  const names = [...state.skillSelected].filter(batchSelectable);
+  if (!names.length) return;
+  const dialog = $('assign-to-dialog');
+  renderAssignTo(names);
+  dialog.returnValue = '';
+  dialog._names = names;
+  dialog.showModal();
+}
+
+/* 关窗后的处理：取消不动；确认时被锁住就说一声，选择保留。 */
+function finishAssignTo(result, names, picked) {
+  if (result !== 'ok' || !names.length || !picked.length) return 0;
+  if (skillSelectionLocked()) {
+    toast({text: '正在处理其他改动，选择已保留，稍后再试。'});
+    return 0;
+  }
+  return stageBatchAssignments(names, picked);
+}
+
+/* 一次放进待应用栏：已启用、处理中、已由你停用的跳过，没有新增的 Agent 不动。返回放进去的处数。 */
+function stageBatchAssignments(names, agentIds) {
+  let staged = 0;
+  for (const agentId of agentIds) {
+    const adds = batchAdds(names, agentId);
+    if (adds.length && changeAssignments(adds, agentId, true)) staged += adds.length;
+  }
+  if (staged) {
+    state.skillSelected.clear();
+    renderSkillSelection(currentAgent());
+  }
+  return staged;
+}
+
+$('assign-to-agents').addEventListener('change', () => updateAssignToOk($('assign-to-dialog')._names || []));
+
+// 「取消」不是提交按钮，在勾选框上按回车会落到「启用」（没选 Agent 时它是禁用的）。
+$('assign-to-cancel').addEventListener('click', () => $('assign-to-dialog').close('cancel'));
+
+$('assign-to-dialog').addEventListener('close', () => {
+  const dialog = $('assign-to-dialog');
+  const names = dialog._names || [];
+  dialog._names = null;
+  if (finishAssignTo(dialog.returnValue, names, assignToPicked())) {
+    $('action-summary').tabIndex = -1;
+    $('action-summary').focus({preventScroll: true});
+  }
+});
 
 /* 右边顶部：agent 名字、技能数和生效方式、占用条。
    “和谁共用一个技能文件夹”要等 /api/agents 回来才知道，所以单独成一个函数，回来后再画一次。 */
@@ -3550,15 +3694,36 @@ $('skills-list').addEventListener('change', event => {
 
 $('skills-select-all').addEventListener('change', event => {
   if (skillSelectionLocked()) return;
-  state.skillSelected = new Set(event.target.checked ? skillSelectionBoxes().map(box => box.dataset.skillSelect) : []);
+  for (const box of skillSelectionBoxes()) {
+    if (event.target.checked) state.skillSelected.add(box.dataset.skillSelect);
+    else state.skillSelected.delete(box.dataset.skillSelect);
+  }
   renderSkillSelection(currentAgent());
 });
 
+$('skills-selection-clear').addEventListener('click', () => {
+  state.skillSelected.clear();
+  renderSkillSelection(currentAgent());
+});
+
+$('skills-select-like').addEventListener('change', event => {
+  const agent = currentAgent();
+  const from = event.target.value;
+  event.target.value = '';
+  if (!agent || !from || skillSelectionLocked()) return;
+  for (const name of likeCandidates(from, agent.id)) state.skillSelected.add(name);
+  renderSkillSelection(agent);
+});
+
+$('skills-assign-to').addEventListener('click', openAssignTo);
+
 $('skills-stage-selected').addEventListener('click', () => {
   const agent = currentAgent();
-  if (!agent || skillSelectionLocked()) return;
-  const names = skillSelectionBoxes().map(box => box.dataset.skillSelect).filter(name => state.skillSelected.has(name));
-  if (changeAssignments(names, agent.id, state.tab === 'off')) {
+  if (!agent || skillSelectionLocked() || state.tab !== 'on') return;
+  const names = batchRemovals(agent.id);
+  if (changeAssignments(names, agent.id, false)) {
+    for (const name of names) state.skillSelected.delete(name);
+    renderSkillSelection(agent);
     $('action-summary').tabIndex = -1;
     $('action-summary').focus({preventScroll: true});
   }

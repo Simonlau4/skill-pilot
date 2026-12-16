@@ -358,7 +358,10 @@
             <div id="skills-selection" class="skills-selection" hidden>
               <label class="check-hit"><input id="skills-select-all" type="checkbox">全选当前列表</label>
               <span id="skills-selected-count" role="status" aria-atomic="true"></span>
-              <button id="skills-stage-selected" class="btn btn-small" disabled></button>
+              <button id="skills-selection-clear" class="link-btn" type="button" hidden>清空选择</button>
+              <select id="skills-select-like" class="input" aria-label="参照其他 Agent 选择技能" hidden></select>
+              <button id="skills-assign-to" class="btn btn-small btn-primary" type="button" disabled>启用到…</button>
+              <button id="skills-stage-selected" class="btn btn-small" type="button" hidden disabled></button>
             </div>
             <div id="skills-list" class="skills-list"></div>
           </div>
@@ -905,6 +908,22 @@
     <div class="dialog-actions">
       <button value="cancel" class="btn">取消</button>
       <button value="ok" id="confirm-ok" class="btn btn-primary">确认</button>
+    </div>
+  </form>
+</dialog>
+
+<dialog id="assign-to-dialog" class="dialog" aria-labelledby="assign-to-title">
+  <form method="dialog" class="dialog-form">
+    <h2 id="assign-to-title">启用到…</h2>
+    <p id="assign-to-summary" class="muted"></p>
+    <div class="dialog-body">
+      <div id="assign-to-agents" class="assign-to-agents"></div>
+      <details id="assign-to-skills" class="fold fold-inner"></details>
+      <p class="confirm-note">已启用、正在处理和已由你停用的会自动跳过，不会替你解除停用；所需依赖在应用前一并核对。应用后可整批撤销。</p>
+    </div>
+    <div class="dialog-actions">
+      <button id="assign-to-cancel" type="button" class="btn">取消</button>
+      <button value="ok" id="assign-to-ok" class="btn btn-primary">启用</button>
     </div>
   </form>
 </dialog>
