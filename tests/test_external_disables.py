@@ -63,6 +63,62 @@ class ExternalDisableTests(unittest.TestCase):
         self.assertEqual(rows['grill-me']['user_disabled'], [])
         self.assertEqual(self.fingerprint(), before, 'Reading the table must not write back')
 
+    def test_preview_marks_only_the_blocked_change_and_keeps_the_rest(self):
+        """一批改动里只有一处走不通时，只把那一处记为冲突，其余照常出计划。"""
+        operations.decide_dependencies([{'skill': 'grill-me', 'requires': 'grilling', 'confirmed': True}], home=self.home)
+        self.assign('grill-me', 'codex', False)
+        self.disable({'name': 'grilling', 'enabled': False})
+        before = self.fingerprint()
+        review = operations.preview_assign([
+            {'skill': 'grill-me', 'agent': 'codex', 'enabled': True},
+            {'skill': 'other', 'agent': 'claude', 'enabled': True},
+        ], home=self.home, recheck=True, review_external=True)
+        self.assertEqual([(c['skill'], c['agent']) for c in review['conflicts']], [('grill-me', 'codex')])
+        self.assertIn('grilling', review['conflicts'][0]['message'])
+        self.assertIn('claude', review['assignments']['other'])
+        self.assertNotIn('codex', review['assignments']['grill-me'])
+        self.assertEqual(self.fingerprint(), before, 'Preview must not write')
+
+    def test_preview_lists_every_blocked_change_once_and_apply_refuses_the_same(self):
+        """多处走不通、全部走不通、走不通的排在前面：每处只记一次，其余照常；应用时给出同样的冲突且不写入。"""
+        operations.decide_dependencies([{'skill': 'grill-me', 'requires': 'grilling', 'confirmed': True},
+                                        {'skill': 'other', 'requires': 'grilling', 'confirmed': True}], home=self.home)
+        self.assign('grill-me', 'codex', False)
+        self.assign('other', 'codex', False)
+        self.disable({'name': 'grilling', 'enabled': False})
+        before = self.fingerprint()
+        blocked = [{'skill': 'grill-me', 'agent': 'codex', 'enabled': True},
+                   {'skill': 'other', 'agent': 'codex', 'enabled': True}]
+        everything = operations.preview_assign(blocked, home=self.home, recheck=True, review_external=True)
+        self.assertEqual(sorted((c['skill'], c['agent']) for c in everything['conflicts']),
+                         [('grill-me', 'codex'), ('other', 'codex')])
+        self.assertNotIn('codex', everything['assignments']['grill-me'])
+        mixed = blocked + [{'skill': 'grilling', 'agent': 'claude', 'enabled': True}]
+        review = operations.preview_assign(mixed, home=self.home, recheck=True, review_external=True)
+        keys = [(c['skill'], c['agent']) for c in review['conflicts']]
+        self.assertEqual(sorted(keys), [('grill-me', 'codex'), ('other', 'codex')])
+        self.assertEqual(len(keys), len(set(keys)), 'Each blocked change is reported once')
+        self.assertIn('claude', review['assignments']['grilling'])
+        result = operations.apply_assign(mixed, expected=review['revision'], home=self.home,
+                                         recheck=True, review_external=True)
+        self.assertTrue(result['needs_attention'])
+        self.assertEqual(sorted((c['skill'], c['agent']) for c in result['conflicts']), sorted(keys))
+        self.assertEqual(self.fingerprint(), before, 'Neither preview nor a refused apply may write')
+
+    def test_enabling_a_dependent_still_works_when_its_dependency_is_withdrawn_later_in_the_batch(self):
+        """逐项核对与顺序无关：启用排在撤下依赖之前时，不能因为批里另有一处走不通而被误判。"""
+        operations.decide_dependencies([{'skill': 'grill-me', 'requires': 'grilling', 'confirmed': True}], home=self.home)
+        self.assign('grill-me', 'codex', False)
+        self.disable({'name': 'grilling', 'enabled': False})
+        self.disable({'name': 'other', 'enabled': False})
+        review = operations.preview_assign([
+            {'skill': 'grill-me', 'agent': 'codex', 'enabled': True},
+            {'skill': 'other', 'agent': 'codex', 'enabled': True},
+            {'skill': 'grilling', 'agent': 'codex', 'enabled': False},
+        ], home=self.home, recheck=True)
+        self.assertEqual([(c['skill'], c['agent']) for c in review['conflicts']], [('other', 'codex')])
+        self.assertIn('codex', review['assignments']['grill-me'])
+
     def test_user_disabled_selection_and_dependency_are_not_silently_enabled(self):
         config = self.disable({'name': 'grilling', 'enabled': False})
         before = self.fingerprint()

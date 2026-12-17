@@ -60,6 +60,7 @@ const context = {
   swatch: () => '', nameOf: id => id,
   confirmItems: items => items.map(item => `<li>${item.name}</li>`).join(''),
   toast: item => toasts.push(item),
+  renderTagsBatchButton() {},
   changeAssignments(names, agentId, enabled) {
     const kept = names.filter(name => !context.busyCells.has(name + '|' + agentId));
     if (kept.length) staged.push({names: kept, agentId, enabled});
