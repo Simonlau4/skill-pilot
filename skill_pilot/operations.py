@@ -541,10 +541,24 @@ def _recheck_assignment_body(changes, home, registry, agents, cancelled, review_
             valid.append(change)
     try:
         plan = assignment_plan(live, agents, valid, home, review_external=review_external)
-    except ValueError as error:
-        for change in valid:
-            conflict(change, str(error))
-        plan = assignment_plan(live, agents, [], home)
+    except ValueError:
+        # 一处走不通时逐项核对，只把真正走不通的那几处记为冲突，其余照常出计划，
+        # 免得一批 24 处改动全部挂上同一句冲突、用户得自己找是哪一处。
+        # 撤下的先核对：同一 Agent 显式撤下依赖时，启用依赖它的技能本来就该算通的，
+        # 不能因为排在撤下之前就被误判。每轮都看用户是否又改了，最后一次成功的计划直接沿用。
+        accepted, plan = [], None
+        for change in [c for c in valid if not c['enabled']] + [c for c in valid if c['enabled']]:
+            _stop_if_superseded(cancelled)
+            try:
+                trial = assignment_plan(live, agents, accepted + [change], home, review_external=review_external)
+            except ValueError as error:
+                conflict(change, str(error))
+            else:
+                accepted.append(change)
+                plan = trial
+        valid = accepted
+        if plan is None:
+            plan = assignment_plan(live, agents, [], home, review_external=review_external)
     _stop_if_superseded(cancelled)
     # Any external replacement of a selected entry needs a source decision.
     foreign, live_entries = _assignment_skill_entries(home, agents, catalog=catalog, scanned_roots=scanned_roots)

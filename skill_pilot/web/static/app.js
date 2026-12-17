@@ -2734,7 +2734,21 @@ async function writeDetailTag(action, value) {
   }
 }
 
-/* 批量窗口：勾选当前列表里的技能，默认全选；没填标签或没勾选都不能提交。 */
+/* 批量打标签的对象：有勾选就用勾选的（跨搜索、跨 Agent 都算），没有才用当前列表。 */
+const tagBatchNames = () => state.skillSelected.size
+  ? [...state.skillSelected].filter(name => skillByName(name) && !skillByName(name).read_only)
+  : listedSkillNames.filter(name => skillByName(name));
+
+function renderTagsBatchButton() {
+  const button = $('tags-batch');
+  const picked = state.skillSelected.size;
+  const names = tagBatchNames();
+  button.hidden = !state.table?.write_allowed || (picked ? !names.length : names.length < 2);
+  button.disabled = Boolean(writeBusy);
+  button.textContent = picked ? `给已选的 ${names.length} 个打标签` : '批量打标签';
+}
+
+/* 批量窗口：对象默认全勾，可以逐个取消；没填标签或没勾选都不能提交。 */
 function tagDialogChecked() {
   return [...$('tag-dialog-skills').querySelectorAll('input[data-tag-skill]:checked')].map(input => input.dataset.tagSkill);
 }
@@ -2753,11 +2767,13 @@ function renderTagDialogControls() {
 }
 
 function openTagDialog() {
-  if (writeBusy || !state.table?.write_allowed || listedSkillNames.length < 2) return;
-  tagDialogNames = listedSkillNames.filter(name => skillByName(name));
-  if (tagDialogNames.length < 2) return;
+  if (writeBusy || !state.table?.write_allowed) return;
+  const fromSelection = state.skillSelected.size > 0;
+  tagDialogNames = tagBatchNames();
+  if (!tagDialogNames.length || (!fromSelection && tagDialogNames.length < 2)) return;
   renderUsedTags();
-  $('tag-dialog-title').textContent = `给这 ${tagDialogNames.length} 个技能打标签`;
+  $('tag-dialog-title').textContent = fromSelection
+    ? `给已选的 ${tagDialogNames.length} 个技能打标签` : `给当前列表的 ${tagDialogNames.length} 个技能打标签`;
   $('tag-dialog-input').value = '';
   $('tag-dialog-error').hidden = true;
   $('tag-dialog-skills').innerHTML = tagDialogNames.map(name => `<label class="check tag-skill-row">
@@ -3080,6 +3096,7 @@ function renderSkillSelection(agent) {
     + (locked && count ? '；正在处理其他改动，完成后可继续' : '');
   $('skills-selection-clear').hidden = !count;
   $('skills-selection-clear').disabled = locked;
+  if (state.table) renderTagsBatchButton();
   $('skills-assign-to').disabled = locked || !count;
   // 撤下只作用于当前 Agent，按钮写清改谁、改几个。
   const stage = $('skills-stage-selected');
@@ -3280,8 +3297,7 @@ function renderSkillTable() {
   );
   renderSkillSelection(agent);
   listedSkillNames = rows.filter(skill => !skill.read_only).map(skill => skill.name);
-  $('tags-batch').hidden = !state.table.write_allowed || listedSkillNames.length < 2;
-  $('tags-batch').disabled = Boolean(writeBusy);
+  renderTagsBatchButton();
   animateSkillResults(agent);
   $('labels-hint').hidden = Boolean(state.table.groups?.length) || state.table.llm_configured;
   fitFilterRail();
@@ -3347,11 +3363,15 @@ function renderSkillsActionBar() {
   const extra = paths.length ? `<details><summary>有 ${paths.length} 份文件引用了当前技能位置，应用后可能需要调整引用</summary>
       <ul>${paths.map(warning => `<li class="mono">${pathLabel(warning.file)}</li>`).join('')}</ul></details>` : '';
   const removing = changes.some(change => !change.enabled);
+  const blocked = conflictKeys();
+  const rest = changes.filter(change => !blocked.has(change.skill + '|' + change.agent)).length;
   const checking = previewBusy;
   const problem = previewProblem?.message || '';
   const note = problem ? problem
     : checking ? '正在核对…'
-    : state.pending?.conflicts?.length ? '请处理对应改动下的冲突，其他选择已保留。'
+    : blocked.size ? (rest
+      ? `有 ${blocked.size} 处走不通，原因已在下方标出；放弃这几处后即可应用其余 ${rest} 处。`
+      : `有 ${blocked.size} 处走不通，原因已在下方标出；放弃这几处即可。`)
     : changeSummary(changes) + (removing ? '（撤下的技能保留在本地，随时可恢复）' : '');
   showActionBar({
     text: `有 ${changes.length} 处待应用的改动`,
@@ -3361,8 +3381,10 @@ function renderSkillsActionBar() {
     buttons: [
       {label: '全部放弃', kind: 'btn btn-quiet', disabled: assignmentSubmitting, action: () => discardPending()},
       ...(problem && !checking ? [{label: '重新核对', kind: 'btn', disabled: assignmentSubmitting, action: () => retryAssignmentPreview()}] : []),
+      ...(blocked.size && !checking ? [{label: `放弃走不通的 ${blocked.size} 处`, kind: 'btn',
+        disabled: assignmentSubmitting || Boolean(writeBusy), action: () => discardConflicts()}] : []),
       {label: checking ? '正在核对…' : `应用更改 (${changes.length})`, kind: 'btn btn-primary',
-        disabled: checking || Boolean(problem) || assignmentSubmitting || Boolean(writeBusy) || jobsBlocked() || !state.table.write_allowed,
+        disabled: checking || Boolean(problem) || blocked.size > 0 || assignmentSubmitting || Boolean(writeBusy) || jobsBlocked() || !state.table.write_allowed,
         action: button => applyAssignment(button)},
     ],
   });
@@ -3524,6 +3546,25 @@ function changeAssignments(names, agentId, enabled, {localDuplicate = false} = {
     schedulePreview({renderBar: false});
   }
   return true;
+}
+
+/* 走不通的改动按「技能|Agent」去重：后端可能给同一处挂好几条原因。 */
+const conflictKeys = () => new Set((state.pending?.conflicts || []).map(conflict => conflict.skill + '|' + conflict.agent));
+
+/* 只放弃标出冲突的那几处，其余选择留着；按 Agent 和方向分组，一组只重画、核对一次。 */
+function discardConflicts() {
+  const keys = conflictKeys();
+  if (!keys.size || assignmentSubmitting || writeBusy) return;
+  const groups = new Map();
+  for (const key of keys) {
+    const intent = state.assignmentIntents.get(key);
+    if (!intent) continue;
+    const back = assignedNow(intent.skill, intent.agent);
+    const group = intent.agent + '|' + back;
+    if (!groups.has(group)) groups.set(group, {agent: intent.agent, enabled: back, names: []});
+    groups.get(group).names.push(intent.skill);
+  }
+  for (const {agent, enabled, names} of groups.values()) changeAssignments(names, agent, enabled);
 }
 
 const toggleAssignment = (name, agentId) => changeAssignment(name, agentId, !assignedAfter(name, agentId));
@@ -8394,9 +8435,12 @@ function renderPick() {
   $('store-pick-list').innerHTML = rows.map(storePickRowHtml).join('')
     || `<div class="empty">${emptyInner('search', storeCandidates?.length ? '未找到匹配技能' : '暂无已启用技能')}</div>`;
   const count = storePick.selected.size;
+  const shown = new Set(rows.map(item => item.name));
+  const hidden = [...storePick.selected.keys()].filter(name => !shown.has(name)).length;
   $('store-publish-next').disabled = !count;
   $('store-publish-next').textContent = count ? `下一步：核对 ${count} 个` : '下一步：核对';
-  $('store-publish-message').textContent = count ? '' : '选择要推荐给同事的技能。';
+  $('store-publish-message').textContent = !count ? '选择要推荐给同事的技能。'
+    : hidden ? `已选 ${count} 个，其中 ${hidden} 个不在当前搜索结果，仍会一起推荐。` : '';
 }
 
 debounceInput($('store-pick-search'), renderPick);
@@ -11965,6 +12009,21 @@ function cleanupPickHtml(name) {
     <button class="btn btn-quiet btn-small" data-cleanup-unpick="${escape(name)}"${cleanupLocked() ? ' disabled' : ''}>取消选择</button></li>`;
 }
 
+/* 已选里被搜索或筛选藏起来的：托盘和确认框都要说清，操作照样包括它们。 */
+function cleanupHidden(names) {
+  const shown = new Set(cleanupVisibleRows().map(skill => skill.name));
+  return names.filter(name => !shown.has(name));
+}
+const cleanupHiddenLine = (hidden, verb) => hidden.length
+  ? `其中 ${hidden.length} 个不在当前列表（被搜索或筛选隐藏），也会一并${verb}。` : '';
+const cleanupConfirmItems = (names, hidden) => names.map(name => ({name, note: hidden.includes(name) ? '不在当前列表' : ''}));
+
+/* 只留当前列表里的已选，去掉被藏起来的。 */
+function keepVisibleCleanup() {
+  for (const name of cleanupHidden([...cleanupSelection()])) cleanupSelection().delete(name);
+  renderCleanup();
+}
+
 /* 底部托盘：两栏各记各的选择。在用栏说能释放多少 Token；未启用栏说哪几个能恢复。 */
 function renderCleanupActionBar() {
   if (state.page !== 'cleanup') return;
@@ -11992,17 +12051,26 @@ function renderCleanupActionBar() {
   }
   const picked = names.map(cleanupPickHtml).join('');
   const collapsed = names.length > 6;
+  const hidden = cleanupHidden(names);
+  const shownCount = names.length - hidden.length;
+  // 未启用栏的「恢复」只作用于撤下过的，所以只能说删除会包括它们。
+  if (hidden.length) note = (state.cleanupTab === 'on' ? `下面的操作也会包括这 ${hidden.length} 个。`
+    : `删除会包括这 ${hidden.length} 个。`) + note;
+  const keep = hidden.length && shownCount
+    ? [{label: `只留当前列表的 ${shownCount} 个`, kind: 'btn btn-quiet', disabled: locked, action: () => keepVisibleCleanup()}] : [];
   showActionBar({
-    text: `已选 ${names.length} 个技能`,
+    text: hidden.length ? `已选 ${names.length} 个技能，其中 ${hidden.length} 个不在当前列表` : `已选 ${names.length} 个技能`,
     note,
     items: collapsed ? '' : picked,
     extra: collapsed ? `<details class="fold fold-inner cleanup-picked"><summary>已选名单（${names.length}）</summary><ul class="action-list">${picked}</ul></details>` : '',
     buttons: state.cleanupTab === 'on' ? [
       {label: '全部取消', kind: 'btn btn-quiet', disabled: locked, action: () => { state.cleanupSelected.clear(); renderCleanup(); }},
+      ...keep,
       {label: `删除 (${names.length})`, kind: 'btn btn-danger-ink', disabled: locked, action: button => applyCleanupDelete(button)},
       {label: `确认撤下 (${names.length})`, kind: 'btn btn-primary', disabled: locked, action: button => applyCleanup(button)},
     ] : [
       {label: '全部取消', kind: 'btn btn-quiet', disabled: locked, action: () => { state.idleSelected.clear(); renderCleanup(); }},
+      ...keep,
       {label: `删除 (${names.length})`, kind: 'btn btn-danger-ink', disabled: locked, action: button => applyCleanupDelete(button)},
       {label: `恢复 (${restorable.length})`, kind: 'btn btn-primary', disabled: locked || !restorable.length, action: button => applyCleanupRestore(button)},
     ],
@@ -12049,12 +12117,14 @@ async function applyCleanup(button) {
     return;
   }
   const files = new Set((plan.path_warnings || []).map(warning => warning.file));
+  const hidden = cleanupHidden(skills);
   const ok = await confirmDialog({
     title: '撤下这些技能',
     lines: [`将从全部 Agent 撤下这 ${skills.length} 个技能，保留本地文件，随时可恢复。`,
+            cleanupHiddenLine(hidden, '撤下'),
             ...(plan.dependency_warnings || []),
             files.size ? `有 ${files.size} 份文件引用了当前技能位置，撤下后可能需要调整引用。` : ''],
-    groups: [{label: '要撤下的技能', items: skills.map(name => ({name}))}],
+    groups: [{label: '要撤下的技能', items: cleanupConfirmItems(skills, hidden)}],
     note: '可通过提示条或操作记录撤销本次操作。', okText: '撤下',
   });
   if (!ok) return;
@@ -12085,15 +12155,17 @@ async function applyCleanupDelete(button) {
   const targets = Array.isArray(plan.skills) && plan.skills.length ? plan.skills : skills;
   const files = new Set((plan.path_warnings || []).map(warning => warning.file));
   const irreplaceable = new Set(plan.irreplaceable || []).size;
+  const hidden = cleanupHidden(targets);
   const ok = await confirmDialog({
     title: '删除这些技能',
     lines: [
       `将从技能库删除这 ${targets.length} 个技能，所有 Agent 都不能再使用。`,
+      cleanupHiddenLine(hidden, '删除'),
       ...(plan.dependency_warnings || []),
       irreplaceable ? `其中 ${irreplaceable} 个是自制或改过的技能，删除后无法从网上重新获取。` : '',
       files.size ? `有 ${files.size} 份文件引用了当前技能位置，删除后可能需要调整引用。` : '',
     ],
-    groups: [{label: '要删除的技能', items: targets.map(name => ({name}))}],
+    groups: [{label: '要删除的技能', items: cleanupConfirmItems(targets, hidden)}],
     note: '可通过提示条或操作记录撤销。只能撤销最近 10 次操作。',
     okText: '删除',
     danger: true,
@@ -12117,8 +12189,8 @@ async function applyCleanupRestore(button) {
   if (!skills.length || cleanupLocked()) return;
   const ok = await confirmDialog({
     title: '恢复这些技能',
-    lines: [`将按撤下前的分配重新启用这 ${skills.length} 个技能。`],
-    groups: [{label: '要恢复的技能', items: skills.map(name => ({name}))}],
+    lines: [`将按撤下前的分配重新启用这 ${skills.length} 个技能。`, cleanupHiddenLine(cleanupHidden(skills), '恢复')],
+    groups: [{label: '要恢复的技能', items: cleanupConfirmItems(skills, cleanupHidden(skills))}],
     note: '可通过提示条或操作记录撤销本次操作。', okText: '恢复',
   });
   if (!ok) return;
