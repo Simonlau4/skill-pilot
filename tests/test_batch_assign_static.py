@@ -56,7 +56,8 @@ const context = {
   writeBusy: null, blocked: false, busyCells: new Set(),
   jobsBlocked: () => context.blocked,
   assignmentJobAt: (name, agent) => context.busyCells.has(name + '|' + agent) ? {} : null,
-  escape: value => String(value ?? ''),
+  // 用真正的转义函数，下面会验证名字里的尖括号被转掉。
+  escape: value => String(value ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c])),
   swatch: () => '', nameOf: id => id,
   confirmItems: items => items.map(item => `<li>${item.name}</li>`).join(''),
   toast: item => toasts.push(item),
@@ -68,6 +69,8 @@ const context = {
   },
 };
 context.assignedAfter = (name, agentId) => (context.state.draft[name] || []).includes(agentId);
+context.state.saved = JSON.parse(JSON.stringify(context.state.draft));
+context.assignedNow = (name, agentId) => (context.state.saved[name] || []).includes(agentId);
 context.currentAgent = () => context.state.agents.find(agent => agent.id === context.state.agent);
 vm.createContext(context);
 vm.runInContext(slice + '\nthis.api = {renderSkillSelection, batchAdds, batchSplit, likeCandidates, stageBatchAssignments, openAssignTo, finishAssignTo, renderAssignTo};', context);
@@ -192,6 +195,7 @@ els['assign-to-dialog'].close('cancel'); handlers['assign-to-dialog:close']();
 // 13. 撤下：按钮上的数和真正处理的是同一批；处理中的留在选择里。
 reset();
 context.state.draft.c = ['codex']; context.state.draft.d = ['codex'];
+context.state.saved.c = ['codex']; context.state.saved.d = ['codex'];
 sel.add('c'); sel.add('d'); sel.add('a');
 context.busyCells = new Set(['d|codex']);
 api.renderSkillSelection(codex());
@@ -199,6 +203,24 @@ assert.strictEqual(els['skills-stage-selected'].textContent, '从 Codex 撤下 1
 handlers['skills-stage-selected:click']();
 assert.deepStrictEqual(JSON.parse(JSON.stringify(staged)), [{names: ['c'], agentId: 'codex', enabled: false}]);
 assert.deepStrictEqual([...sel].sort(), ['a', 'd']);
+
+// 14. 只在草稿里待启用的不算进「撤下」：否则点下去其实是在取消看不到的草稿。
+reset();
+context.busyCells = new Set();
+context.state.draft.b = ['claude', 'agy', 'codex'];
+sel.add('b'); sel.add('c');
+api.renderSkillSelection(codex());
+assert.strictEqual(els['skills-stage-selected'].textContent, '从 Codex 撤下 1 个');
+
+// 15. 名字会被转义：Agent 名里的尖括号不会变成页面元素。
+reset(); sel.add('c');
+const agy = context.state.agents[2];
+agy.name = 'Anti<b>gravity';
+api.openAssignTo();
+assert.ok(els['assign-to-agents'].innerHTML.includes('Anti&lt;b&gt;gravity'), els['assign-to-agents'].innerHTML);
+assert.ok(!els['assign-to-agents'].innerHTML.includes('<b>'));
+els['assign-to-dialog'].close('cancel'); handlers['assign-to-dialog:close']();
+agy.name = 'Antigravity';
 """
 
 

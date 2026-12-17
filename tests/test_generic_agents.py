@@ -252,6 +252,22 @@ class GenericAgentTests(unittest.TestCase):
             self.assign('other', 'one')
         self.assertEqual(self.fingerprint(), point)
 
+    def test_table_reads_when_a_shared_directory_cannot_hold_a_path_disabled_check(self):
+        """和 Codex 共用目录的 Agent、Codex 里有按路径停用的设置、技能都没分配：技能表照常读出来。"""
+        local = profiles.state(self.home)
+        local['custom'] = [profiles.custom('mate', 'Mate', '.codex/skills')]
+        (self.home / '.skill-pilot/agents.json').write_text(json.dumps(local))
+        plan = agents.preview_join(['mate'], self.home)
+        agents.join(plan['agents'], plan['plan_id'], home=self.home)
+        managed = [p['id'] for p in profiles.managed(self.home)]
+        operations.apply_assign([{'skill': 'other', 'agent': a, 'enabled': False} for a in managed
+                                 if a in operations.load(self.home)[1]['skills']['other']['assigned_agents']],
+                                confirmed=True, home=self.home)
+        unrelated = (self.home / 'elsewhere/SKILL.md').as_posix()
+        (self.home / '.codex/config.toml').write_text(f'[skills]\nconfig = [{{path="{unrelated}",enabled=false}}]\n')
+        rows = {row['name']: row for row in operations.table(self.home)['skills']}
+        self.assertEqual(rows['other']['user_disabled'], [])
+
     def test_legacy_custom_profile_fields_are_ignored_without_rewriting(self):
         local = profiles.state(self.home)
         custom = profiles.custom('legacy', 'Legacy', '.legacy/skills')

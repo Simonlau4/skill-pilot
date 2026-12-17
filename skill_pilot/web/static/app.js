@@ -737,6 +737,8 @@ const WRITE_LOCK_SELECTORS = [
   '#team-form input', '#team-save', '#store-publish', '#store-update-all', '#store-list [data-store-republish]', '#store-list [data-store-unlist]',
   '#store-shelves [data-store-publish]', '#store-publish-dialog input', '#store-publish-dialog button:not(.hint)',
   '#skills-list button[data-skill]', '#skills-list button[data-update-up]', '#action-bar button', '#skills-refresh',
+  '#skills-assign-to', '#skills-stage-selected', '#skills-select-all', '#skills-select-like', '#skills-selection-clear',
+  '#assign-to-ok',
   '#install-url', '#install-rail button:not(.hint)',
   '#cleanup-rows input[data-cleanup]', '#cleanup-select-all', '#cleanup-filters select', '#cleanup-clear-filters', '#cleanup-tabs button',
   '#updates-check', '#updates-all',
@@ -3055,8 +3057,9 @@ function batchSplit(names, agentId) {
 const batchAdds = (names, agentId) => batchSplit(names, agentId).adds;
 
 /* 撤下只算当前 Agent 在用、且没在处理中的；按钮上的数和真正处理的是同一批。 */
+// 只算已经启用的：只在草稿里待启用的不算，否则「撤下 N 个」其实是在取消看不到的草稿。
 const batchRemovals = agentId => [...state.skillSelected].filter(name => batchSelectable(name)
-  && assignedAfter(name, agentId) && !assignmentJobAt(name, agentId));
+  && assignedNow(name, agentId) && assignedAfter(name, agentId) && !assignmentJobAt(name, agentId));
 
 /* 「参照其他 Agent 选」：那个 Agent 有、当前 Agent 还没有且能加的。 */
 function likeCandidates(fromId, toId) {
@@ -3370,7 +3373,7 @@ function renderSkillsActionBar() {
   const note = problem ? problem
     : checking ? '正在核对…'
     : blocked.size ? (rest
-      ? `有 ${blocked.size} 处走不通，原因已在下方标出；放弃这几处后即可应用其余 ${rest} 处。`
+      ? `有 ${blocked.size} 处走不通，原因已在下方标出；放弃这几处后会重新核对其余 ${rest} 处。`
       : `有 ${blocked.size} 处走不通，原因已在下方标出；放弃这几处即可。`)
     : changeSummary(changes) + (removing ? '（撤下的技能保留在本地，随时可恢复）' : '');
   showActionBar({
@@ -12045,7 +12048,7 @@ function renderCleanupActionBar() {
   } else if (!restorable.length) {
     note = '尚未启用过的技能请到技能页启用。';
   } else if (restorable.length < names.length) {
-    note = `其中 ${restorable.length} 个可恢复；尚未启用过的技能请到技能页启用。`;
+    note = `已选里共 ${restorable.length} 个可恢复；尚未启用过的技能请到技能页启用。`;
   } else {
     note = '恢复后按撤下前的分配重新启用。';
   }
@@ -12053,9 +12056,10 @@ function renderCleanupActionBar() {
   const collapsed = names.length > 6;
   const hidden = cleanupHidden(names);
   const shownCount = names.length - hidden.length;
-  // 未启用栏的「恢复」只作用于撤下过的，所以只能说删除会包括它们。
+  // 未启用栏：删除包括全部隐藏的；恢复只包括其中撤下过的，按真实数字分开说。
+  const hiddenRestorable = hidden.filter(name => restorable.includes(name)).length;
   if (hidden.length) note = (state.cleanupTab === 'on' ? `下面的操作也会包括这 ${hidden.length} 个。`
-    : `删除会包括这 ${hidden.length} 个。`) + note;
+    : `删除会包括这 ${hidden.length} 个${hiddenRestorable ? `，恢复会包括其中 ${hiddenRestorable} 个` : ''}。`) + note;
   const keep = hidden.length && shownCount
     ? [{label: `只留当前列表的 ${shownCount} 个`, kind: 'btn btn-quiet', disabled: locked, action: () => keepVisibleCleanup()}] : [];
   showActionBar({

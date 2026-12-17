@@ -63,6 +63,34 @@ class ExternalDisableTests(unittest.TestCase):
         self.assertEqual(rows['grill-me']['user_disabled'], [])
         self.assertEqual(self.fingerprint(), before, 'Reading the table must not write back')
 
+    def test_user_disabled_includes_unassigned_cells_disabled_by_path(self):
+        """没分配、但在 Codex 里按路径停用的格子也算「由你停用」，批量启用会跳过它，而不是去解除停用。"""
+        self.assign('grilling', 'codex', False)
+        self.disable({'path': str(self.home / '.codex/skills/grilling/SKILL.md'), 'enabled': False})
+        before = self.fingerprint()
+        rows = {row['name']: row for row in operations.table(self.home)['skills']}
+        self.assertEqual(rows['grilling']['user_disabled'], ['codex'])
+        self.assertIn('由你停用', rows['grilling']['cell_notes']['codex'])
+        self.assertEqual(rows['other']['user_disabled'], [])
+        self.assertEqual(self.fingerprint(), before, 'Reading the table must not write back')
+
+    def test_ordering_also_holds_when_external_review_is_on(self):
+        """界面实际带 review_external：启用依赖方和撤下依赖谁先谁后，核对结果都一样。"""
+        operations.decide_dependencies([{'skill': 'grill-me', 'requires': 'grilling', 'confirmed': True}], home=self.home)
+        self.assign('grill-me', 'codex', False)
+        self.disable({'name': 'grilling', 'enabled': False})
+        self.disable({'name': 'other', 'enabled': False})
+        enable = {'skill': 'grill-me', 'agent': 'codex', 'enabled': True}
+        withdraw = {'skill': 'grilling', 'agent': 'codex', 'enabled': False}
+        results = []
+        for batch in ([enable, withdraw], [withdraw, enable]):
+            review = operations.preview_assign(batch, home=self.home, recheck=True, review_external=True)
+            results.append(([(c['skill'], c['agent']) for c in review['conflicts']],
+                            sorted(review['assignments']['grill-me']), sorted(review['assignments']['grilling'])))
+        self.assertEqual(results[0], results[1])
+        self.assertEqual(results[0][0], [])
+        self.assertIn('codex', results[0][1])
+
     def test_preview_marks_only_the_blocked_change_and_keeps_the_rest(self):
         """一批改动里只有一处走不通时，只把那一处记为冲突，其余照常出计划。"""
         operations.decide_dependencies([{'skill': 'grill-me', 'requires': 'grilling', 'confirmed': True}], home=self.home)

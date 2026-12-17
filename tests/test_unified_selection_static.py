@@ -69,7 +69,14 @@ visible = ['a'];
 ['a', 'c'].forEach(name => context.state.idleSelected.add(name));
 context.renderCleanupActionBar();
 assert.strictEqual(last().text, '已选 2 个技能，其中 1 个不在当前列表');
+assert.ok(last().note.startsWith('删除会包括这 1 个，恢复会包括其中 1 个。'), last().note);
+// 隐藏的那个从没启用过：只说删除会包括它。
+const meta = context.cleanupMeta;
+context.cleanupMeta = skill => ({withdrawn: skill.name !== 'c', previous_agents: []});
+context.renderCleanupActionBar();
 assert.ok(last().note.startsWith('删除会包括这 1 个。'), last().note);
+assert.ok(last().note.includes('已选里共 1 个可恢复'), last().note);
+context.cleanupMeta = meta;
 context.state.cleanupTab = 'on';
 
 // 2. 批量打标签：有勾选用勾选的（只读的不算），没有才用当前列表。
@@ -141,7 +148,7 @@ assert.strictEqual(label('应用更改').disabled, true);
 // 三处里一处走不通：其余 2 处。
 changes = [{skill: 'a', agent: 'codex', enabled: true}, {skill: 'b', agent: 'codex', enabled: true}, {skill: 'c', agent: 'codex', enabled: false}];
 context.renderSkillsActionBar();
-assert.strictEqual(bar.note, '有 1 处走不通，原因已在下方标出；放弃这几处后即可应用其余 2 处。');
+assert.strictEqual(bar.note, '有 1 处走不通，原因已在下方标出；放弃这几处后会重新核对其余 2 处。');
 assert.strictEqual(label('放弃走不通的').disabled, false);
 // 忙碌时放弃按钮也置灰。
 context.writeBusy = {kind: 'job'};
@@ -167,7 +174,43 @@ assert.strictEqual(els['store-publish-message'].textContent, '');
 """
 
 
+DISCARD_SCRIPT = r"""
+const fs = require('fs'), vm = require('vm'), assert = require('assert');
+const source = fs.readFileSync('skill_pilot/web/static/app.js', 'utf8');
+const cut = (from, to) => { const a = source.indexOf(from); const b = source.indexOf(to, a); assert.ok(a >= 0 && b > a, from); return source.slice(a, b); };
+const slice = cut('function discardPending(', 'function setDraft(') + cut('function setDraft(', '\n}\n') + '\n}\n'
+  + cut('function changeAssignments(', '/* 走不通的改动按') + cut('const conflictKeys = ', 'const toggleAssignment = ');
+const log = [];
+const context = {
+  state: {saved: {b: [], d: ['claude']}, draft: {b: ['codex'], d: []}, assignmentIntents: new Map([
+    ['b|codex', {skill: 'b', agent: 'codex', enabled: true}], ['d|claude', {skill: 'd', agent: 'claude', enabled: false}]]),
+    pending: {conflicts: [{skill: 'b', agent: 'codex', message: 'x'}, {skill: 'd', agent: 'claude', message: 'y'}]},
+    autoAdded: new Map(), skillIndex: new Map([['b', {}], ['d', {}]]), table: {write_allowed: true}},
+  clearTimeout() {}, writeBusy: null, assignmentSubmitting: false, previewTimer: null, previewBusy: false, previewProblem: null,
+  submittingAssignmentKeys: new Set(), assignmentJobAt: () => null, revertAutos() {},
+  clone: value => JSON.parse(JSON.stringify(value)),
+  assignedNow: (skill, agent) => (context.state.saved[skill] || []).includes(agent),
+  pendingChanges: () => [...context.state.assignmentIntents.values()],
+  invalidatePreview() {}, schedulePreview() { log.push('preview'); }, renderAssignmentViews() { log.push('render'); },
+};
+vm.createContext(context);
+vm.runInContext(slice + '\nthis.discardConflicts = discardConflicts; const _d = discardPending; discardPending = () => { this.discarded = (this.discarded || 0) + 1; _d(); };', context);
+// 两组都放弃后没有剩余改动：走到真实的 discardPending，草稿回到保存的状态，不留意图。
+context.discardConflicts();
+assert.strictEqual(context.state.assignmentIntents.size, 0);
+assert.deepStrictEqual(JSON.parse(JSON.stringify(context.state.draft)), {b: [], d: ['claude']});
+assert.strictEqual(context.state.pending, null);
+assert.strictEqual(context.discarded, 1);
+// 第一组放弃后还剩改动：走重新核对；最后一组放弃完才清空。
+assert.strictEqual(log.filter(item => item === 'preview').length, 1);
+"""
+
+
 class UnifiedSelectionStaticTests(unittest.TestCase):
+    def test_discard_conflicts_through_real_change_path(self):
+        result = subprocess.run(['node', '-e', DISCARD_SCRIPT], cwd=STATIC.parents[2], capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+
     def test_conflict_counts_and_publish_hidden_count(self):
         result = subprocess.run(['node', '-e', BAR_SCRIPT], cwd=STATIC.parents[2], capture_output=True, text=True)
         self.assertEqual(result.returncode, 0, result.stderr)
@@ -183,6 +226,14 @@ class UnifiedSelectionStaticTests(unittest.TestCase):
         self.assertIn("cleanupHiddenLine(hidden, '删除')", source)
         self.assertIn("cleanupHiddenLine(cleanupHidden(skills), '恢复')", source)
         self.assertIn('仍会一起推荐', source)
+        # 批量选择相关的按钮在保存期间立刻变灰，不用等页面重画。
+        locks = source[source.index('const WRITE_LOCK_SELECTORS = ['):source.index('];', source.index('const WRITE_LOCK_SELECTORS = ['))]
+        for selector in ('#skills-assign-to', '#skills-stage-selected', '#skills-select-all', '#skills-select-like',
+                         '#skills-selection-clear', '#assign-to-ok'):
+            self.assertIn(f"'{selector}'", locks)
+        # 「取消」不锁：保存期间也能关掉「启用到…」窗口。
+        self.assertNotIn('#assign-to-dialog button', locks)
+        self.assertNotIn('#assign-to-cancel', locks)
 
 
 if __name__ == '__main__':

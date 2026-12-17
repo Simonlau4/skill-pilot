@@ -124,7 +124,7 @@ def external_disable_rules(registry, home):
     return result
 
 
-def externally_disabled(name, skill, agent, home, rules, planned=False, *, catalog=None):
+def externally_disabled(name, skill, agent, home, rules, planned=False, *, catalog=None, managed=None):
     from .scan import is_disabled
     if agent not in rules:
         return False
@@ -138,7 +138,7 @@ def externally_disabled(name, skill, agent, home, rules, planned=False, *, catal
     profile = (catalog if catalog is not None else profiles.by_id(home))[agent]
     entries = list(skill.get('entries', []))
     if planned:
-        entries += assignment_entries(name, sorted(set(skill['assigned_agents']) | {agent}), home)
+        entries += assignment_entries(name, sorted(set(skill['assigned_agents']) | {agent}), home, managed)
     paths = [Path(home) / '.skill-pilot/store' / name]
     paths += [Path(home) / e for e in entries if profiles.reads(profile, e)]
     return any(is_disabled({'name': name, 'path': str(path)}, agent_rules) for path in paths)
