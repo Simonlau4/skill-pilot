@@ -185,6 +185,11 @@ assert.deepStrictEqual(JSON.parse(JSON.stringify(staged)), [
 ]);
 assert.strictEqual(sel.size, 0);
 
+// 11b. 装好后直接传入的一批：确认后只去掉这一批，用户另外勾着的保留。
+reset(); sel.add('a'); sel.add('c');
+assert.strictEqual(api.stageBatchAssignments(['a'], ['agy']), 1);
+assert.deepStrictEqual([...sel], ['c']);
+
 // 12. 「已启用」页签不预勾任何 Agent。
 reset(); sel.add('c'); context.state.tab = 'on';
 api.openAssignTo();

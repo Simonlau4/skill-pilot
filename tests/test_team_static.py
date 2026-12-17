@@ -6,6 +6,14 @@ import unittest
 from tests.test_nav_static import STATIC, extract_function
 
 
+def goto_helpers(source):
+    """「去启用」按钮写入、读回技能名的小工具，以及技能包里已装技能的名单。"""
+    start = source.index('const gotoNamesAttr = ')
+    helpers = source[start:source.index('/* 装上一个就打开它', start)]
+    start = source.index('const storePackInstalledNames = ')
+    return helpers + source[start:source.index('function storePackGoHtml(', start)]
+
+
 def line(source, prefix):
     return re.search(re.escape(prefix) + r'[^\n]+', source).group(0)
 
@@ -683,6 +691,7 @@ if (!storeCardHtml(card(1200)).includes('1,200 人已安装')) fail('人数要�
             extract_function(source, 'const STORE_STATUS = {') + ';',
             extract_function(source, 'function storeStatusTag('),
             extract_function(source, 'function githubQueueNote('),
+            goto_helpers(source),
             extract_function(source, 'function githubQueueAction('),
             extract_function(source, 'function storeQueueRowHtml('),
         ]
@@ -853,6 +862,7 @@ if (!child.includes('is-pack-child') || child.includes('属于「')) fail('展�
             extract_function(source, 'function storeQueueRowHtml('),
             extract_function(source, 'function storeQueueGroups('),
             extract_function(source, 'function storeQueuePackStatus('),
+            goto_helpers(source),
             extract_function(source, 'function storeQueuePackHtml('),
         ]
         script = '\n'.join(parts) + r"""
@@ -872,9 +882,12 @@ if (!waiting.includes('正在安装 0/2')) fail('有人开始装时应写正在�
 if (!waiting.includes('&lt;b&gt;写作包') || waiting.includes('<b>写作包')) fail('包名没有转成纯文字：' + waiting);
 if (!waiting.includes('data-store-queue-pack="pack:p:1"') || !waiting.includes('aria-expanded="false"')) fail('包组头要有展开按钮：' + waiting);
 if (!waiting.includes('href="#sp-stack"')) fail('包组头要用叠起来的图标：' + waiting);
-group = {pack: 'pack:p:1', pack_title: '写作包', items: [{key: 'a', status: 'done'}, {key: 'b', status: 'done'}]};
+group = {pack: 'pack:p:1', pack_title: '写作包', items: [{key: 'a', name: 'acme-a', status: 'done'},
+  {key: 'b', name: 'acme-b', status: 'done', installed: ['acme-b', 'acme-b2']}]};
 const done = storeQueuePackHtml(group);
 if (!done.includes('安装完成 2/2') || !done.includes('去启用这 2 个')) fail('全完成应写安装完成 N/N 和去启用：' + done);
+// 只带包里的技能，和按钮上的数字一致；包外自动装上的依赖启用时会自动带上。
+if (!done.includes('data-store-goto-names="[&quot;acme-a&quot;,&quot;acme-b&quot;]"')) fail('去启用要带上这包装好的技能名：' + done);
 const failed = {pack: 'pack:p:1', pack_title: '写作包', items: [{key: 'a', status: 'failed', message: '<img>'}]};
 if (!storeQueuePackHtml(failed).includes('1 个没装上')) fail('有失败应写几个没装上');
 queueExpanded.add('pack:p:1');
@@ -1085,6 +1098,7 @@ setTimeout(() => {
             extract_function(source, 'function storeSummary('),
             extract_function(source, 'function packSkillStateHtml('),
             extract_function(source, 'function packSkillRowHtml('),
+            goto_helpers(source),
             extract_function(source, 'function storePackGoHtml('),
             extract_function(source, 'function storePackGetHtml('),
         ]
@@ -1105,12 +1119,16 @@ const pack = {key: 'pack:p:1', title: '写作包', mine: false, cards: ['a', 'b'
   local: {total: 4, installed: 3, installable: 1, blocked: 0}};
 const partial = storePackGetHtml(pack);
 if (!partial.includes('去启用已装的 3 个')) fail('只装了一部分时应能去启用已装的技能：' + partial);
+// 已装、有新版的算进去，还没装的不算。
+const installedNames = 'data-store-goto-names="[&quot;acme-a&quot;,&quot;acme-b&quot;,&quot;acme-c&quot;]"';
+if (!partial.includes(installedNames)) fail('去启用已装的要带上已装技能的名字：' + partial);
 if (!partial.includes('安装 1 个技能')) fail('还有可装技能时主按钮仍是安装 N 个：' + partial);
 storeGet = {packSelected: new Set()};
 const fullPack = {...pack, local: {total: 4, installed: 4, installable: 0, blocked: 0},
   cards: ['a', 'b', 'c', 'd']};
 const full = storePackGetHtml({...fullPack, cards: ['a', 'b', 'c', 'd']});
 if (!full.includes('去启用这 4 个')) fail('全部已装时主按钮应保持不变：' + full);
+if (!full.includes('data-store-goto-names=')) fail('去启用这 N 个要带上技能名：' + full);
 if (full.includes('安装 4 个技能')) fail('全部已装时不该再出现安装按钮：' + full);
 """
         result = subprocess.run(['node', '-e', script], capture_output=True, text=True)
@@ -1135,6 +1153,7 @@ if (full.includes('安装 4 个技能')) fail('全部已装时不该再出现安
             extract_function(source, 'function packSkillRowHtml('),
             extract_function(source, 'function packCanSelect('),
             extract_function(source, 'function storePackIntroHtml('),
+            goto_helpers(source),
             extract_function(source, 'function storePackGoHtml('),
             extract_function(source, 'function storePackGetHtml('),
         ]
