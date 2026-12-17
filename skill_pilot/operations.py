@@ -196,9 +196,22 @@ def table(home=None):
         active = effective_assignments(registry, home, rules, catalog=catalog)
         # 用户在 Agent 自己的设置里停用的格子：批量启用时跳过，不替用户解除。
         user_disabled = {}
+        path_agents = [agent for agent in agents if agent in rules and rules[agent]['paths']]
+        placement = profiles.managed(home) if path_agents else None
+
+        def disabled_by_path(name, skill, agent):
+            # 还没分配的格子也可能被按路径停用：按「分配后会落在哪」核对，免得批量启用时又要解除停用。
+            # 和别的 Agent 共用目录、放不下的格子本来就启用不了（预览时会说明原因），这里当作没停用。
+            try:
+                return externally_disabled(name, skill, agent, home, rules, planned=True, catalog=catalog, managed=placement)
+            except ValueError:
+                return False
+
         for name, skill in registry['skills'].items():
             off = set(skill['assigned_agents']) - set(active[name])
             off |= {agent for agent in agents if agent in rules and name in rules[agent]['names']}
+            off |= {agent for agent in path_agents if agent not in off and agent not in skill['assigned_agents']
+                    and disabled_by_path(name, skill, agent)}
             user_disabled[name] = sorted(off)
             for agent in off:
                 cells[name][agent] = catalog[agent]['name'] + ' 中已由你停用，原设置保持不变'
@@ -233,7 +246,7 @@ def table(home=None):
         from .external import rows as external_rows
         for row in external_rows(home, registry, agents, actual, scanned_roots=scanned_roots):
             label = display.get(row['name'], blank)
-            rows.append({**row, 'title': label['title'], 'summary': label['summary'],
+            rows.append({'user_disabled': [], **row, 'title': label['title'], 'summary': label['summary'],
                          'description_zh': label['description'], 'tags': user_tags.get(row['name'], [])})
         external = external_skills(home, agents, registry, actual=actual, scanned_roots=scanned_roots)
         row_names = {s['name'] for s in rows}
@@ -545,7 +558,7 @@ def _recheck_assignment_body(changes, home, registry, agents, cancelled, review_
         # 一处走不通时逐项核对，只把真正走不通的那几处记为冲突，其余照常出计划，
         # 免得一批 24 处改动全部挂上同一句冲突、用户得自己找是哪一处。
         # 撤下的先核对：同一 Agent 显式撤下依赖时，启用依赖它的技能本来就该算通的，
-        # 不能因为排在撤下之前就被误判。每轮都看用户是否又改了，最后一次成功的计划直接沿用。
+        # 不能因为排在撤下之前就被误判。每轮先看这次核对是否已被更新的选择取代（不重新读盘），最后一次成功的计划直接沿用。
         accepted, plan = [], None
         for change in [c for c in valid if not c['enabled']] + [c for c in valid if c['enabled']]:
             _stop_if_superseded(cancelled)
