@@ -3155,9 +3155,11 @@ function updateAssignToOk(names) {
   $('assign-to-summary').textContent = `已选 ${names.length} 个技能，选择要启用到哪些 Agent。`;
 }
 
-function openAssignTo() {
+/* 默认针对已选的技能；装好后跳过来时直接传入刚装的这几个，不动用户原有的勾选。 */
+function openAssignTo(given = null) {
   if (skillSelectionLocked()) return;
-  const names = [...state.skillSelected].filter(batchSelectable);
+  // 只有传进来的确实是名单才用它（按钮点击会传入事件对象），否则按已选的技能。
+  const names = (Array.isArray(given) ? given : [...state.skillSelected]).filter(batchSelectable);
   if (!names.length) return;
   const dialog = $('assign-to-dialog');
   renderAssignTo(names);
@@ -3184,7 +3186,8 @@ function stageBatchAssignments(names, agentIds) {
     if (adds.length && changeAssignments(adds, agentId, true)) staged += adds.length;
   }
   if (staged) {
-    state.skillSelected.clear();
+    // 只去掉这一批，用户另外勾着的保留。
+    for (const name of names) state.skillSelected.delete(name);
     renderSkillSelection(currentAgent());
   }
   return staged;
@@ -3756,7 +3759,7 @@ $('skills-select-like').addEventListener('change', event => {
   renderSkillSelection(agent);
 });
 
-$('skills-assign-to').addEventListener('click', openAssignTo);
+$('skills-assign-to').addEventListener('click', () => openAssignTo());
 
 $('skills-stage-selected').addEventListener('click', () => {
   const agent = currentAgent();
@@ -5035,12 +5038,23 @@ function githubQueueNote(item) {
   return parts.length ? `<small class="item-note" title="${escape(item.message || '')}">${parts.join('，')}</small>` : '';
 }
 
+/* 「去启用」按钮带上刚装好的技能名：到技能页后直接放进「启用到…」窗口，不动原有勾选。 */
+const gotoNamesAttr = names => names?.length ? ` data-store-goto-names="${escape(JSON.stringify([...new Set(names)]))}"` : '';
+const gotoNames = button => {
+  try {
+    const names = JSON.parse(button.dataset.storeGotoNames || '[]');
+    return Array.isArray(names) ? names.filter(name => typeof name === 'string') : [];
+  } catch {
+    return [];
+  }
+};
+
 /* 装上一个就打开它；装上多个时按这批的标签到技能页去启用。 */
 function githubQueueAction(item) {
   const names = item.installed?.length ? item.installed : item.reuse || [];
   if (names.length === 1) return `<button class="link-btn" type="button" data-store-goto="${escape(names[0])}">前往分配</button>`;
   if (item.tag && item.installed?.length > 1) {
-    return `<button class="link-btn" type="button" data-store-goto-tag="${escape(item.tag)}">去启用这 ${item.installed.length} 个</button>`;
+    return `<button class="link-btn" type="button" data-store-goto-tag="${escape(item.tag)}"${gotoNamesAttr(item.installed)}>去启用这 ${item.installed.length} 个</button>`;
   }
   return '';
 }
@@ -5107,7 +5121,7 @@ function storeQueuePackHtml(group, locked = false) {
   const [tone, label] = storeQueuePackStatus(group);
   const done = group.items.filter(item => item.status === 'done').length;
   const action = done === group.items.length
-    ? `<button class="link-btn" type="button" data-store-goto-tag="${escape(group.pack_title)}">去启用这 ${group.items.length} 个</button>`
+    ? `<button class="link-btn" type="button" data-store-goto-tag="${escape(group.pack_title)}"${gotoNamesAttr(group.items.map(item => item.name).filter(Boolean))}>去启用这 ${group.items.length} 个</button>`
     : '';
   return `<div class="store-pack-queue" data-store-pack-queue="${escape(group.pack)}">
     <div class="store-pack-queue-head">
@@ -7079,7 +7093,7 @@ $('page-team').addEventListener('click', event => {
       expandGithub: gotoView.dataset.githubExpandAll === '1' ? true : null,
     });
   } else if (goto) gotoStoreSkill(goto);
-  else if (gotoTags) gotoStoreTag(gotoTags.dataset.storeGotoTag);
+  else if (gotoTags) gotoStoreTag(gotoTags.dataset.storeGotoTag, gotoNames(gotoTags));
   else if (retry) retryStoreQueue(retry.dataset.storeQueueRetry, retry);
   else if (clear) clearStoreQueue(clear);
   else if (open) openStoreDetail(open.dataset.storeOpen, open);
@@ -7106,14 +7120,16 @@ $('page-team').addEventListener('click', event => {
   else if (packEdit) openPackDialog(packEdit.dataset.storePackEdit);
 });
 
-/* 「去启用这 N 个」：到技能页只看这个技能包的标签，清掉搜索和分组免得筛空。 */
-async function gotoStoreTag(tag) {
+/* 「去启用这 N 个」：到技能页只看这个技能包的标签，清掉搜索和分组免得筛空；
+   带了技能名时，直接把这几个放进「启用到…」窗口，不动原有勾选，不用重新找、重新勾。 */
+async function gotoStoreTag(tag, names = []) {
   closeDetail();
   showPage('skills');
   $('skills-search').value = '';
   state.chip = '';
   let hasTag = state.table?.skills.some(skill => (skill.tags || []).includes(tag));
-  if (!hasTag) {
+  // 刚装好的技能可能还没进当前技能表，缺哪个都先补读一次。
+  if (!hasTag || names.some(name => !state.skillIndex.get(name))) {
     try {
       await refreshTable();
     } catch (error) {
@@ -7134,6 +7150,19 @@ async function gotoStoreTag(tag) {
     state.tab = 'off';
   }
   renderSkillTable();
+  pickInstalledForAssign(names);
+}
+
+/* 刚装好的几个直接进「启用到…」窗口；用户原来勾着的技能不动。
+   读表期间用户可能已经离开技能页或打开了别的窗口，这时不再弹出。 */
+function pickInstalledForAssign(names) {
+  const ready = names.filter(name => state.skillIndex.get(name) && batchSelectable(name));
+  if (!ready.length || state.page !== 'skills' || !currentAgent() || $('assign-to-dialog').open) return;
+  if (skillSelectionLocked()) {
+    toast({text: '正在处理其他改动，完成后可在技能页继续启用。'});
+    return;
+  }
+  openAssignTo(ready);
 }
 
 /* 队列里刚装好的技能可能还没进当前技能表：先补读一次，再打开它的详情。 */
@@ -7803,8 +7832,11 @@ function renderStorePackDetail(pack, fresh = false) {
   body.scrollTop = scroll;
 }
 
+const storePackInstalledNames = pack => storePackCards(pack)
+  .filter(card => ['installed', 'update'].includes(card.local?.status)).map(card => card.name);
+
 function storePackGoHtml(pack, count = (pack.local?.total || 0)) {
-  return `<button class="btn btn-primary" type="button" data-store-goto-tag="${escape(pack.title)}">去启用这 ${number(count)} 个</button>`;
+  return `<button class="btn btn-primary" type="button" data-store-goto-tag="${escape(pack.title)}"${gotoNamesAttr(storePackInstalledNames(pack))}>去启用这 ${number(count)} 个</button>`;
 }
 
 function storePackGetHtml(pack) {
@@ -7842,7 +7874,7 @@ function storePackGetHtml(pack) {
   const allInstalled = (pack.local?.installed || 0) >= total;
   const installedCount = cards.filter(card => ['installed', 'update'].includes(card.local?.status)).length;
   const enableInstalled = installedCount
-    ? `<button class="btn btn-quiet" type="button" data-store-goto-tag="${escape(pack.title)}">去启用已装的 ${number(installedCount)} 个</button>`
+    ? `<button class="btn btn-quiet" type="button" data-store-goto-tag="${escape(pack.title)}"${gotoNamesAttr(storePackInstalledNames(pack))}>去启用已装的 ${number(installedCount)} 个</button>`
     : '';
   const rows = cards.map(card => packSkillRowHtml(card, storeQueueItem(card.key), locked.get(card.name) || 0, selected.has(card.key))).join('');
   if (active) {
@@ -8232,7 +8264,8 @@ $('detail-body').addEventListener('click', event => {
     const key = button.dataset.storeOpen;
     if (key !== state.storeDetail) openStoreDetail(key);
   } else if (target.closest('[data-store-goto-tag]')) {
-    gotoStoreTag(target.closest('[data-store-goto-tag]').dataset.storeGotoTag);
+    const button = target.closest('[data-store-goto-tag]');
+    gotoStoreTag(button.dataset.storeGotoTag, gotoNames(button));
   } else if (target.closest('[data-doc-edit]')) {
     if (docDetail?.data) openDocDialog(docDetail.data);
   } else if (target.closest('[data-doc-delete]')) {
