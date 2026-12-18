@@ -315,7 +315,8 @@ class DeleteTests(DeleteFixture):
             return {'skills': [{**row, 'title': '示例名称', 'summary': '说明', 'description': '说明', 'group': '整理'}
                                for row in body['skills']]}
         progress = {'running': True}
-        with patch.object(labels, 'completion', side_effect=complete):
+        # 本机装没装 Claude Code / Codex 会改变每批的个数，这里固定成没有。
+        with patch.object(labels, 'completion', side_effect=complete), patch.object(labels, 'local_agent', return_value=None):
             labels.run(self.home, 'missing', progress)
         self.assertEqual(progress['error'], '')
         self.assertEqual((progress['done'], progress['total']), (6, 6))

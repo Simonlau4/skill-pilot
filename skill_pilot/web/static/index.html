@@ -500,10 +500,13 @@
           <div class="set-head">
             <div class="set-head-text">
               <h2 id="set-ai-title">AI 整理</h2>
-              <p class="set-lead">配置 AI 服务，自动为技能生成中文名称、简短说明与用途分类；也会在团队页把 GitHub 最近热门整理成中文介绍，会产生少量费用。</p>
+              <p class="set-lead">自动给技能起中文名、写一句话用途、按用途分组。有登录好的 Claude Code 或 Codex 就直接用它，不用另外申请密钥。</p>
             </div>
           </div>
 
+          <p id="llm-engine" class="note-line" role="status"></p>
+          <details id="llm-fold" class="fold fold-inner">
+          <summary id="llm-fold-title">改用其他 AI 服务（选填）</summary>
           <form id="llm-form" class="settings-form">
             <label for="llm-provider">服务商</label>
             <select id="llm-provider" class="input">
@@ -522,7 +525,9 @@
             <p class="row-wrap"><button id="llm-save" class="btn btn-primary">保存并测试连接</button>
               <button id="llm-clear" type="button" class="link-btn" hidden>删除密钥</button></p>
             <p id="llm-message" class="muted" role="status"></p>
+            <p class="note-line">填好 key 后，也会在团队页把 GitHub 最近热门整理成中文介绍，会产生少量费用。</p>
           </form>
+          </details>
 
           <hr class="set-divider">
 

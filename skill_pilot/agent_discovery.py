@@ -17,6 +17,13 @@ def _without_clock(data):
 SKIP = SKIP_DISCOVERY | {'memories', 'plugins', 'builtin', 'skills-marketplace',
                          'connectors', 'connectors-marketplace'}
 
+# A dated or suffixed copy of an agent folder is the user's backup, not a new agent.
+BACKUP_NAME = re.compile(r'(^|[-_. ])(backup|bak|old|copy|备份)([-_. ]?\d|[-_. ]|$)', re.I)
+
+
+def is_backup(relative):
+    return any(BACKUP_NAME.search(part) for part in Path(relative).parts[:-1])
+
 
 def read(home):
     try:
@@ -32,6 +39,9 @@ def read(home):
                 raise ValueError()
         if not isinstance(data.get('checked_at'), str):
             raise ValueError()
+        # Findings saved by an earlier version may still hold a backup folder.
+        data['candidates'] = [item for item in data['candidates']
+                              if item.get('profile_available') or not any(map(is_backup, item['skill_roots']))]
         return data
     except (OSError, ValueError, KeyError, TypeError):
         return {'schema_version': 1, 'checked_at': '', 'candidates': []}
@@ -56,7 +66,7 @@ def find(home, full=False, previous=()):
         identifier = re.sub(r'[^a-z0-9_-]', '-', relative.parts[0].lstrip('.').lower())
         if (identifier in known or identifier in found or not re.fullmatch(r'[a-z0-9][a-z0-9_-]*', identifier) or
                 path.name != 'skills' or not relative.parts[0].startswith('.') or
-                any(part in SKIP for part in relative.parts) or
+                any(part in SKIP for part in relative.parts) or is_backup(relative) or
                 len(relative.parts) > 4 or path in roots or
                 any(path.is_relative_to(p) for p in protected) or
                 not path.resolve().is_relative_to(home) or not path.is_dir()):

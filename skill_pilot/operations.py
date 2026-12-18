@@ -264,7 +264,7 @@ def table(home=None):
                 'groups': [{'name': group['name'], 'skills': [n for n in group['skills'] if n in row_names]}
                            for group in groups if any(n in row_names for n in group['skills'])],
                 'labels_pending': sum(labels.needs_work(display.get(row['name'])) for row in rows if not row.get('read_only')),
-                'llm_configured': bool(labels.settings(home).get('api_key'))}
+                'llm_configured': labels.configured(home)}
 
 
 def plugins(home):

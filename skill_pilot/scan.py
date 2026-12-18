@@ -1,5 +1,6 @@
 from .platform_support import is_junction, readlink
 """Read-only discovery. Files are never imported or executed."""
+import errno
 import hashlib
 import json
 import os
@@ -162,6 +163,15 @@ def classify(path, home):
     return "unknown_agent"
 
 
+def refuse_link_loop(path):
+    """Python 3.13+ resolves a link loop without complaint; report it as before."""
+    try:
+        os.stat(path)
+    except OSError as error:
+        if error.errno == errno.ELOOP:
+            raise OSError("目录中的链接形成循环") from error
+
+
 def content_digest(directory):
     digest = hashlib.sha256()
     root_path = Path(directory)
@@ -284,6 +294,7 @@ def scan_root(root, recursive=True, digest_cache=None, user_root=True, excluded=
                 real_str = os.path.join(parent_real, path.name)
                 real = Path(real_str)
             if is_link and not os.path.exists(path_str):
+                refuse_link_loop(path_str)
                 if not user_root and path.parent.name != "skills":
                     unresolved.append({"path": path_str, "link_target": readlink(path),
                                        "message": "目录链接已失效，无法确定其中有哪些技能"})
