@@ -668,6 +668,8 @@ input[type="checkbox"]:disabled { cursor: default; }
 .skills-results-head .link-btn { flex: none; font-size: var(--fs-small); line-height: 20px; }
 #skills-result-count, #plugin-result-count { margin-left: auto; flex: none; color: var(--muted); font-size: var(--fs-small); line-height: 20px; }
 .skills-selection { display: flex; flex-wrap: wrap; align-items: center; gap: var(--sp-2) var(--sp-3); margin: 0 var(--sp-3) 6px; font-size: var(--fs-small); }
+/* 长列表往下翻时，全选和批量按钮一直在手边。 */
+#skills-selection { position: sticky; top: 0; z-index: 2; margin: 0 0 6px; padding: 4px var(--sp-3); background: var(--panel-deep); }
 .skills-selection .check-hit { gap: var(--sp-2); padding: 0 var(--sp-2); }
 .skills-selection select.input { width: auto; min-width: 0; max-width: 100%; }
 .assign-to-agents { display: grid; gap: var(--sp-1); }
@@ -917,6 +919,10 @@ input[type="checkbox"]:disabled { cursor: default; }
 .agent-head h2 .swatch { width: 12px; height: 12px; border-radius: 50%; }
 .agent-head p { display: flex; align-items: center; gap: var(--sp-2); flex-wrap: wrap; margin: var(--sp-1) 0 var(--sp-3); color: var(--ink-2); }
 .agent-head .load { max-width: 560px; }
+/* 技能页页头排成一行：名字、状态在左，占用条在右，让列表更早露出来。 */
+#agent-head { display: grid; grid-template-columns: auto minmax(0, 1fr) minmax(240px, 340px); align-items: center; column-gap: var(--sp-4); margin-bottom: var(--sp-3); }
+#agent-head:empty { display: none; }
+#agent-head p { margin: 0; font-size: var(--fs-small); }
 /* 和别的 agent 共用一个技能文件夹：一个小标记，细节在说明图标里。 */
 .agent-share { display: inline-flex; align-items: center; gap: 4px; }
 .agent-share .hint { margin-left: -2px; }
@@ -1510,7 +1516,7 @@ pre {
 #action-note { font-size: var(--fs-small); color: var(--ink-2); }
 .action-buttons { display: flex; gap: var(--sp-2); flex: none; }
 .action-list {
-  max-height: 34vh;
+  max-height: min(220px, 24vh);
   overflow-y: auto;
   overscroll-behavior: contain;
   border-top: 1px solid var(--line);
@@ -1526,6 +1532,17 @@ pre {
 .action-extra summary { cursor: pointer; }
 .action-extra ul { margin-top: var(--sp-1); }
 .action-extra li { padding: 2px 0; overflow-wrap: anywhere; }
+
+/* 用其他 AI 整理的一句话：和按钮排在同一段里，窄了自然换行。 */
+.llm-ask { margin: var(--sp-1) 0 var(--sp-3); color: var(--ink-2); font-size: var(--fs-small); line-height: 1.6; }
+.llm-ask .link-btn { font-size: var(--fs-small); }
+
+/* 托盘打开时页面底部多留一截，最后几行也能翻到托盘上面；有左栏的页面让托盘避开左栏。 */
+.has-action-bar .page { padding-bottom: calc(min(220px, 24vh) + 140px); }
+@media (min-width: 1024px) {
+  body:has(#page-skills:not([hidden])) .action-bar,
+  body:has(#page-plugins:not([hidden])) .action-bar { left: calc(50% + 146px); width: min(900px, calc(100vw - 360px)); }
+}
 
 /* ---------- 程序更新小弹窗 ---------- */
 
@@ -2675,6 +2692,20 @@ p.store-queue-state { margin: var(--sp-2) 0 0; }
   .side-panel-head, .side-panel-body { padding-left: var(--sp-4); padding-right: var(--sp-4); }
   .action-head { flex-wrap: wrap; }
   .toolbar-end { margin-left: 0; }
+  /* 页头分两行：标志和后台任务在上，导航单独一行，可以左右滑。 */
+  .topbar-row { grid-template-columns: minmax(0, 1fr) auto; row-gap: var(--sp-2); }
+  .nav { grid-column: 1 / -1; grid-row: 2; }
+  .nav-item { padding: 6px var(--sp-3); }
+  .topbar-end { grid-column: 2; grid-row: 1; }
+  #agent-head { grid-template-columns: minmax(0, 1fr); row-gap: var(--sp-2); }
+  /* 分组从左栏改成列表上方可以横着滑的一行。 */
+  .skills-browser, .skills-browser.without-filters { grid-template-columns: minmax(0, 1fr); }
+  .filter-slot { position: static; }
+  .filter-rail { width: auto; max-height: none; padding-right: 0; border-right: 0; }
+  .filter-group-list, .filter-tag-list { display: flex; flex: none; gap: var(--sp-1); max-height: none; overflow-x: auto; }
+  .filter-option { width: auto; flex: none; }
+  .skills-results { grid-column: 1; grid-row: auto; }
+  .skill-row { gap: var(--sp-2); padding: 12px var(--sp-3); }
 }
 
 /* ---------- 首页：第一屏的星图、各 agent、两栏提醒 ---------- */
@@ -2841,6 +2872,8 @@ p.store-queue-state { margin: var(--sp-2) 0 0; }
 .home-section-head p { margin: 0; font-size: var(--fs-small); color: var(--muted); }
 
 .home-agents { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(268px, 100%), 1fr)); gap: 14px; }
+/* 宽屏一行放下六个 Agent，不再剩两张掉到第二行。 */
+@media (min-width: 1280px) { .home-agents { grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); } }
 .home-agent {
   position: relative;
   display: flex;

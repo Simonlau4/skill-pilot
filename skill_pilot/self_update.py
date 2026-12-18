@@ -8,6 +8,7 @@ import shutil
 import subprocess
 import sys
 import stat
+import urllib.error
 import urllib.request
 import zipfile
 import tempfile
@@ -214,7 +215,12 @@ def official_metadata(endpoint):
                 raise ValueError()
             return json.loads(response.read(4 * 1024 * 1024))
     except (OSError, ValueError) as error:
-        raise ValueError('没能读取 Skill Pilot 的新版信息，请检查网络后重试。') from error
+        limited = isinstance(error, urllib.error.HTTPError) and error.code in (403, 429)
+        reason = ('GitHub 暂时限制了查询次数，请过一小时左右再检查，当前版本可以照常使用' if limited
+                  else '没能读取 Skill Pilot 的新版信息，请检查网络后重试')
+        failure = ValueError(reason + '。')
+        failure.diagnostic_detail = f'检查新版现场\n失败步骤：读取新版信息\n原因：{reason}'
+        raise failure from error
 
 
 def cache_root(home, project):

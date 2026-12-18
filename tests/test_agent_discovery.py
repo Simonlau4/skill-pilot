@@ -46,6 +46,16 @@ class DiscoveryTests(unittest.TestCase):
         (self.home / '.nested/config/agent/skills/example/SKILL.md').unlink()
         self.assertEqual([p['id'] for p in agent_discovery.find(self.home, previous=findings['candidates'])['candidates']], ['new'])
 
+    def test_backup_folders_are_not_offered_as_agents(self):
+        self.skill('.Codex-backup-20260906-205100/skills')
+        self.skill('.old-claude/skills')
+        self.skill('.golden/skills')
+        findings = agent_discovery.find(self.home, full=True)
+        self.assertEqual([p['id'] for p in findings['candidates']], ['golden'])
+        stale = dict(findings['candidates'][0], id='codex-backup', skill_roots=['.codex-backup/skills'])
+        agent_discovery.save(self.home, {**findings, 'candidates': [*findings['candidates'], stale]})
+        self.assertEqual([p['id'] for p in agent_discovery.read(self.home)['candidates']], ['golden'])
+
     def test_known_roots_shared_skills_and_custom_profiles_stay_authoritative(self):
         self.skill('.agents/skills')
         custom = profiles.custom('cursor', 'My Cursor', '.cursor/skills')

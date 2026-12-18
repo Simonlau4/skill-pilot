@@ -1316,13 +1316,13 @@ function adoptJob(job, {replaces = null, duplicate = false} = {}) {
 }
 
 /* 提交任务：只把被点的按钮置忙，页面其他控件照常可用。 */
-async function submitJob(parameters, {button = null, busyText = '正在提交…', replaces = null, onError = null} = {}) {
+async function submitJob(parameters, {button = null, busyText = '正在提交…', replaces = null, onError = null, quiet = false} = {}) {
   return withBusy(button, busyText, async () => {
     try {
       const result = await api('/api/jobs', {kind: parameters.kind, confirmed: true, ...parameters});
       if (!result?.job) throw new Error('任务没有加入队列，请稍后再试。');
       adoptJob(result.job, {replaces, duplicate: result.duplicate});
-      toast({text: result.duplicate ? '这项已在队列中' : '已加入队列'});
+      if (!quiet) toast({text: result.duplicate ? '这项已在队列中' : '已加入队列'});
       readJobs();
       return result;
     } catch (error) {
@@ -1380,6 +1380,7 @@ function applyJobs(result, {force = false} = {}) {
   }
   const finished = items.filter(job => !jobActive(job)
     && beforeStatus.has(job.id) && JOB_ACTIVE.has(beforeStatus.get(job.id)));
+  if (typeof settleAssignments === 'function') settleAssignments(finished);
   state.jobs = items;
   state.jobsVersion = version;
   state.jobsBlocked = blocked;
@@ -1416,6 +1417,8 @@ async function undoJob(job, button = null, reminderSource = null) {
   const done = await undoOperation(ids, {
     skills: current.skills || [],
     message: current.summary || pastTense(current.message || ''),
+    // 只动过一个开关的，点撤销就直接撤销，不再多问一句。
+    direct: current.kind === 'assignment' && (current.changes || []).length === 1,
     button,
     resolveIds: () => jobActiveOperations(resolveCurrent()).reverse(),
   });
@@ -1583,6 +1586,19 @@ function announcePackBatch(key, jobs) {
 
 /* 任务从等待或处理中变成结束时，在后台刷新受影响的数据，并提示结果。
    不重画整页，用户正在搜索、筛选、输入的内容都不动。 */
+/* 分配做完到重新读完表之间有一秒左右：先按做完的结果更新本地这份，开关不会弹回去又拨过来。 */
+function settleAssignments(finished) {
+  for (const job of finished) {
+    if (job.kind !== 'assignment' || job.status !== 'done') continue;
+    for (const {skill, agent, enabled} of job.changes || []) {
+      if (!state.saved?.[skill] || state.assignmentIntents.has(skill + '|' + agent)) continue;
+      const others = state.saved[skill].filter(id => id !== agent);
+      state.saved[skill] = enabled ? [...others, agent].sort() : others;
+      setDraft(skill, agent, enabled);
+    }
+  }
+}
+
 function finishJobs(finished) {
   const packKeys = new Set();
   for (const job of finished) {
@@ -1620,7 +1636,9 @@ function finishJobs(finished) {
     const reminderSource = {jobId: job.id, job: initialJob, undoneOps: initialUndone};
     if (job.status === 'done') {
       toast({
-        text: pastTense(job.message || '任务已完成'),
+        text: job.kind === 'assignment' && typeof namedMessage === 'function'
+          ? namedMessage(job.message || '任务已完成', [...new Set((job.changes || []).map(change => change.skill))])
+          : pastTense(job.message || '任务已完成'),
         reminder: jobReminderText(initialJob),
         reminderSource,
         undo: initialJob.operations?.length && jobUndoAvailable(initialJob)
@@ -1726,7 +1744,7 @@ async function heartbeat() {
 /* 撤销：先确认，再取最新状态，避免用过期版本号。
    button 是触发这次撤销的那个按钮（提示条上的或操作记录里的），由 runWrite 负责忙碌态。
    返回 false 表示用户取消了。 */
-async function undoOperation(id, {skills = [], message = '', button = null, resolveIds = null} = {}) {
+async function undoOperation(id, {skills = [], message = '', button = null, resolveIds = null, direct = false} = {}) {
   const ids = Array.isArray(id) ? id : [id];
   const resolveLatestIds = () => {
     const knownUndone = rememberUndoneOps();
@@ -1736,7 +1754,7 @@ async function undoOperation(id, {skills = [], message = '', button = null, reso
       opId => opId && !knownUndone.has(opId) && !logsById.get(opId)?.undone
     );
   };
-  const ok = await confirmDialog({
+  const ok = direct || await confirmDialog({
     title: '撤销这次操作',
     lines: [message ? `要撤销的是：${message}` : '会恢复相应的技能内容、分配入口和工具添加的停用设置。'],
     groups: skills.length ? [{label: `这次操作动过 ${skills.length} 个技能`, items: skills.map(name => ({name}))}] : [],
@@ -1932,6 +1950,7 @@ function rememberPlace() {
 }
 
 function showPage(page, teamReady) {
+  if (page !== state.page && typeof justToggled === 'object') justToggled.names.clear();
   state.page = page;
   if (page !== 'team') stopGithubDigestPolling();
   homeVisible = page === 'home';
@@ -2383,11 +2402,24 @@ function currentAgent() {
   return state.agents.find(agent => agent.id === state.agent) || state.agents[0] || null;
 }
 
+/* 在当前这一栏里刚拨过开关的技能。 */
+const justToggled = {view: '', names: new Set()};
+
 const groupOf = name => state.groupIndex.get(name) || '未分组';
 
 /* 搜索：名字、中文名、一句话、说明（含中文翻译）、标签里有就算。query 已转小写。 */
 const matchesQuery = (skill, query) => !query || [skill.name, skill.title, skill.summary, skill.description, skill.description_zh, ...(skill.tags || [])]
-  .some(text => (text || '').toLowerCase().includes(query));
+  .some(text => (text || '').toLowerCase().includes(query)) || matchesLoosely(skill, query);
+
+/* 连着写的词没有原样出现时，再拆开找：「拆视频」能找到「爆款视频拆解」，「做图」能找到「做图与品牌」这一组。
+   只看名字、一句话、标签和分组，不看长说明，免得什么都能搜到。 */
+function matchesLoosely(skill, query) {
+  const parts = query.match(/[\u4e00-\u9fff]|[^\s\u4e00-\u9fff]+/g) || [];
+  if (parts.length < 2) return false;
+  const text = [skill.name, skill.title, skill.summary, ...(skill.tags || []), state.groupIndex?.get(skill.name)]
+    .filter(Boolean).join(' ').toLowerCase();
+  return parts.every(part => text.includes(part));
+}
 const assignedNow = (name, agentId) => (state.saved[name] || []).includes(agentId);
 const assignedAfter = (name, agentId) => (state.draft[name] || []).includes(agentId);
 
@@ -2528,6 +2560,7 @@ function autoAddedBy(skillName, agentId) {
 
 function pendingNote(name, agentId) {
   const because = autoAddedBy(name, agentId);
+  if (typeof quickApplying === 'function' && quickApplying()) return assignedAfter(name, agentId) ? '正在启用…' : '正在撤下…';
   if (!assignedAfter(name, agentId)) return '待应用：即将撤下（保留本地文件）';
   return because ? `待应用：关联依赖，因「${titleOf(because)}」需要已自动勾选` : '待应用：即将启用';
 }
@@ -2552,9 +2585,11 @@ function skillRowHtml(skill, agent) {
   const note = cellNote(skill, agent);
   const locked = Boolean(writeBusy) || !state.table.write_allowed;
   const jobNote = job ? (job.status === 'running' ? '处理中：正在写入' : '排队中：已提交，等待处理') : '';
-  const status = job ? `<span class="row-note is-job">${escape(jobNote)}</span>`
+  // 处理进度占用一句话的位置，行高不变，接着点下一个开关不会点空。
+  const progress = job ? `<span class="row-note is-job">${escape(jobNote)}</span>`
+    : pending && !error ? `<span class="row-note is-pending">${escape(pendingNote(skill.name, agent.id))}</span>` : '';
+  const status = progress ? ''
     : error ? `<span class="row-note is-error">${escape(error)}</span>`
-    : pending ? `<span class="row-note is-pending">${escape(pendingNote(skill.name, agent.id))}</span>`
     : note ? `<span class="row-note">${escape(note)}</span>` : '';
   // 小标记：图标加两三个字，完整的意思在鼠标移上去的提示里；详情里也有同样的信息。
   const needs = skill.requires.length;
@@ -2574,7 +2609,7 @@ function skillRowHtml(skill, agent) {
       aria-label="${escape('选择「' + titleOf(skill.name) + '」')}"></label>` : ''}</span>
     <div class="skill-cell">
       <button class="skill-name" data-open="${escape(skill.name)}"><span class="t">${escape(skill.title || skill.name)}</span>${skill.title ? `<span class="skill-id">${escape(skill.name)}</span>` : ''}${flags}</button>
-      <span class="skill-sub"><span class="skill-sum" title="${escape(sum)}">${escape(sum)}</span>${tags ? `<span class="row-tags">${tags}</span>` : ''}</span>
+      <span class="skill-sub">${progress || `<span class="skill-sum" title="${escape(sum)}">${escape(sum)}</span>`}${tags ? `<span class="row-tags">${tags}</span>` : ''}</span>
       ${status}
       ${skill.plugin_notes?.[agent.id] ? `<span class="row-note">${escape(skill.plugin_notes[agent.id])}</span>` : ''}
     </div>
@@ -3268,8 +3303,12 @@ function renderSkillTable() {
   const matches = skill => matchesQuery(skill, query);
   const pending = skills.filter(skill => !skill.read_only && updateRow(skill.name));
   if (state.chip === UPDATES_CHIP && !pending.length) state.chip = '';   // 都更新完了，回到全部
+  // 刚拨过的技能先留在原处，换栏、换 Agent 或离开这一页后再归位，免得下面的行突然上移。
+  const view = agent.id + '|' + state.tab;
+  if (justToggled.view !== view) { justToggled.view = view; justToggled.names.clear(); }
   const inTab = skills.filter(skill => state.tab === 'external' ? skill.read_only
-    : state.tab === 'on' ? assignedNow(skill.name, agent.id) : !skill.read_only && !assignedNow(skill.name, agent.id)).filter(matches);
+    : (!skill.read_only && justToggled.names.has(skill.name))
+      || (state.tab === 'on' ? assignedNow(skill.name, agent.id) : !skill.read_only && !assignedNow(skill.name, agent.id))).filter(matches);
   const withUpdate = pending.filter(matches);   // 有新版的不分“在用 / 可以加的”
   const scope = state.chip === UPDATES_CHIP ? withUpdate : inTab;
   const hasTag = skill => !state.tag || (skill.tags || []).includes(state.tag);
@@ -3341,8 +3380,21 @@ function pastTense(message) {
   return String(message || '').replace(/将给/g, '给').replace(/将解除/g, '已解除').replace(/加 (\d+) 个/g, '加了 $1 个').replace(/撤下 (\d+) 个/g, '撤下了 $1 个');
 }
 
+/* 操作记录和完成提示直接写出是哪个技能，不用展开才知道。 */
+function namedMessage(message, skills = []) {
+  const text = pastTense(message);
+  const names = (skills || []).map(name => `「${titleOf(name)}」`);
+  if (!names.length || !/加了 \d+ 个|撤下了 \d+ 个/.test(text)) return text;
+  if (names.length === 1) return text.replace(/加了 1 个/g, `启用了${names[0]}`).replace(/撤下了 1 个/g, `撤下了${names[0]}`);
+  return `${text}：${names.slice(0, 3).join('')}${names.length > 3 ? '等' : ''}`;
+}
+
 /* 底部托盘：每一处改动一行，自动带上的写明原因；手动改的每处都能单独“不改这处”。 */
 function renderSkillsActionBar() {
+  if (typeof quickApplying === 'function' && quickApplying() && state.page !== 'cleanup') {
+    if (state.page === 'plugins') renderPlugins();
+    return hideActionBar();
+  }
   if (state.page === 'plugins') renderPlugins();
   // 清理页有勾选时，底部只归清理页：后台任务结束后的分配预览不能把它换成技能页托盘。
   if (state.page === 'cleanup' && cleanupSelection().size) return renderCleanupActionBar();
@@ -3464,6 +3516,7 @@ async function runPreview() {
     }
     previewProblem = null;
     acceptAssignmentPlan(result);
+    scheduleQuickApply(sequence);
   } catch (error) {
     if (sequence !== previewSequence) return;
     // 失败、超时都不撤销用户的选择。
@@ -3573,7 +3626,65 @@ function discardConflicts() {
   for (const {agent, enabled, names} of groups.values()) changeAssignments(names, agent, enabled);
 }
 
-const toggleAssignment = (name, agentId) => changeAssignment(name, agentId, !assignedAfter(name, agentId));
+/* 单独拨开关：核对没有别的影响就直接生效，做完可以从提示条撤销。
+   会牵连依赖、有冲突、要解除停用或有文件引用的，仍留在底部托盘里等用户确认；批量改动也走托盘。 */
+const QUICK_APPLY_MS = 400;
+const quickKeys = new Set();
+let quickTimer = null;
+
+function quickPlanClean(plan) {
+  return Boolean(plan) && !plan.conflicts?.length && !plan.dependency_warnings?.length && !plan.release_warnings?.length
+    && !plan.path_warnings?.length && !plan.auto_added?.length
+    && (plan.changes || []).every(change => state.assignmentIntents.has(change.skill + '|' + change.agent));
+}
+
+function quickApplying() {
+  return quickKeys.size > 0 && state.assignmentIntents.size > 0 && !previewProblem && !jobsBlocked()
+    && [...state.assignmentIntents.keys()].every(key => quickKeys.has(key))
+    && (!state.pending || quickPlanClean(state.pending));
+}
+
+function scheduleQuickApply(sequence) {
+  clearTimeout(quickTimer);
+  if (!quickApplying()) return;
+  quickTimer = setTimeout(() => {
+    if (sequence === previewSequence && !assignmentSubmitting && !writeBusy && quickApplying()) quickApply();
+  }, QUICK_APPLY_MS);
+}
+
+async function quickApply() {
+  const plan = state.pending;
+  const submitted = [...state.assignmentIntents.values()];
+  if (!plan || !submitted.length) return;
+  assignmentSubmitting = true;
+  submittingAssignmentKeys = new Set(submitted.map(change => change.skill + '|' + change.agent));
+  try {
+    const result = await submitJob({
+      kind: 'assignment',
+      changes: submitted,
+      seen: {changes: plan.changes || [], release_warnings: [], dependency_warnings: [], path_warnings: []},
+    }, {quiet: true});
+    quickKeys.clear();
+    if (result && state.page === 'skills') {
+      for (const change of submitted) if (justToggled.view.startsWith(change.agent + '|')) justToggled.names.add(change.skill);
+    }
+    if (result) dropSubmittedAssignment(submitted);
+  } finally {
+    assignmentSubmitting = false;
+    submittingAssignmentKeys = new Set();
+    // 没提交成功时选择还在，改由底部托盘接手。
+    renderAssignmentViews();
+  }
+}
+
+const toggleAssignment = (name, agentId) => {
+  const key = name + '|' + agentId;
+  // 托盘里已经有别的改动时，这一处也放进去，一起应用。
+  const alone = [...state.assignmentIntents.keys()].every(item => quickKeys.has(item));
+  if (!state.assignmentIntents.size) quickKeys.clear();
+  if (alone) quickKeys.add(key);
+  changeAssignment(name, agentId, !assignedAfter(name, agentId));
+};
 const revertChange = (name, agentId) => changeAssignment(name, agentId, assignedNow(name, agentId));
 
 /* 分配确认：按 agent 列出具体技能名。只有撤下才多问一句，加技能直接应用、事后可撤销。 */
@@ -4341,6 +4452,9 @@ let llmSettings = {};
 let extraSourcePaths = [];
 let labelsAutoAttempted = false;
 let labelsRunning = false;
+/* 用 Codex、Antigravity、豆包等其他 AI 时，让它借 Skill Pilot 自带的技能来整理。 */
+const LABELS_ASK = '用 Skill Pilot 帮我整理待处理的技能';
+let llmFoldTouched = false;   // 用户自己开合过就不再替他开合
 let labelsDone = 0;   // 上一次轮询看到的整理进度
 
 function renderLabelCounts() {
@@ -4388,6 +4502,14 @@ async function refreshSettings() {
     $('llm-model').value = llmSettings.model || defaults[1];
     $('llm-key').placeholder = llmSettings.has_key ? `已保存，末尾 ${llmSettings.key_tail}；不改就留空` : '粘贴服务商提供的 API 密钥';
     $('llm-clear').hidden = !llmSettings.has_key;
+    // 本机有 Claude Code / Codex 时直接用它，填 key 的表单收起来，只给想换服务的人用。
+    const agent = settings.local_agent || '';
+    $('llm-engine').innerHTML = llmSettings.has_key
+      ? `${icon('check-circle')}<span>正在用所填的 AI 服务整理${agent ? `；删除密钥后改用本机的 ${escape(agent)}` : ''}</span>`
+      : agent ? `${icon('check-circle')}<span>正在用本机的 ${escape(agent)} 整理，不用填密钥</span>`
+      : `${icon('warning')}<span>没找到 Claude Code 或 Codex。装好并登录其中一个后刷新页面，或在下面填 AI 服务的 key</span>`;
+    $('llm-ask-text').textContent = `用其他 AI（Codex、Antigravity、豆包等）装技能时，它会顺手整理好；已经装好的，可以对它说「${LABELS_ASK}」。它要分到 Skill Pilot 技能。`;
+    if (!llmFoldTouched) $('llm-fold').open = !agent || llmSettings.has_key;
     for (const input of $('llm-form').querySelectorAll('input, select, button')) input.disabled = !state.table?.write_allowed;
     renderLabelCounts();
   } catch (error) {
@@ -8862,6 +8984,15 @@ $('llm-provider').addEventListener('change', () => {
 $('labels-settings').addEventListener('click', () => gotoPlace('settings/ai'));
 
 /* 保存并试一下：连得上就接着整理还没整理完的技能。 */
+$('llm-ask-copy').addEventListener('click', async () => {
+  try {
+    await navigator.clipboard.writeText(LABELS_ASK);
+    toast({text: '已复制，粘贴给你常用的 AI 就行'});
+  } catch {
+    toast({text: '没能复制，请手动选中这句话', tone: 'error'});
+  }
+});
+$('llm-fold').addEventListener('click', event => { if (event.target.closest('summary')) llmFoldTouched = true; });
 $('llm-form').addEventListener('submit', event => {
   event.preventDefault();
   withBusy($('llm-save'), '正在保存并测试…', async () => {
@@ -9004,7 +9135,10 @@ function renderAgents() {
   $('agents-scan').setAttribute('aria-busy', String(Boolean(discovery.running)));
   $('agents-scan').querySelector('span').textContent = discovery.running ? '正在扫描…' : '重新扫描 Agent';
   const checked = discovery.checked_at ? `上次检查：${new Date(discovery.checked_at).toLocaleString('zh-CN')}` : '';
-  $('agents-scan-status').textContent = discovery.error || [discovery.message, checked].filter(Boolean).join(' · ')
+  // 下面还列着可以接入的，就说还有几个，不说「没有更多」。
+  const joinable = (view?.suggested || []).length;
+  const found = discovery.message === '没有更多新的 agent' && joinable ? `有 ${joinable} 个 Agent 可以接入` : discovery.message;
+  $('agents-scan-status').textContent = discovery.error || [found, checked].filter(Boolean).join(' · ')
     || '打开看板时自动检查新安装的 Agent，也可手动重新扫描。';
   if (discovery.error) appendFeedback($('agents-scan-status'), discovery.error_id);
   const managed = view?.managed || [];
@@ -12300,7 +12434,7 @@ function renderLog() {
   $('log-list').innerHTML = state.logs.slice(0, 10).map(record => `<li class="${record.undone ? 'is-undone' : ''}">
     <span class="log-time">${escape(new Date(record.time).toLocaleString('zh-CN'))}</span>
     <div class="log-body">
-      <p>${escape(pastTense(record.message))}</p>
+      <p>${escape(namedMessage(record.message, record.skills))}</p>
       ${record.undone ? `<p class="item-note"><span class="tag tag-quiet">${icon('undo')}已撤销</span></p>` : record.undo_of ? `<p class="item-note"><span class="tag tag-quiet">${icon('undo')}这是一次撤销</span></p>` : ''}
       ${(record.skills || []).length ? `<details class="fold fold-inner"><summary>涉及 ${record.skills.length} 个技能</summary>
         <p class="item-note">${record.skills.map(name => escape(titleOf(name))).join('、')}</p></details>` : ''}
@@ -12885,7 +13019,7 @@ function homeTodos(input) {
       tone: 'calm',
       title: '未配置 AI 整理服务',
       text: pending > 0
-        ? `尚有 ${homeNumber(pending)} 个技能缺少中文名称或说明。配置 AI 服务后将自动整理。`
+        ? `尚有 ${homeNumber(pending)} 个技能缺少中文名称或说明。可以对你常用的 AI 说「用 Skill Pilot 帮我整理待处理的技能」，或配置 AI 服务自动整理。`
         : '配置 AI 服务后，将自动为新技能生成中文名称、说明与用途分组。',
       label: '前往配置',
       target: 'settings/ai',
@@ -13061,7 +13195,7 @@ function renderHomeLog() {
   const rows = (state.logs || []).slice(0, 4);
   $('home-log').innerHTML = rows.map(record => `<li>
     <time>${escape(homeLogTime(record.time))}</time>
-    <span class="${record.undone ? 'is-undone' : ''}">${escape(pastTense(record.message))}${record.undone ? '（已撤销）' : ''}</span>
+    <span class="${record.undone ? 'is-undone' : ''}">${escape(namedMessage(record.message, record.skills))}${record.undone ? '（已撤销）' : ''}</span>
   </li>`).join('') || '<li class="home-log-empty">暂无操作记录</li>';
 }
 

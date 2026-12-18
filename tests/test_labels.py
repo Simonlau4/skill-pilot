@@ -62,6 +62,10 @@ class FakeHandler(BaseHTTPRequestHandler):
 
 
 def fixture(case, count=3, description='材料' * 500):
+    # 这里只测填了 key 的 AI 服务；本机有没有装 Claude Code / Codex 不能影响结果。
+    pinned = patch.object(labels, 'local_agent', return_value=None)
+    pinned.start()
+    case.addCleanup(pinned.stop)
     temporary = tempfile.TemporaryDirectory(prefix='skill-pilot-labels-')
     case.addCleanup(temporary.cleanup)
     set_up_home(case, temporary.name)

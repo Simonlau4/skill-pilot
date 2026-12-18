@@ -2663,8 +2663,8 @@ class Handler(BaseHTTPRequestHandler):
                     with self.server.labels_lock:
                         if self.server.labels_progress['running']:
                             raise ValueError('正在给技能起中文名，请等这次完成。')
-                        if not labels.settings(self.server.home).get('api_key'):
-                            raise ValueError('请先到设置里填好 AI 服务的 key。')
+                        if not labels.configured(self.server.home):
+                            raise ValueError(labels.NO_ENGINE)
                         self.server.labels_progress.update(running=True, done=0, total=0, message='正在准备技能名单…', error='')
                         def run_labels():
                             try:
