@@ -1533,6 +1533,10 @@ pre {
 .action-extra ul { margin-top: var(--sp-1); }
 .action-extra li { padding: 2px 0; overflow-wrap: anywhere; }
 
+/* 用其他 AI 整理的一句话：和按钮排在同一段里，窄了自然换行。 */
+.llm-ask { margin: var(--sp-1) 0 var(--sp-3); color: var(--ink-2); font-size: var(--fs-small); line-height: 1.6; }
+.llm-ask .link-btn { font-size: var(--fs-small); }
+
 /* 托盘打开时页面底部多留一截，最后几行也能翻到托盘上面；有左栏的页面让托盘避开左栏。 */
 .has-action-bar .page { padding-bottom: calc(min(220px, 24vh) + 140px); }
 @media (min-width: 1024px) {

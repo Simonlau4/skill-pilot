@@ -4452,6 +4452,8 @@ let llmSettings = {};
 let extraSourcePaths = [];
 let labelsAutoAttempted = false;
 let labelsRunning = false;
+/* 用 Codex、Antigravity、豆包等其他 AI 时，让它借 Skill Pilot 自带的技能来整理。 */
+const LABELS_ASK = '用 Skill Pilot 帮我整理待处理的技能';
 let llmFoldTouched = false;   // 用户自己开合过就不再替他开合
 let labelsDone = 0;   // 上一次轮询看到的整理进度
 
@@ -4506,6 +4508,7 @@ async function refreshSettings() {
       ? `${icon('check-circle')}<span>正在用所填的 AI 服务整理${agent ? `；删除密钥后改用本机的 ${escape(agent)}` : ''}</span>`
       : agent ? `${icon('check-circle')}<span>正在用本机的 ${escape(agent)} 整理，不用填密钥</span>`
       : `${icon('warning')}<span>没找到 Claude Code 或 Codex。装好并登录其中一个后刷新页面，或在下面填 AI 服务的 key</span>`;
+    $('llm-ask-text').textContent = `用其他 AI（Codex、Antigravity、豆包等）装技能时，它会顺手整理好；已经装好的，可以对它说「${LABELS_ASK}」。它要分到 Skill Pilot 技能。`;
     if (!llmFoldTouched) $('llm-fold').open = !agent || llmSettings.has_key;
     for (const input of $('llm-form').querySelectorAll('input, select, button')) input.disabled = !state.table?.write_allowed;
     renderLabelCounts();
@@ -8981,6 +8984,14 @@ $('llm-provider').addEventListener('change', () => {
 $('labels-settings').addEventListener('click', () => gotoPlace('settings/ai'));
 
 /* 保存并试一下：连得上就接着整理还没整理完的技能。 */
+$('llm-ask-copy').addEventListener('click', async () => {
+  try {
+    await navigator.clipboard.writeText(LABELS_ASK);
+    toast({text: '已复制，粘贴给你常用的 AI 就行'});
+  } catch {
+    toast({text: '没能复制，请手动选中这句话', tone: 'error'});
+  }
+});
 $('llm-fold').addEventListener('click', event => { if (event.target.closest('summary')) llmFoldTouched = true; });
 $('llm-form').addEventListener('submit', event => {
   event.preventDefault();
@@ -13008,7 +13019,7 @@ function homeTodos(input) {
       tone: 'calm',
       title: '未配置 AI 整理服务',
       text: pending > 0
-        ? `尚有 ${homeNumber(pending)} 个技能缺少中文名称或说明。配置 AI 服务后将自动整理。`
+        ? `尚有 ${homeNumber(pending)} 个技能缺少中文名称或说明。可以对你常用的 AI 说「用 Skill Pilot 帮我整理待处理的技能」，或配置 AI 服务自动整理。`
         : '配置 AI 服务后，将自动为新技能生成中文名称、说明与用途分组。',
       label: '前往配置',
       target: 'settings/ai',

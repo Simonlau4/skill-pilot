@@ -1,8 +1,10 @@
 from .platform_support import rmtree
 import argparse
+import atexit
 import json
 import os
 import shutil
+import sys
 import tempfile
 from pathlib import Path
 
@@ -12,6 +14,19 @@ from .environment import tool_environment
 from . import operations
 
 SUGGESTION_STATES = {'pending': '待审核', 'accepted': '已接受', 'rejected': '已拒绝', 'withdrawn': '已撤回'}
+
+
+def remind_labels():
+    """装完技能后提醒正在操作的 Agent 顺手整理中文名；任何 AI 都能照做，用户不用另外开口。"""
+    from . import labels
+    try:
+        count = len(labels.pending(target_home())['skills'])
+    except (OSError, ValueError, KeyError, TypeError):
+        return
+    if count:
+        print(f'下一步：有 {count} 个技能还没有中文名和说明。请接着运行 `skill-pilot labels --json`，'
+              '按其中的规则整理后用 `skill-pilot labels --save <文件> --json` 写回；这只改看板里的显示，不用再问用户。',
+              file=sys.stderr)
 
 
 def main():
@@ -92,6 +107,9 @@ def main():
     watching.add_argument('--mode', choices=['all', 'description', 'off'], required=True)
     watching.add_argument('--yes', action='store_true')
     watching.add_argument('--json', action='store_true')
+    labeling = commands.add_parser('labels', help='列出还没有中文名和说明的技能，或写回整理结果')
+    labeling.add_argument('--save', metavar='FILE', help='写回整理好的 JSON 文件（- 表示从标准输入读）')
+    labeling.add_argument('--json', action='store_true')
     extras = commands.add_parser('extra-sources', help='查看或记下主目录里另外放着技能的文件夹')
     extras.add_argument('folder', nargs='?')
     extras.add_argument('--remove', action='store_true', help='不再额外查看这个文件夹')
@@ -234,6 +252,9 @@ def main():
     release.add_argument('--yes', action='store_true')
     release.add_argument('--json', action='store_true')
     args = parser.parse_args()
+    installing = args.command in {'install', 'absorb', 'import-config'} or getattr(args, 'team_command', '') == 'install'
+    if installing and getattr(args, 'yes', False):
+        atexit.register(remind_labels)
     if args.command == 'doctor':
         from .diagnostics import bundle
         result = bundle()
@@ -266,6 +287,22 @@ def main():
             print(json.dumps(result, ensure_ascii=False, indent=2) if args.json else result['message'])
         except (ValueError, OSError, KeyError, TypeError) as error:
             fail(error)
+    if args.command == 'labels':
+        from . import labels
+        home = target_home()
+        def work():
+            if not args.save:
+                found = labels.pending(home)
+                names = '、'.join(s['name'] for s in found['skills'][:10])
+                return {**found, 'message': f"有 {len(found['skills'])} 个技能待整理" + (f"：{names}…" if names else '。')}
+            raw = sys.stdin.read() if args.save == '-' else Path(args.save).read_text()
+            try:
+                value = json.loads(raw)
+            except ValueError:
+                raise ValueError('整理结果不是有效的 JSON。') from None
+            return labels.save_answers(home, value)
+        attempt(work)
+        return
     if args.command == 'extra-sources':
         from .extra_sources import add, ensure, paths, remove
         home = target_home()
