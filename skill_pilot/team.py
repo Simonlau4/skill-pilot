@@ -494,8 +494,9 @@ def _catalog(config):
             if has_installs:
                 result[-1]['installs'] = card['installs']
             seen.add(card['key'])
-        catalog = {'cards': sorted(result, key=lambda c: c['listings'][0]['updated_at'], reverse=True),
-                   'skill_health_supported': data.get('skill_health_supported') is True}
+        catalog = {'cards': sorted(result, key=lambda c: c['listings'][0]['updated_at'], reverse=True)}
+        if 'skill_health_supported' in data:
+            catalog['skill_health_supported'] = data['skill_health_supported'] is True
         if 'suggestions_summary' in data:
             summary = data['suggestions_summary']
             if (not isinstance(summary, dict) or not isinstance(summary.get('incoming_by_skill'), dict) or
