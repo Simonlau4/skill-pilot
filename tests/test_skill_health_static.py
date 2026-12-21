@@ -63,7 +63,7 @@ class SkillHealthStaticTests(unittest.TestCase):
         note_match = re.search(r'<p id="team-note"[\s\S]*?</p>', html)
         self.assertIsNotNone(note_match)
         self.assertIn(
-            '仅汇总已上架团队技能的调用次数、报错次数与本地是否改过版，不上传任何对话内容、文件路径或个人未上架技能',
+            '仅汇总已上架团队技能的调用次数、返工与报错次数及本地改动规模，不上传任何对话内容、文件路径或个人未上架技能',
             note_match.group(0),
         )
 
@@ -193,7 +193,7 @@ const state = {
 const loadingHtml = storeHealthViewHtml();
 assert(loadingHtml.includes('正在读取团队技能健康排行…'));
 assert(loadingHtml.includes('#sp-lock'));
-assert(loadingHtml.includes('不上传任何对话内容、文件路径或个人未上架技能'));
+assert(loadingHtml.includes('仅汇总已上架团队技能的调用次数、返工与报错次数及本地改动规模，不上传任何对话内容、文件路径或个人未上架技能'));
 assert(loadingHtml.includes('同步并刷新'));
 
 // 错误态（转义）
@@ -213,6 +213,8 @@ assert(emptyHtml.includes('近 7 天还没有可统计的团队技能'));
 readOnly = true;
 state.storeHealthDays = 30;
 state.storeHealthSort = 'rework';
+state.storeHealthLoadedDays = 30;
+state.storeHealthLoadedSort = 'rework';
 state.storeHealth = {
   window_days: 30,
   message: '本机同步暂时失败：<script>alert(1)</script>',
@@ -280,6 +282,22 @@ assert(fullHtml.includes('作者本地有草稿'));
 assert(fullHtml.includes('data-health-open="team:abc:weekly-report"'));
 assert(fullHtml.includes('data-health-row="team:abc:weekly-report"'));
 assert(fullHtml.includes('table class="grid health-table"'));
+
+// R1 回归 2：已有 7 天旧数据时，切到 30 天/报错率失败，仍标示 7 天与原排序，且显示可见错误横幅和重试
+state.storeHealthLoadedDays = 7;
+state.storeHealthLoadedSort = 'attention';
+state.storeHealthDays = 30;
+state.storeHealthSort = 'errors';
+state.storeHealthError = '分享站暂时不可用';
+state.storeHealth.window_days = 7;
+const staleFailHtml = storeHealthViewHtml();
+assert(staleFailHtml.includes('data-health-days="7" aria-pressed="true"'), '失败后应保持已显示数据对应的 7 天激活态');
+assert(staleFailHtml.includes('data-health-days="30" aria-pressed="false"'), '失败后不得把 30 天标成激活态');
+assert(staleFailHtml.includes('data-health-sort="attention" aria-pressed="true"'), '失败后应保持已显示数据对应的排序激活态');
+assert(staleFailHtml.includes('近 7 天共 25 次调用'), '失败后摘要不得把旧数据标成 30 天');
+assert(staleFailHtml.includes('<th class="col-num">近 7 天调用</th>'), '失败后表头不得把旧数据标成 30 天');
+assert(staleFailHtml.includes('role="alert"') && staleFailHtml.includes('分享站暂时不可用') && staleFailHtml.includes('data-health-retry'),
+  '已有旧数据时请求失败也必须展示错误反馈和重试入口');
 '''
         result = subprocess.run(['node', '-e', script], capture_output=True, text=True)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
@@ -289,21 +307,33 @@ assert(fullHtml.includes('table class="grid health-table"'));
         parts = [
             const_block(source, 'const STORE_HEALTH_SORTS ='),
             'let storeHealthSequence = 0;',
+            extract_function(source, 'function resetStoreHealth('),
+            extract_function(source, 'function renderTeamKeepingHealthFocus('),
             block(source, 'async function loadStoreHealth('),
         ]
         script = '\n'.join(parts) + r'''
 const assert = require('assert');
-const calls = [], toasts = [];
+const calls = [], toasts = [], focused = [];
 let renders = 0, readOnly = false;
 const teamReadOnly = () => readOnly;
 const renderTeam = () => { renders++; };
 const toast = item => { toasts.push(item); };
+const outsideEl = {id: 'store-search'};
+const insideBtn = selector => ({selector, focus() { focused.push(selector); document.activeElement = this; }});
+const shelves = {
+  contains(el) { return Boolean(el && el !== outsideEl); },
+  querySelector(selector) { return insideBtn(selector); },
+};
+const $ = id => id === 'store-shelves' ? shelves : null;
+const document = {activeElement: insideBtn('[data-health-days="7"]')};
 const state = {
   page: 'team',
   storeView: 'health',
   store: {skill_health_supported: true},
   storeHealthDays: 7,
   storeHealthSort: 'attention',
+  storeHealthLoadedDays: null,
+  storeHealthLoadedSort: null,
   storeHealth: null,
   storeHealthLoading: false,
   storeHealthError: '',
@@ -311,7 +341,7 @@ const state = {
 };
 let mockApi = async (url, body) => {
   calls.push([url, body]);
-  return {window_days: 7, summary: {tracked_cards: 1, total_invocations: 3}, items: []};
+  return {window_days: body?.days || (url.includes('days=30') ? 30 : 7), summary: {tracked_cards: 1, total_invocations: 3}, items: []};
 };
 const api = (url, body) => mockApi(url, body);
 
@@ -321,15 +351,47 @@ const api = (url, body) => mockApi(url, body);
   assert.deepEqual(calls[0], ['/api/team/health?days=7&sort=attention', undefined]);
   assert.equal(state.storeHealthLoading, false);
   assert.equal(state.storeHealthError, '');
+  assert.equal(state.storeHealthLoadedDays, 7);
+  assert.equal(state.storeHealthLoadedSort, 'attention');
 
-  // 切换周期与排序 + 手动同步
+  // R1 回归 3a：键盘切换周期，开始与结束重绘都保留焦点到目标按钮
+  focused.length = 0;
+  document.activeElement = insideBtn('[data-health-days="30"]');
   state.storeHealthDays = 30;
   state.storeHealthSort = 'drift';
-  await loadStoreHealth({force: true});
+  await loadStoreHealth({force: true, focusSelector: '[data-health-days="30"]'});
   assert.deepEqual(calls[1], ['/api/team/health/sync', {days: 30, sort: 'drift'}]);
   assert.equal(toasts.at(-1).text, '已同步并刷新健康排行。');
+  assert.deepEqual(focused, ['[data-health-days="30"]', '[data-health-days="30"]']);
 
-  // 只读模式手动刷新反馈
+  // R1 回归 3b：请求期间用户主动移走焦点到外部，响应后不强行抢回焦点
+  focused.length = 0;
+  document.activeElement = insideBtn('[data-health-sort="rework"]');
+  let resolveSlow;
+  mockApi = () => new Promise(resolve => { resolveSlow = resolve; });
+  state.storeHealthSort = 'rework';
+  const slowReq = loadStoreHealth({focusSelector: '[data-health-sort="rework"]'});
+  assert.deepEqual(focused, ['[data-health-sort="rework"]']);
+  document.activeElement = outsideEl;
+  resolveSlow({window_days: 30, summary: {tracked_cards: 1, total_invocations: 5}, items: []});
+  await slowReq;
+  assert.deepEqual(focused, ['[data-health-sort="rework"]'], '用户移走焦点后，finally 重绘不应抢回焦点');
+  assert.equal(document.activeElement, outsideEl);
+
+  // R1 回归 1：切换/断开分享站调用 resetStoreHealth() 后，缓存清空且在途旧响应失效
+  let resolveStale;
+  mockApi = () => new Promise(resolve => { resolveStale = resolve; });
+  const staleReq = loadStoreHealth();
+  resetStoreHealth();
+  assert.equal(state.storeHealth, null);
+  assert.equal(state.storeHealthLoadedDays, null);
+  assert.equal(state.storeHealthLoadedSort, null);
+  resolveStale({window_days: 30, summary: {tracked_cards: 9, total_invocations: 99}, items: [{card_key: 'old'}]});
+  await staleReq;
+  assert.equal(state.storeHealth, null, '切站后在途旧响应不得写回缓存');
+
+  // 恢复默认 mock 测试只读模式手动刷新反馈
+  mockApi = async (url, body) => ({window_days: body?.days || 7, summary: {tracked_cards: 1, total_invocations: 3}, items: []});
   readOnly = true;
   await loadStoreHealth({force: true});
   assert.equal(toasts.at(-1).text, '只读预览下已刷新团队汇总，未上报本机统计。');
@@ -337,18 +399,23 @@ const api = (url, body) => mockApi(url, body);
 
   // 老分享站降级
   mockApi = async () => ({skill_health_supported: false, message: '分享站升级后可查看团队汇总'});
+  const rendersBefore = renders;
   await loadStoreHealth();
   assert.equal(state.store.skill_health_supported, false);
   assert.equal(state.storeHealth, null);
   assert.equal(toasts.at(-1).text, '分享站升级后可查看团队汇总');
+  assert(renders > rendersBefore, '老分享站降级时应立即重绘隐藏入口');
 })().catch(error => { console.error(error); process.exitCode = 1; });
 '''
         result = subprocess.run(['node', '-e', script], capture_output=True, text=True)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
-        # 验证点击事件与详情抽屉联动绑定
+        # 验证点击事件、切站重置与详情抽屉联动绑定
         shelves = extract_function(source, 'function renderStoreShelves(')
         self.assertIn("if (state.storeView === 'health') { box.innerHTML = storeHealthViewHtml(); return; }", shelves)
+        self.assertIn('resetStoreHealth();', extract_function(source, 'async function refreshTeam('))
+        team_submit = source[source.index("$('team-form').addEventListener('submit'"):source.index('function pingTeamActivity(')]
+        self.assertIn('resetStoreHealth();', team_submit)
         self.assertIn("event.target.closest('[data-health-days]')", source)
         self.assertIn("event.target.closest('[data-health-sort]')", source)
         self.assertIn("event.target.closest('[data-health-sync]')", source)

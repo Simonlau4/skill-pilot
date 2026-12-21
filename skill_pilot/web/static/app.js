@@ -1863,8 +1863,10 @@ const state = {
   storeGroup: '',      // 选中的分组；'-' 是没分组
   storeMine: false,    // 只看我上架的
   storeView: 'overview',        // 左侧目录分区：overview / deliverables / docs / packs / skills / github / health
-  storeHealthDays: 7,           // 健康排行统计周期：7 / 30
-  storeHealthSort: 'attention', // 健康排行排序：attention / rework / errors / drift / usage
+  storeHealthDays: 7,           // 健康排行请求周期：7 / 30
+  storeHealthSort: 'attention', // 健康排行请求排序：attention / rework / errors / drift / usage
+  storeHealthLoadedDays: null,  // 当前已显示排行数据对应的周期
+  storeHealthLoadedSort: null,  // 当前已显示排行数据对应的排序
   storeHealth: null,            // /api/team/health 返回的团队健康排行
   storeHealthLoading: false,    // 是否正在读取健康排行
   storeHealthError: '',         // 健康排行读取失败原因
@@ -5293,10 +5295,16 @@ const teamSettingsWritable = () => state.table ? Boolean(state.table.write_allow
 let teamUrlEdited = false;
 
 async function refreshTeam() {
+  const prevTeam = state.team;
+  const prevKey = prevTeam ? `${prevTeam.configured ? 1 : 0}|${prevTeam.url || ''}|${prevTeam.member?.id || ''}` : '';
   try {
     state.team = await api('/api/team');
   } catch (error) {
     state.team = {configured: false, url: '', has_key: false, member: null, error: error.message, error_id: error.error_id};
+  }
+  const nextKey = `${state.team.configured ? 1 : 0}|${state.team.url || ''}|${state.team.member?.id || ''}`;
+  if (!state.team.configured || (prevTeam && prevKey !== nextKey)) {
+    resetStoreHealth();
   }
   document.querySelector('.nav-item[data-page="team"]').hidden = !state.team.configured;
   document.querySelector('.nav-item[data-page="tools"]').hidden = !state.team.configured;
@@ -5347,6 +5355,7 @@ $('team-form').addEventListener('submit', event => {
       setTeamKeyOpen(false);
       state.team = result;
       state.store = null;
+      resetStoreHealth();
       forgetCandidates();
       document.querySelector('.nav-item[data-page="team"]').hidden = false;
       document.querySelector('.nav-item[data-page="tools"]').hidden = false;
@@ -5497,9 +5506,7 @@ async function loadStore({syncQueue = true} = {}) {
     state.storeError = '';
     state.storeErrorId = '';
     if (result?.skill_health_supported !== true) {
-      state.storeHealth = null;
-      state.storeHealthError = '';
-      state.storeHealthErrorId = '';
+      resetStoreHealth();
     }
   } catch (error) {
     if (sequence !== storeSequence) return;
@@ -6676,8 +6683,18 @@ const STORE_HEALTH_BREAKDOWN = [
   ['thrash', '报错拉锯'],
   ['patch', '当场修补'],
 ];
-const STORE_HEALTH_PRIVACY = '仅汇总已上架团队技能的调用次数、报错次数与本地是否改过版，不上传任何对话内容、文件路径或个人未上架技能。';
+const STORE_HEALTH_PRIVACY = '仅汇总已上架团队技能的调用次数、返工与报错次数及本地改动规模，不上传任何对话内容、文件路径或个人未上架技能。';
 let storeHealthSequence = 0;
+
+function resetStoreHealth() {
+  storeHealthSequence += 1;
+  state.storeHealth = null;
+  state.storeHealthLoadedDays = null;
+  state.storeHealthLoadedSort = null;
+  state.storeHealthLoading = false;
+  state.storeHealthError = '';
+  state.storeHealthErrorId = '';
+}
 
 function storeHealthAttentionCount(report = state.storeHealth) {
   if (!report) return 0;
@@ -6784,9 +6801,15 @@ function storeHealthRowHtml(item, days) {
 }
 
 function storeHealthViewHtml() {
-  const days = state.storeHealthDays === 30 ? 30 : 7;
-  const sort = STORE_HEALTH_SORTS.some(([id]) => id === state.storeHealthSort) ? state.storeHealthSort : 'attention';
   const report = state.storeHealth;
+  const reqDays = state.storeHealthDays === 30 ? 30 : 7;
+  const reqSort = STORE_HEALTH_SORTS.some(([id]) => id === state.storeHealthSort) ? state.storeHealthSort : 'attention';
+  const days = report
+    ? (state.storeHealthLoadedDays === 30 || (!state.storeHealthLoadedDays && Number(report.window_days) === 30) ? 30 : 7)
+    : reqDays;
+  const sort = report
+    ? (STORE_HEALTH_SORTS.some(([id]) => id === state.storeHealthLoadedSort) ? state.storeHealthLoadedSort : 'attention')
+    : reqSort;
   const items = Array.isArray(report?.items) ? report.items : [];
   const summary = report?.summary;
   const attentionCount = storeHealthAttentionCount(report);
@@ -6804,18 +6827,21 @@ function storeHealthViewHtml() {
   const warningHtml = report?.message
     ? `<div class="health-notice" role="status">${icon('warning')}<span>${escape(report.message)}</span></div>`
     : '';
+  const errorBannerHtml = state.storeHealthError
+    ? `<div class="banner banner-danger banner-row" role="alert">
+      <span>${escape(state.storeHealthError)}</span>
+      <span class="banner-actions"><button class="btn btn-small" type="button" data-health-retry>重试</button></span>
+    </div>`
+    : '';
   let body = '';
   if (state.storeHealthLoading && !report) {
     body = `<div class="empty"><span class="is-loading" role="status">正在读取团队技能健康排行…</span></div>`;
   } else if (state.storeHealthError && !report) {
-    body = `<div class="banner banner-danger banner-row" role="alert">
-      <span>${escape(state.storeHealthError)}</span>
-      <span class="banner-actions"><button class="btn btn-small" type="button" data-health-retry>重试</button></span>
-    </div>`;
+    body = errorBannerHtml;
   } else if (!items.length) {
-    body = `<div class="empty">${emptyInner('team', `近 ${days} 天还没有可统计的团队技能`)}</div>`;
+    body = `${errorBannerHtml}<div class="empty">${emptyInner('team', `近 ${days} 天还没有可统计的团队技能`)}</div>`;
   } else {
-    body = `<div class="table-wrap health-table-wrap">
+    body = `${errorBannerHtml}<div class="table-wrap health-table-wrap">
       <table class="grid health-table">
         <thead>
           <tr>
@@ -6848,7 +6874,17 @@ function storeHealthViewHtml() {
   </section>`;
 }
 
-async function loadStoreHealth({force = false, silent = false} = {}) {
+function renderTeamKeepingHealthFocus(focusSelector) {
+  const shelves = typeof $ === 'function' ? $('store-shelves') : null;
+  const active = typeof document !== 'undefined' ? document.activeElement : null;
+  const keepFocus = Boolean(focusSelector && shelves && active && shelves.contains(active));
+  renderTeam();
+  if (keepFocus) {
+    shelves.querySelector(focusSelector)?.focus({preventScroll: true});
+  }
+}
+
+async function loadStoreHealth({force = false, silent = false, focusSelector = ''} = {}) {
   if (state.store?.skill_health_supported !== true) return;
   const days = state.storeHealthDays === 30 ? 30 : 7;
   const sort = STORE_HEALTH_SORTS.some(([id]) => id === state.storeHealthSort) ? state.storeHealthSort : 'attention';
@@ -6857,7 +6893,7 @@ async function loadStoreHealth({force = false, silent = false} = {}) {
     state.storeHealthLoading = true;
     state.storeHealthError = '';
     state.storeHealthErrorId = '';
-    if (state.page === 'team' && state.storeView === 'health') renderTeam();
+    if (state.page === 'team' && state.storeView === 'health') renderTeamKeepingHealthFocus(focusSelector);
   }
   try {
     const result = force
@@ -6866,12 +6902,13 @@ async function loadStoreHealth({force = false, silent = false} = {}) {
     if (sequence !== storeHealthSequence) return;
     if (result?.skill_health_supported === false) {
       if (state.store) state.store.skill_health_supported = false;
-      state.storeHealth = null;
-      state.storeHealthError = '';
-      state.storeHealthErrorId = '';
+      resetStoreHealth();
       if (!silent && result.message) toast({text: result.message});
+      if (state.page === 'team') renderTeam();
     } else {
       state.storeHealth = result;
+      state.storeHealthLoadedDays = Number(result?.window_days) === 30 ? 30 : days;
+      state.storeHealthLoadedSort = sort;
       state.storeHealthError = '';
       state.storeHealthErrorId = '';
       if (force) {
@@ -6894,7 +6931,7 @@ async function loadStoreHealth({force = false, silent = false} = {}) {
   } finally {
     if (sequence === storeHealthSequence) {
       state.storeHealthLoading = false;
-      if (state.page === 'team') renderTeam();
+      if (state.page === 'team') renderTeamKeepingHealthFocus(focusSelector);
     }
   }
 }
@@ -8077,20 +8114,23 @@ $('page-team').addEventListener('click', event => {
     const healthRow = event.target.closest('[data-health-row]');
     if (healthDays) {
       const days = Number(healthDays.dataset.healthDays) === 30 ? 30 : 7;
-      if (state.storeHealthDays !== days || state.storeHealthError) {
+      const selector = `[data-health-days="${days}"]`;
+      if (state.storeHealthDays !== days || state.storeHealthLoadedDays !== days || state.storeHealthError) {
         state.storeHealthDays = days;
-        renderTeam();
-        loadStoreHealth();
+        loadStoreHealth({focusSelector: selector});
+      } else {
+        $('store-shelves').querySelector(selector)?.focus({preventScroll: true});
       }
-      $('store-shelves').querySelector(`[data-health-days="${days}"]`)?.focus({preventScroll: true});
     } else if (healthSort) {
       const sort = healthSort.dataset.healthSort;
-      if (STORE_HEALTH_SORTS.some(([id]) => id === sort) && (state.storeHealthSort !== sort || state.storeHealthError)) {
+      const selector = `[data-health-sort="${CSS.escape(sort)}"]`;
+      if (STORE_HEALTH_SORTS.some(([id]) => id === sort)
+          && (state.storeHealthSort !== sort || state.storeHealthLoadedSort !== sort || state.storeHealthError)) {
         state.storeHealthSort = sort;
-        renderTeam();
-        loadStoreHealth();
+        loadStoreHealth({focusSelector: selector});
+      } else {
+        $('store-shelves').querySelector(selector)?.focus({preventScroll: true});
       }
-      $('store-shelves').querySelector(`[data-health-sort="${CSS.escape(sort)}"]`)?.focus({preventScroll: true});
     } else if (healthSync) {
       withBusy(healthSync, teamReadOnly() ? '正在刷新…' : '正在同步…', () => loadStoreHealth({force: true}));
     } else if (healthRetry) {
