@@ -3507,6 +3507,126 @@ p.store-queue-state { margin: var(--sp-2) 0 0; }
 }
 .project-tag .ico { width: 13px; height: 13px; }
 
+/* ---------- 团队页 · 健康排行 ---------- */
+.health-view { display: grid; grid-template-columns: minmax(0, 1fr); gap: var(--sp-3); min-width: 0; }
+.health-view > * { min-width: 0; }
+.health-view .banner-row { flex-wrap: wrap; }
+.health-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--sp-3);
+  flex-wrap: wrap;
+}
+.health-head-main { display: flex; align-items: baseline; gap: var(--sp-3); flex-wrap: wrap; min-width: 0; }
+.health-summary { font-size: var(--fs-small); color: var(--muted); font-variant-numeric: tabular-nums; }
+.health-privacy {
+  margin: 0;
+  padding: var(--sp-2) var(--sp-3);
+  background: var(--panel-soft);
+  border: 1px solid var(--line);
+  border-radius: var(--radius-sm);
+  color: var(--ink-2);
+  font-size: var(--fs-small);
+}
+.health-notice {
+  display: flex;
+  align-items: flex-start;
+  gap: var(--sp-2);
+  padding: var(--sp-2) var(--sp-3);
+  background: var(--warn-bg);
+  color: var(--warn-ink);
+  border-radius: var(--radius-sm);
+  font-size: var(--fs-small);
+}
+.health-notice .ico { flex: none; margin-top: 2px; }
+.health-controls {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--sp-2);
+  flex-wrap: wrap;
+  min-width: 0;
+}
+.health-controls .segmented { max-width: 100%; min-width: 0; overflow-x: auto; }
+.health-table-wrap { overflow-x: auto; }
+.health-table { font-variant-numeric: tabular-nums; }
+.health-table tbody tr { cursor: pointer; }
+.health-skill-btn {
+  display: inline-block;
+  padding: 0;
+  border: 0;
+  background: none;
+  font: inherit;
+  font-weight: 600;
+  color: var(--ink);
+  text-align: left;
+  cursor: pointer;
+}
+.health-skill-btn:hover { text-decoration: underline; text-underline-offset: 3px; }
+.health-skill-meta {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-2);
+  flex-wrap: wrap;
+  margin-top: 2px;
+  font-size: var(--fs-tiny);
+  color: var(--muted);
+}
+.health-metric { display: flex; flex-direction: column; align-items: flex-end; gap: 2px; }
+.health-metric-main { font-weight: 600; color: var(--ink); font-variant-numeric: tabular-nums; }
+.health-metric-main.is-warn { color: var(--warn-ink); }
+.health-metric-main.is-danger { color: var(--danger-ink); }
+.health-metric-sub { font-size: var(--fs-tiny); color: var(--muted); white-space: normal; text-align: right; max-width: 200px; }
+.health-delta { font-size: var(--fs-tiny); color: var(--muted); }
+.health-delta.is-up { color: var(--ok-ink); }
+.health-delta.is-down { color: var(--ink-2); }
+.health-drift-main {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-weight: 600;
+  color: var(--warn-ink);
+}
+.health-drift-main .ico { width: 14px; height: 14px; }
+.health-suggest-tip { margin-top: 2px; font-size: var(--fs-tiny); }
+
+@container team-main (inline-size < 760px) {
+  .health-controls { align-items: flex-start; }
+}
+@container team-main (inline-size < 680px) {
+  .health-table-wrap { overflow: visible; border: 0; background: transparent; box-shadow: none; }
+  .health-table thead { display: none; }
+  .health-table, .health-table tbody { display: grid; gap: var(--sp-2); }
+  .health-table tbody tr {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: var(--sp-2) var(--sp-3);
+    padding: var(--sp-3);
+    background: var(--panel);
+    border: 1px solid var(--line);
+    border-radius: var(--radius-lg);
+  }
+  .health-table tbody td {
+    padding: 0;
+    border: 0;
+    background: transparent;
+    text-align: left;
+  }
+  .health-table tbody tr:hover td { background: transparent; }
+  .health-table tbody tr:hover { background: var(--panel-soft); }
+  .health-table tbody td.health-col-skill { grid-column: 1 / -1; padding-bottom: var(--sp-2); border-bottom: 1px solid var(--line); }
+  .health-table tbody td[data-label]::before {
+    content: attr(data-label);
+    display: block;
+    font-size: var(--fs-tiny);
+    color: var(--muted);
+    margin-bottom: 2px;
+  }
+  .health-metric { align-items: flex-start; }
+  .health-metric-sub { text-align: left; max-width: none; }
+}
+
 @media (max-width: 1023px) {
   #agent-head.is-project { grid-template-columns: minmax(0, 1fr); }
   .project-head-actions { justify-content: flex-start; }
