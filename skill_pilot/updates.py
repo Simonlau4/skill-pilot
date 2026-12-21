@@ -15,7 +15,7 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from pathlib import Path
 
-from . import operations, research, normalization, profiles
+from . import operations, research, normalization, profiles, projects
 from .scan import SKIP_CONTENT, metadata, is_disabled
 from .sources import normalize, lark
 from .sources.update_github import Reader, files
@@ -63,7 +63,7 @@ DOWNLOAD_TIMEOUT = 180
 def skill_state(home, name, skill):
     local = home / '.skill-pilot/store' / name
     disabled = profiles.disabled(home)
-    state = [skill, git_tree(local), physical_state(home / '.skill-pilot/bases' / name),
+    state = [skill, projects.assigned_map(home).get(name, []), git_tree(local), physical_state(home / '.skill-pilot/bases' / name),
              {a: [data['error'], is_disabled({'name': name, 'path': str(local)}, data)] for a, data in disabled.items()},
              {p: physical_state(home / p) for p in skill.get('entries', [])}]
     return hashlib.sha256(json.dumps(state, sort_keys=True).encode()).hexdigest()
@@ -78,10 +78,10 @@ UNCHECKED_REASONS = {
 }
 
 
-def _unchecked(registry):
+def _unchecked(registry, project_map):
     groups = {}
     for name, skill in sorted(registry.items()):
-        if not skill['assigned_agents']:
+        if not projects.in_use(name, skill, project_map):
             reason = 'unused'
         else:
             try:
@@ -104,9 +104,10 @@ def create(home=None):
               'checked_at': datetime.now(timezone.utc).isoformat(), 'write_allowed': operations.write_allowed(home),
               'skills': [], 'errors': [], 'lark': None, 'running': True, 'done': 0, 'current': [],
               'update_count': 0, 'latest_count': 0, 'api_calls': 0, '_groups': {}}
+    project_map = projects.assigned_map(home)
     # 记录跳过的原因和名单，不扩大检查范围。
     for name, skill in sorted(registry['skills'].items()):
-        if not skill['assigned_agents']:
+        if not projects.in_use(name, skill, project_map):
             continue  # 没有 agent 在用的不查
         try:
             source = normalize(skill['source'])
@@ -116,7 +117,7 @@ def create(home=None):
             source = {'kind': 'skip', 'label': '没查清楚', 'error': str(error)}
         group = source.get('repository', source['kind'])
         result['_groups'].setdefault(group, []).append((name, skill, source))
-    result['unchecked'] = _unchecked(registry['skills'])
+    result['unchecked'] = _unchecked(registry['skills'], project_map)
     result['total'] = sum(map(len, result['_groups'].values()))
     result['remaining'] = result['total']
     result['repositories'] = sum(g not in {'skip', 'lark', 'team'} for g in result['_groups'])
@@ -422,7 +423,7 @@ def public(review):
                   latest_count=sum(row['status'] == '已是最新' for row in result['skills']),
                   repositories=sum(bool(names) and key not in {'skip', 'lark', 'team'} for key, names in groups.items()))
     result['remaining'] = result['total'] - result['done']
-    result['unchecked'] = _unchecked(registry)
+    result['unchecked'] = _unchecked(registry, projects.assigned_map(Path(review['home'])))
     return result
 
 

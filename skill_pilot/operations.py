@@ -14,7 +14,7 @@ import threading
 from datetime import datetime, timezone
 from pathlib import Path
 
-from . import codex_config, plugin_skills, profiles
+from . import codex_config, plugin_skills, profiles, projects
 from .scan import SKIP_CONTENT, content_digest, metadata, scan_root, tokens, disabled_rules, read_disabled, is_disabled
 from .store import (PROJECT, _restore, backup, backup_kind, check_links, git_tree, guard, physical_state, remove,
                     target_home, transaction, write_allowed, write_json)
@@ -116,6 +116,8 @@ def revision(home, agents):
     paths = roots + profiles.config_paths(home, agents) + ['.agents/.skill-lock.json', '.skill-pilot/registry.json',
                      '.skill-pilot/agents.json', '.skill-pilot/bases']
     state = {p: physical_state(home / p) for p in paths}
+    state[projects.FILE] = physical_state(home / projects.FILE)
+    state['project_entries'] = projects.revision_state(home)
     state['store'] = content_digest(home / '.skill-pilot/store')
     # Executable-only changes must invalidate an update or merge review too.
     state['skill_trees'] = {p.name: git_tree(p)
@@ -250,7 +252,12 @@ def table(home=None):
                          'description_zh': label['description'], 'tags': user_tags.get(row['name'], [])})
         external = external_skills(home, agents, registry, actual=actual, scanned_roots=scanned_roots)
         row_names = {s['name'] for s in rows}
-        return {'home': str(home), 'revision': revision(home, agents), 'write_allowed': write_allowed(home), 'skills': rows,
+        assignments = projects.assigned_map(home)
+        for row in rows:
+            row['assigned_projects'] = assignments.get(row['name'], [])
+            row['in_use'] = projects.in_use(row['name'], row, assignments)
+        project_rows = projects.views(home, registry['skills'], {r['name']: r['description_tokens'] for r in rows})
+        return {'home': str(home), 'revision': revision(home, agents), 'write_allowed': write_allowed(home), 'skills': rows, 'projects': project_rows,
                 'actual_assignments': {s['name']: [a for a in agents if s['name'] in actual[a]['available']] for s in rows},
                 'agents': [{'id': a, 'name': catalog[a]['name'],
                             'activation': profiles.activation_note(catalog[a]),
@@ -503,6 +510,9 @@ def _assignment_skill_entries(home, agents, *, catalog=None, scanned_roots=None)
 def preview_assign(changes, home=None, recheck=False, cancelled=None, *, review_external=False):
     home, registry, agents = load(home)
     _stop_if_superseded(cancelled)
+    if any('project' in c for c in changes):
+        _, review, _, _ = _project_assignment(changes, home, registry, agents, review_external)
+        return review
     if recheck or review_external:
         return _recheck_assignment(changes, home, registry, agents, cancelled, review_external)[0]
     with reuse_directory_lookups():
@@ -801,8 +811,16 @@ def _run(home, registry, agents, expected, message, mutation, undo_of=None, extr
         # entries are excluded from the backup and preserved on rollback.
         snapshot = _snapshot(home, agents, checked, extra_paths, preserve_paths,
                              registry=previous_disk, plan_id=current_rev)
+        project_file_before = physical_state(home / projects.FILE)
+        project_roots_before = profiles.project_link_roots(home)
+        token = projects.journal.set(snapshot['backup_id'])
         try:
             names, content, result = mutation(registry, checked)
+            if project_roots_before != profiles.project_link_roots(home) and undo_of is None:
+                rows = projects.load(home)
+                if rows:
+                    projects.reconcile_links(home, registry, rows, strict=False)
+                    projects.save(home, rows)
             agents = [p['id'] for p in profiles.managed(home)]
             expected_visibility = result.pop('_expected_visibility', None)
             if expected_visibility is None and not result.get('_agents_changed'):
@@ -837,6 +855,9 @@ def _run(home, registry, agents, expected, message, mutation, undo_of=None, extr
                       'extra_state': {p: physical_state(home / p) for p in extra_paths or []},
                       'agents_changed': agents_changed,
                       }
+            if (project_file_before != physical_state(home / projects.FILE) or
+                    projects._journal_file(home, snapshot['backup_id']).exists()):
+                record['projects_changed'] = True
             if result.get('_assignment_before') is not None:
                 record['assignment_before'] = result.pop('_assignment_before')
             if batch is not None:
@@ -848,6 +869,7 @@ def _run(home, registry, agents, expected, message, mutation, undo_of=None, extr
             write_json(home / '.skill-pilot/logs' / (commit + '.json'), record, checked)
         except Exception as error:
             try:
+                projects.reverse(home, snapshot['backup_id'], rollback=True)
                 _restore(home, snapshot['backup_id'], checked)
             except Exception as rollback:
                 snapshot['preserve'] = True
@@ -860,6 +882,8 @@ def _run(home, registry, agents, expected, message, mutation, undo_of=None, extr
             if isinstance(error, ValueError):
                 raise
             raise ValueError('操作没能完成，已经自动恢复原样。') from error
+        finally:
+            projects.journal.reset(token)
         try:
             _prune_backups(home, checked)
         except Exception:
@@ -868,14 +892,49 @@ def _run(home, registry, agents, expected, message, mutation, undo_of=None, extr
                 'new_session_agents': new_session}
 
 
+def _project_assignment(changes, home, registry, agents, review_external):
+    local = [change for change in changes if 'project' in change]
+    rows, touched, names, project_review = projects.plan_assign(home, registry, local)
+    global_changes = [change for change in changes if 'project' not in change]
+    down = set()
+    for change in local:
+        if change.get('withdraw_global') is True:
+            if change['enabled'] is not True:
+                raise ValueError('请先选择要启用到项目的技能。')
+            down.add(change['skill'])
+            pending = [change['skill']]
+            while pending:
+                for dependency in registry['skills'][pending.pop()].get('requires', []):
+                    if dependency not in down:
+                        if dependency not in registry['skills']:
+                            raise ValueError(f'「{dependency}」不由技能库管理，无法同时从全局撤下。')
+                        down.add(dependency)
+                        pending.append(dependency)
+    global_changes += [{'skill': name, 'agent': agent, 'enabled': False}
+                       for name in sorted(down) for agent in agents]
+    review, plan, before = _recheck_assignment(global_changes, home, registry, agents, None, review_external)
+    if down:
+        project_review['reasons'].append('将同时撤下这些技能及其依赖的全局分配。')
+    for key in ('reasons', 'conflicts', 'dependency_warnings'):
+        review[key] += project_review[key]
+    review['project_assignments'] = project_review['project_assignments']
+    review['message'] = project_review['message'] if not plan['changed'] else project_review['message'] + plan['message']
+    return (rows, touched, names), review, plan, before
+
+
 def apply_assign(changes, expected=None, confirmed=False, home=None, recheck=False, review_check=None, *, confirm_external=False, review_external=False):
     home, registry, agents = load(home)
     guard(home / '.skill-pilot', home)
     # CLI callers use the same observed starting state as dashboard jobs.
     if not recheck and expected is None:
         expected = revision(home, agents)
-    review, plan, before = _recheck_assignment(changes, home, registry, agents, None,
-                                                confirm_external or review_external)
+    project_plan = None
+    if any('project' in c for c in changes):
+        project_plan, review, plan, before = _project_assignment(changes, home, registry, agents,
+                                                                 confirm_external or review_external)
+    else:
+        review, plan, before = _recheck_assignment(changes, home, registry, agents, None,
+                                                    confirm_external or review_external)
     if expected != review['revision']:
         if recheck:
             raise AssignmentChanged('状态又有变化，正在重新核对；你的选择已保留。')
@@ -890,9 +949,10 @@ def apply_assign(changes, expected=None, confirmed=False, home=None, recheck=Fal
             return attention
     if plan['release_warnings'] and not (confirmed and confirm_external):
         return {'needs_confirmation': True, **review}
-    if (plan['dependency_warnings'] or plan['path_warnings']) and not confirmed:
+    if (review['dependency_warnings'] or plan['path_warnings'] or
+            (project_plan and any(c.get('withdraw_global') is True for c in changes))) and not confirmed:
         return {'needs_confirmation': True, **review}
-    if not plan['changed']:
+    if not plan['changed'] and not (project_plan and project_plan[1]):
         return {'message': '这些改动已经完成，已与最新状态对齐。' if recheck else plan['message'],
                 'reasons': plan['reasons'], 'new_session_agents': []}
     had_drift = any((set(before[a]) & set(registry['skills'])) !=
@@ -915,10 +975,17 @@ def apply_assign(changes, expected=None, confirmed=False, home=None, recheck=Fal
             current['codex_config'] = working['codex_config']
         expected_visibility = {a: sorted((set(before[a]) - set(plan['changed'])) |
             {n for n in plan['changed'] if a in working['skills'][n]['assigned_agents']}) for a in agents}
-        result = {'reasons': plan['reasons'], '_expected_visibility': expected_visibility}
+        changed = set(plan['changed'])
+        if project_plan:
+            rows, touched, names = project_plan
+            projects.apply_plan(home, current, rows, touched, names)
+            changed.update(names)
+        result = {'reasons': review['reasons'], '_expected_visibility': expected_visibility}
+        if project_plan:
+            result['project_assignments'] = review['project_assignments']
         if had_drift:
             result['_assignment_before'] = before
-        return plan['changed'], [], result
+        return sorted(changed), [], result
     return _run(home, registry, agents, check_current, plan['message'], apply_latest)
 
 
@@ -986,7 +1053,7 @@ def conflicts(items, registry, home):
     return result
 
 
-def install(review, names, assigned=None, expected=None, home=None, confirmed=True):
+def install(review, names, assigned=None, expected=None, home=None, confirmed=True, *, project=None):
     home, registry, agents = load(home)
     if set(names) & registry.get('external_skills', {}).keys():
         raise ValueError('选中的技能已交由外部工具维护，不能重复安装进 Skill Pilot。')
@@ -1001,15 +1068,21 @@ def install(review, names, assigned=None, expected=None, home=None, confirmed=Tr
     for item in items:
         if content_digest(Path(item['path'])) != item['digest']:
             raise ValueError('下载的文件已经变了，请重新读取仓库。')
+    project_changes = [{'skill': n, 'project': project, 'enabled': True} for n in names] if project is not None else []
+    if project_changes:
+        _, _, _, view = projects.plan_assign(home, registry, project_changes, incoming=names)
+        if view['conflicts']:
+            return {**view, 'message': '项目已有同名入口，请先核对副本。'}
     collisions = conflicts(items, registry, home)
     if collisions:
         return {'conflicts': collisions, 'message': '有同名技能需要先对比，文件没有改动。'}
     if not confirmed:
         return {'skills': [{k: s[k] for k in ('name', 'description', 'repository_path')} |
                            ({'branch': s['source']['branch']} if 'branch' in s['source'] else {}) for s in items],
-                'agents': assigned, 'needs_confirmation': True,
+                'agents': assigned, 'project': project, 'needs_confirmation': True,
                 'message': f'将安装 {len(items)} 个技能：' + '、'.join(s['name'] for s in items) +
-                           ('，并分配给 ' + '、'.join(assigned) if assigned else '，只装进技能库，暂不分配给 agent') + '。'}
+                           ('，并分配给 ' + '、'.join(assigned) if assigned else '') +
+                           ('，并启用到项目 ' + project if project is not None else '') + '。'}
     def mutate(current, checked):
         for item in items:
             _put(home, current, item, [], [], checked)
@@ -1022,6 +1095,13 @@ def install(review, names, assigned=None, expected=None, home=None, confirmed=Tr
         current.update(plan['registry'])
         changed = sorted(set(names) | set(plan['changed']))
         reconcile_assignments(current, home, checked, changed)
+        if project_changes:
+            rows, touched, project_names, view = projects.plan_assign(home, current, project_changes)
+            if view['conflicts']:
+                raise ValueError(view['conflicts'][0]['message'])
+            projects.apply_plan(home, current, rows, touched, project_names)
+            changed = sorted(set(changed) | set(project_names))
+            plan['reasons'] += view['reasons']
         return changed, sorted(names), {'reasons': plan['reasons'],
                                       'normalization': {n: current['skills'][n]['normalization'] for n in names}}
     return _run(home, registry, agents, expected or revision(home, agents), f'安装了 {len(items)} 个技能', mutate)
@@ -1433,6 +1513,8 @@ def undo(operation_id, expected=None, home=None):
     def mutate(current, checked):
         store = home / '.skill-pilot/store'
         later = [r for r in history(home) if r['time'] > record['time'] and not r.get('undone') and not r.get('undo_of')]
+        if later and record.get('projects_changed'):
+            raise ValueError('请先撤销后来的操作，再撤销这次项目改动。')
         if later and record.get('released'):
             raise ValueError('请先撤销后来的操作，再撤销这次退出托管，现有入口保持不变。')
         if later and record.get('assignment_before'):
@@ -1470,6 +1552,7 @@ def undo(operation_id, expected=None, home=None):
                     rmtree(directory)
                 extract_prefix('.skill-pilot/store/' + name)
         if not later:
+            projects.reverse(home, record['backup_id'])
             # Exact root/config/base restoration, keeping the new reversal commit.
             snapshot = json.loads((home / '.skill-pilot/backups' / record['backup_id'] / 'manifest.json').read_text())
             original_paths = snapshot['paths']

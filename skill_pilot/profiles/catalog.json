@@ -2,6 +2,7 @@
   "profiles": [
     {
       "id": "codex",
+      "project_link_root": ".agents/skills",
       "name": "Codex",
       "skill_roots": [
         ".agents/skills",
@@ -49,6 +50,7 @@
     },
     {
       "id": "claude",
+      "project_link_root": ".claude/skills",
       "name": "Claude",
       "skill_roots": [
         ".claude/skills"
@@ -83,6 +85,7 @@
     },
     {
       "id": "antigravity",
+      "project_link_root": ".agents/skills",
       "name": "Antigravity",
       "skill_roots": [
         ".gemini/config/skills"
@@ -122,6 +125,7 @@
     },
     {
       "id": "dsh",
+      "project_link_root": ".agents/skills",
       "name": "DSH",
       "skill_roots": [
         ".dsh/skills",
@@ -152,6 +156,7 @@
   "additional_profiles": [
     {
       "id": "cursor",
+      "project_link_root": ".agents/skills",
       "name": "Cursor",
       "skill_roots": [".cursor/skills", ".agents/skills"],
       "readonly_roots": [[".cursor/skills-cursor", "builtin"], [".cursor/plugins", "plugin"]],
@@ -171,6 +176,7 @@
     },
     {
       "id": "doubaowork",
+      "project_link_root": null,
       "name": "豆包工作",
       "skill_roots": ["Library/Application Support/DoubaoWork/Default/.doubaowork/agent_mode/workspace/.user_skills"],
       "readonly_roots": [["Library/Application Support/DoubaoWork/Default/.doubaowork/agent_mode/workspace/.skills", "builtin"]],
@@ -190,6 +196,7 @@
     },
     {
       "id": "workbuddy",
+      "project_link_root": null,
       "name": "WorkBuddy",
       "skill_roots": [".workbuddy/skills"],
       "readonly_roots": [

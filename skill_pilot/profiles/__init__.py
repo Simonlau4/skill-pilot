@@ -232,3 +232,8 @@ def new_session_agents(agent_ids, home=None, catalog=None):
                 'activation_note': activation_note(profile),
             })
     return result
+
+
+def project_link_roots(home):
+    builtins = {p['id']: p.get('project_link_root') for p in PROFILES + ADDITIONAL_PROFILES}
+    return {'.agents/skills'} | {builtins[p['id']] for p in managed(home) if builtins.get(p['id'])}

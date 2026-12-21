@@ -283,7 +283,7 @@ def backup(home, plan, checked, kind="organize"):
     backup_id = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%f")
     directory = checked(home / ".skill-pilot/backups" / backup_id)
     directory.mkdir(parents=True)
-    paths = plan["roots"] + [".skill-pilot/" + n for n in ("store", "bases", "registry.json", "agents.json")]
+    paths = plan["roots"] + [".skill-pilot/" + n for n in ("store", "bases", "registry.json", "agents.json", "projects.json")]
     for relative in list(paths):
         real = (home / relative).resolve()
         if real != home / relative and real.is_dir() and (kind != 'operation' or real.is_relative_to(home)):

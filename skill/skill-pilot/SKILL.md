@@ -61,3 +61,5 @@ description: 管理本机各 agent 的技能，查看和导出技能清单、打
 开发和只读检查真实主目录时，所有命令前加 `SKILL_PILOT_READ_ONLY=1`；此模式禁止写入，也不会自动安装或同步本技能。不要执行被管理技能里的脚本。
 
 Windows：从开始菜单打开 Skill Pilot。需要 Python 3.12+ 和 Windows 开发者模式。首次接入由用户在看板核对整理；安装工具本身不等于授权整理已有技能。Windows 版不自动升级飞书 CLI，按本机飞书规则手动处理。
+
+项目专用技能使用 `skill-pilot project list --json` 查看。添加现有业务文件夹用 `skill-pilot project add <文件夹> --name <名称>`，移除登记用 `skill-pilot project remove <项目编号或名称>`。两条命令先核对，再加 `--yes` 执行。使用 `list --project <项目>` 查看项目技能，使用 `assign`、`unassign` 或 `install` 的 `--project <项目>` 启用、撤下或安装。需要同时撤下全局分配时，给 `assign` 加 `--withdraw-global`，核对影响后再加 `--yes`。项目变更可用 `undo` 撤销。
