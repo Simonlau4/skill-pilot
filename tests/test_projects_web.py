@@ -113,3 +113,77 @@ class ProjectsWebTests(unittest.TestCase):
         row = next(s for s in table['skills'] if s['name'] == 'example')
         self.assertEqual(row['assigned_projects'], [project['id']])
         self.assertEqual(row['assigned_agents'], [])
+
+    def wait_job(self, job_id):
+        for _ in range(100):
+            jobs = self.call('/api/jobs')['items']
+            job = next(item for item in jobs if item['id'] == job_id)
+            if job['status'] in {'done', 'failed', 'attention'}:
+                return job
+            threading.Event().wait(0.02)
+        self.fail('后台任务超时未结束')
+
+    def test_project_only_assignment_records_project_message_not_unchanged(self):
+        project = self.add()
+        changes = [{'skill': 'example', 'project': project['id'], 'enabled': True}]
+        plan = self.call('/api/assignment/preview', {'changes': changes, 'recheck': True, 'review_external': True})
+        queued = self.call('/api/jobs', {
+            'kind': 'assignment',
+            'confirmed': True,
+            'changes': changes,
+            'seen': {
+                'changes': plan.get('changes', []),
+                'release_warnings': plan.get('release_warnings', []),
+                'dependency_warnings': plan.get('dependency_warnings', []),
+                'path_warnings': plan.get('path_warnings', []),
+            },
+        })
+        job = self.wait_job(queued['job']['id'])
+        self.assertEqual(job['status'], 'done', job)
+        self.assertNotIn('分配没有变化', job['message'])
+        self.assertIn('更新项目技能分配', job['message'])
+        logs = self.call('/api/log')
+        latest = next(item for item in logs if item['id'] == job['operations'][-1])
+        self.assertNotIn('分配没有变化', latest['message'])
+        self.assertIn('更新项目技能分配', latest['message'])
+        self.assertTrue(latest.get('projects_changed'))
+
+    def test_project_install_job_preserves_structured_project_copy_conflict(self):
+        from skill_pilot.scan import content_digest
+
+        project = self.add()
+        own = write_skill(self.project / '.agents/skills', name='qa-conflict', body='项目原件内容')
+        staged_root = self.home / '.skill-pilot' / 'tmp-review'
+        incoming = write_skill(staged_root, name='qa-conflict', body='仓库新版内容')
+        review = {
+            'id': 'review-project-conflict',
+            'temporary': str(staged_root),
+            'skills': [{
+                'name': 'qa-conflict',
+                'description': 'words',
+                'repository_path': 'qa-conflict',
+                'path': str(incoming),
+                'digest': content_digest(incoming),
+                'source': {'source': 'github', 'repository': 'example/repo'},
+            }],
+        }
+        self.server.install_reviews[review['id']] = review
+        queued = self.call('/api/jobs', {
+            'kind': 'install',
+            'confirmed': True,
+            'review_id': review['id'],
+            'skills': ['qa-conflict'],
+            'agents': [],
+            'project': project['id'],
+        })
+        job = self.wait_job(queued['job']['id'])
+        self.assertEqual(job['status'], 'attention', job)
+        self.assertEqual(job['attention'], 'conflict', job)
+        self.assertEqual(len(job['conflicts']), 1, job)
+        conflict = job['conflicts'][0]
+        self.assertEqual(conflict['skill'], 'qa-conflict')
+        self.assertEqual(conflict['project'], project['id'])
+        self.assertEqual(conflict['entry'], '.agents/skills/qa-conflict')
+        self.assertIn('独立入口', conflict['message'])
+        self.assertFalse(own.is_symlink())
+        self.assertIn('项目原件内容', (own / 'SKILL.md').read_text(encoding='utf-8'))

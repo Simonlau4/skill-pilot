@@ -3748,7 +3748,7 @@ function changeSummary(changes) {
 
 /* 后台的说法是“将给 Claude 加 2 个”；做完以后改成过去时。 */
 function pastTense(message) {
-  return String(message || '').replace(/将给/g, '给').replace(/将解除/g, '已解除').replace(/加 (\d+) 个/g, '加了 $1 个').replace(/撤下 (\d+) 个/g, '撤下了 $1 个');
+  return String(message || '').replace(/将给/g, '给').replace(/将解除/g, '已解除').replace(/将更新/g, '已更新').replace(/加 (\d+) 个/g, '加了 $1 个').replace(/撤下 (\d+) 个/g, '撤下了 $1 个');
 }
 
 /* 操作记录和完成提示直接写出是哪个技能，不用展开才知道。 */

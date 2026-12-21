@@ -1399,8 +1399,13 @@ class Dashboard(ThreadingHTTPServer):
             result = operations.install(review, names, parameters['agents'], home=self.home, project=parameters.get('project'))
             if result.get('conflicts'):
                 return {'status': 'attention', 'attention': 'conflict', 'review_id': parameters['review_id'],
-                        'conflicts': [{'skill': c['name'], 'agent': None,
-                                       **{k: c[k] for k in ('name', 'same_content', 'message')}} for c in result['conflicts']],
+                        'conflicts': [
+                            {'skill': c['skill'], 'agent': None,
+                             **{k: c[k] for k in ('project', 'entry', 'message') if k in c}}
+                            if 'project' in c else
+                            {'skill': c['name'], 'agent': None,
+                             **{k: c[k] for k in ('name', 'same_content', 'message')}}
+                            for c in result['conflicts']],
                         'message': result['message']}
         elif kind == 'update':
             with self.update_review(parameters['review_id']) as review:
