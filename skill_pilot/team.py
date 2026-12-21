@@ -1,6 +1,6 @@
 """Dashboard backend for the authenticated team skill store."""
 import base64
-from .platform_support import copytree, is_junction, rmtree
+from .platform_support import copytree, fcntl, is_junction, rmtree
 import copy
 import fnmatch
 import hashlib
@@ -12,6 +12,7 @@ import shutil
 from datetime import datetime, timezone
 import tempfile
 import threading
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -20,7 +21,7 @@ from http.client import HTTPException
 from pathlib import Path, PurePosixPath
 
 from . import projects
-from . import cleanup, diagnostics, feedback, labels, normalization, operations, profiles, relations, sharing, store, sync, tags, team_hub
+from . import cleanup, diagnostics, feedback, labels, normalization, operations, profiles, relations, sharing, skill_health as health, store, sync, tags, team_hub
 from .scan import SKIP_CONTENT, metadata
 from .sources import github, normalize
 from .store import git_tree, guard
@@ -28,6 +29,11 @@ from .store import git_tree, guard
 MAX_BODY = team_hub.MAX_BODY
 TIMEOUT = 10
 ACTIVITY_TIMEOUT = 3
+HEALTH_SYNC_INTERVAL = 1800
+HEALTH_ON_DEMAND_INTERVAL = 600
+HEALTH_UNSUPPORTED_COOLDOWN = 3600
+HEALTH_UNSUPPORTED = '分享站升级后可查看团队汇总。'
+HEALTH_SYNC_WARNING = '本机技能健康数据未能同步，当前显示分享站已有的统计。请刷新重试。'
 _FEEDBACK_RECEIPT_LOCK = threading.Lock()
 FORMAT_ERROR = '分享站的技能格式不对，请联系管理员检查。'
 PACKS_UNSUPPORTED = '分享站版本较旧，暂不能整理技能包，请联系管理员更新分享站。'
@@ -106,6 +112,11 @@ def _request(config, path, method='GET', data=None):
              team_hub.MAX_ACTIVITY_BODY if path == '/api/activity' else
              team_hub.MAX_RATING_BODY if path == '/api/ratings' else
              team_hub.MAX_INSTALL_BODY if path == '/api/installs/me' else MAX_BODY)
+    if path == '/api/skill-health/me':
+        limit = health.MAX_SKILL_HEALTH_BODY
+        body = json.dumps(data, ensure_ascii=False, separators=(',', ':')).encode('utf-8')
+        if len(body) > limit:
+            raise ValueError(f'技能健康上报超过 {limit // 1024} KB。')
     if path == '/api/packs/me':
         limit = team_hub.MAX_PACK_BODY
     if path == '/api/suggestions':
@@ -215,7 +226,8 @@ def _me(config, capabilities=False):
              'suggestions_supported': result.get('suggestions_supported') is True,
              'replaces_supported': result.get('replaces_supported') is True,
              'docs_supported': result.get('docs_supported') is True,
-             'discussions_supported': result.get('discussions_supported') is True} if capabilities else member)
+             'discussions_supported': result.get('discussions_supported') is True,
+             'skill_health_supported': result.get('skill_health_supported') is True} if capabilities else member)
 
 
 def status(home, config=None, strict=True):
@@ -484,6 +496,8 @@ def _catalog(config):
                 result[-1]['installs'] = card['installs']
             seen.add(card['key'])
         catalog = {'cards': sorted(result, key=lambda c: c['listings'][0]['updated_at'], reverse=True)}
+        if 'skill_health_supported' in data:
+            catalog['skill_health_supported'] = data['skill_health_supported'] is True
         if 'suggestions_summary' in data:
             summary = data['suggestions_summary']
             if (not isinstance(summary, dict) or not isinstance(summary.get('incoming_by_skill'), dict) or
@@ -614,6 +628,174 @@ def _local(row, registry):
             origin['member'] == row['member']['id'] and origin['name'] == name):
         return ('installed' if origin['version'] == source['version'] else 'update'), name
     return 'conflict', name
+
+
+def _health_package_version(root, executable_paths=None):
+    return team_hub.package_version({
+        relative: {**_file_fingerprint(path), 'executable': (
+            bool(path.stat().st_mode & 0o111) if executable_paths is None else relative in executable_paths)}
+        for relative, path in _publication_paths(root, [], skill=True)
+    })
+
+
+def _health_version_reader(config, row, raw_source, origin, mine):
+    if os.name != 'nt' or not row['source'].get('version'):
+        return _health_package_version
+    recorded = raw_source.get('team', {}).get('executable_paths') if origin['kind'] == 'team' and not mine else None
+    if isinstance(recorded, list) and all(isinstance(path, str) for path in recorded):
+        executable_paths = set(recorded)
+    else:
+        version = origin['version'] if origin['kind'] == 'team' and not mine else row['source']['version']
+        try:
+            _, files = _skill_package(config, row['member']['id'], row['name'], version)
+        except RequestError as error:
+            if error.status not in {404, 409}:
+                raise
+            # An older installation may predate the saved modes and its pinned manifest may be gone.
+            return lambda root: ''
+        executable_paths = {name for name, f in team_hub.skill_manifest(files).items() if f['executable']}
+    return lambda root: _health_package_version(root, executable_paths)
+
+
+def _health_records(home, config, member, data, timestamp, cards):
+    home = Path(home).resolve()
+    path = home / '.skill-pilot/registry.json'
+    if not health.within(path, home):
+        return []
+    try:
+        registry = json.loads(path.read_text(encoding='utf-8'))
+    except FileNotFoundError:
+        return []
+    names = {name for name in registry['skills'] if health.matches(health.NAME, name)}
+    totals = health.scan(home, names, data, timestamp)
+    records = []
+    for card in cards:
+        own = next((r for r in card['listings'] if r['member']['id'] == member['id']), None)
+        row = own or card['listings'][0]
+        source = row['source']
+        _, name = _local(row, registry)
+        if name not in names:
+            continue
+        skill = registry['skills'][name]
+        if skill.get('withdrawn'):
+            continue
+        origin = _origin(skill)
+        if source['kind'] == 'files':
+            matched_install = origin['kind'] == 'team' and origin['key'] == card['key']
+            if not matched_install and (not own or origin['kind'] == 'team'):
+                continue
+        elif source['kind'] == 'github':
+            if (origin['kind'] != 'github' or origin['repository'].lower() != source['repository'].lower() or
+                    PurePosixPath(origin['path']) != PurePosixPath(source['path'])):
+                continue
+        elif origin['kind'] != 'lark':
+            continue
+        version_for = _health_version_reader(config, row, skill.get('source', {}), origin, own is not None)
+        drift, version = health.local_drift(home, name, source, origin, own is not None, version_for)
+        if source['kind'] == 'files' and own and not matched_install:
+            if not version:
+                continue
+            published = {source['version'], *row.get('previous_versions', ())}
+            if version not in published:
+                base = home / '.skill-pilot/bases' / name
+                try:
+                    matches_base = (health.within(base, home) and base.is_dir() and not base.is_symlink() and
+                                    version_for(base) in published)
+                except (OSError, ValueError):
+                    matches_base = False
+                if not matches_base:
+                    continue
+        records.append({'card_key': card['key'], 'skill_name': row['name'], 'installed_version': version,
+                        'drift': drift, 'buckets': totals.get(health.digest(name), {})})
+    return records
+
+
+def _health_connection(home):
+    home = Path(home).resolve()
+    if not health.within(home / '.skill-pilot/team.json', home):
+        raise ValueError('分享站设置的位置不在主目录内。')
+    return _connection(home)
+
+
+def sync_skill_health(home, config=None, force=False, *, interval=HEALTH_ON_DEMAND_INTERVAL):
+    if not store.write_allowed(home):
+        return {'sent': False, 'reason': 'read_only'}
+    home = Path(home).resolve()
+    config = _health_connection(home) if config is None else config
+    connection = _connection_version(config)
+    # Serialize snapshots across CLI and dashboard processes, independently of installation writes.
+    with store.transaction(home / 'skill-health') as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        data = health.state(home)
+        now = time.time()
+        sync_state = data['sync']
+        for key, value in list(sync_state.items()):
+            if value.get('attempt', 0) < now - 86400:
+                del sync_state[key]
+        entry = sync_state.setdefault(connection, {})
+        if now < entry.get('unsupported_until', 0):
+            return {'sent': False, 'unsupported': True}
+        if not force and 0 <= now - entry.get('attempt', 0) < interval:
+            return {'sent': False, 'reason': 'recent', **({'warning': HEALTH_SYNC_WARNING} if entry.get('failed') else {})}
+        entry['attempt'] = now
+        try:
+            info = _me(config, capabilities=True)
+            if not info['skill_health_supported']:
+                raise RequestError(404, HEALTH_UNSUPPORTED)
+            catalog = _catalog(config)
+            timestamp = datetime.now(timezone.utc)
+            records = _health_records(home, config, info['member'], data, timestamp, catalog['cards'])
+            payload = {'schema_version': 1, 'device_hash': health.digest(data['device_salt'] + connection)[:16],
+                       'generated_at': timestamp.isoformat(), 'records': records}
+            health.validate_report(payload, timestamp)
+            # Persist the anonymous device identity before the first PUT so a retry replaces its snapshot.
+            health.save(home, data)
+            result = _request(config, '/api/skill-health/me', 'PUT', payload)
+        except (ValueError, OSError) as error:
+            if isinstance(error, RequestError) and error.status in {404, 405}:
+                entry['unsupported_until'] = time.time() + HEALTH_UNSUPPORTED_COOLDOWN
+                health.save(home, data)
+                return {'sent': False, 'unsupported': True}
+            entry['failed'] = True
+            health.save(home, data)
+            raise
+        if entry.pop('failed', False):
+            health.save(home, data)
+        return {'sent': result.get('saved') is True}
+
+
+def skill_health(home, days=7, sort='attention', sync=True, *, force=False):
+    days, sort = health.health_query(days, sort)
+    config = _health_connection(home)
+    outcome = {}
+    if sync and store.write_allowed(home):
+        try:
+            outcome = sync_skill_health(home, config, force=force)
+        except (ValueError, OSError):
+            if force:
+                raise
+            outcome['warning'] = HEALTH_SYNC_WARNING
+    if not outcome.get('unsupported'):
+        try:
+            report = _request(config, f'/api/skill-health?days={days}&sort={sort}')
+            if outcome.get('warning'):
+                report['message'] = outcome['warning']
+            return report
+        except RequestError as error:
+            if error.status not in {404, 405}:
+                raise
+    if force and not store.write_allowed(home):
+        return {'skill_health_supported': False, 'message': HEALTH_UNSUPPORTED}
+    info, catalog = _me(config, capabilities=True), _catalog(config)
+    timestamp = datetime.now(timezone.utc)
+    records = _health_records(home, config, info['member'], health.state(home), timestamp, catalog['cards'])
+    by_card = {record['card_key']: record for record in records}
+    cards = [card for card in catalog['cards'] if card['key'] in by_card]
+    member = info['member']['id']
+    reports = {health.digest(card['key']): [(member, any(row['member']['id'] == member for row in card['listings']),
+                                            by_card[card['key']])] for card in cards}
+    return {**health.ranking(cards, reports, timestamp, days, sort, {}), 'message': HEALTH_UNSUPPORTED,
+            'skill_health_supported': False}
 
 
 def _plan(card, cards, registry):
@@ -1076,6 +1258,7 @@ def catalog(home):
                'deliverables_supported': 'deliverables' in data, 'replaces_supported': info['replaces_supported'],
                'docs_supported': 'docs' in data or info['docs_supported'],
                'discussions_supported': 'discussion_counts' in data or info['discussions_supported'],
+               'skill_health_supported': info['skill_health_supported'] or data.get('skill_health_supported', False),
                'discussion_counts': data.get('discussion_counts', {}),
                'connection_id': _connection_version(config)[:16]}
     local_names = registry['skills'].keys() | registry.get('external_skills', {}).keys()
@@ -2000,7 +2183,7 @@ def _skill_manifest(config, member, name):
     return team_hub.skill_manifest(files)
 
 
-def package(config, member, name, version, destination, *, manifest_out=None):
+def package(config, member, name, version, destination, manifest_out=None):
     route, files = _skill_package(config, member, name, version)
     manifest = isinstance(files, dict)
     destination = Path(destination)
@@ -2055,11 +2238,15 @@ def install(home, key, member_id=None):
             source = row['source']
             path = Path(temporary) / name
             if source['kind'] == 'files' or 'version' in source:
-                package(config, row['member']['id'], name, source['version'], path)
+                manifest = {} if source['kind'] == 'files' and os.name == 'nt' else None
+                package(config, row['member']['id'], name, source['version'], path, manifest)
                 if source['kind'] == 'files':
                     origin = {'source': '团队商店', 'team': {'member': row['member']['id'],
                         'member_name': row['member']['name'], 'name': name, 'version': source['version'],
                         'key': team_hub.listing_key(row['member']['id'], row)}}
+                    if manifest is not None:
+                        origin['team']['executable_paths'] = sorted(relative for relative, f in manifest.items()
+                                                                    if f['executable'])
                 else:
                     origin = {'source': 'https://github.com/' + source['repository'] + '.git',
                         'repository': source['repository'], 'source_path': source['path'],

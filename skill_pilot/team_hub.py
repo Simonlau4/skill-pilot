@@ -27,7 +27,7 @@ from http.client import HTTPException
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-from . import feedback, sharing, tags
+from . import feedback, sharing, skill_health, tags
 from .scan import metadata
 
 MAX_BODY = 20 * 1024 * 1024
@@ -36,6 +36,9 @@ MAX_INSTALL_BODY = 64 * 1024
 MAX_PACK_BODY = 64 * 1024
 MAX_JOIN_BODY = 4096
 MAX_ACTIVITY_BODY = 1024
+MAX_SKILL_HEALTH_BODY = skill_health.MAX_SKILL_HEALTH_BODY
+SKILL_HEALTH_RETENTION_DAYS = skill_health.SKILL_HEALTH_RETENTION_DAYS
+SKILL_HEALTH_MAX_BYTES = skill_health.SKILL_HEALTH_MAX_BYTES
 ACTIVITY_RETENTION_DAYS = 90
 ACTIVITY_MAX_BYTES = 1024 * 1024
 INLINE_MAX_FILES = 300
@@ -1298,6 +1301,16 @@ class HubStore:
                     remaining_keys.add(f'deliverable:{oid}:{did}')
                 for doc_id in self._doc_item_stems(oid).values():
                     remaining_keys.add(f'doc:{oid}:{doc_id}')
+            health_path = self.data / 'skill-health.json'
+            try:
+                health = self._health_state()
+            except (ValueError, OSError):
+                health = None
+                print('提示：技能健康记录无法读取，已保留原文件。', file=sys.stderr, flush=True)
+            if health:
+                health['members'].pop(self._health_member(health, member_id), None)
+                health = self._prune_health(health, _activity_time(now()), remaining_keys)
+                changes[health_path] = health
             discussions = self._discussions(strict=False)
             disc_changed = False
             if discussions is not None:
@@ -1417,6 +1430,159 @@ class HubStore:
         if with_mine:
             payload['with_mine'] = sorted(with_mine)
         return payload
+
+    def _health_state(self):
+        path = self.data / 'skill-health.json'
+        try:
+            with path.open('rb') as stream:
+                raw = stream.read(SKILL_HEALTH_MAX_BYTES + 1)
+        except FileNotFoundError:
+            return None
+        if len(raw) > SKILL_HEALTH_MAX_BYTES:
+            raise ValueError('技能健康记录超过存储上限。')
+        try:
+            data = json.loads(raw)
+            if not skill_health.keys(data, ('hub_salt', 'members')) or not skill_health.matches(
+                    r'[0-9a-f]{64}', data['hub_salt']):
+                raise ValueError
+            for member, devices in data['members'].items():
+                if not skill_health.matches(r'[0-9a-f]{16}', member):
+                    raise ValueError
+                for device, slot in devices.items():
+                    if (not skill_health.matches(r'[0-9a-f]{16}', device) or
+                            not skill_health.keys(slot, ('generated_at', 'seen_day', 'cards')) or
+                            not skill_health.valid_day(slot['seen_day'])):
+                        raise ValueError
+                    skill_health.utc_time(slot['generated_at'])
+                    for key, record in slot['cards'].items():
+                        if (not skill_health.matches(r'[0-9a-f]{64}', key) or
+                                not skill_health.keys(record, ('drift', 'buckets')) or
+                                not skill_health.valid_drift(record['drift']) or
+                                any(not skill_health.valid_day(day) or not skill_health.valid_counts(bucket)
+                                    for day, bucket in record['buckets'].items())):
+                            raise ValueError
+            return data
+        except (ValueError, TypeError, KeyError, AttributeError, RecursionError, OverflowError):
+            raise ValueError('技能健康记录格式不正确。') from None
+
+    @staticmethod
+    def _health_member(state, member_id):
+        return hmac.new(bytes.fromhex(state['hub_salt']), member_id.encode(), hashlib.sha256).hexdigest()[:16]
+
+    def _prune_health(self, state, timestamp, card_keys):
+        low, high = skill_health.bounds(timestamp.date(), SKILL_HEALTH_RETENTION_DAYS)
+        allowed = {skill_health.digest(key) for key in card_keys}
+        slots = [(member, device, slot) for member, devices in state['members'].items()
+                 for device, slot in devices.items()]
+        by_day = {}
+        for _, _, slot in slots:
+            for key, record in list(slot['cards'].items()):
+                if key not in allowed:
+                    del slot['cards'][key]
+                    continue
+                record['buckets'] = {day: bucket for day, bucket in record['buckets'].items() if low <= day <= high}
+                for day in record['buckets']:
+                    by_day.setdefault(day, []).append(record['buckets'])
+                if not low <= slot['seen_day'] <= high:
+                    record['drift'] = dict(skill_health.DRIFT)
+
+        def compact():
+            for member, device, slot in slots:
+                for key, record in list(slot['cards'].items()):
+                    if not record['buckets'] and not record['drift']['drifted']:
+                        del slot['cards'][key]
+                devices = state['members'].get(member, {})
+                if not slot['cards']:
+                    devices.pop(device, None)
+                if not devices:
+                    state['members'].pop(member, None)
+
+        def oversize():
+            return len(json.dumps(state, ensure_ascii=False, indent=2).encode('utf-8')) + 1 > SKILL_HEALTH_MAX_BYTES
+
+        compact()
+        for day in sorted(by_day):
+            if not oversize():
+                break
+            for buckets in by_day[day]:
+                buckets.pop(day, None)
+            compact()
+        if oversize():
+            # A file can also fill with drift-only reports. Remove the oldest device snapshots.
+            for member, device, slot in sorted(slots, key=lambda entry: entry[2]['seen_day']):
+                state['members'].get(member, {}).pop(device, None)
+                if not state['members'].get(member):
+                    state['members'].pop(member, None)
+                if not oversize():
+                    break
+        return state
+
+    def _cleanup_skill_health(self):
+        try:
+            state = self._health_state()
+            if state:
+                before = json.dumps(state)
+                self._prune_health(state, _activity_time(now()), (card['key'] for card in self._catalog()['cards']))
+                if json.dumps(state) != before:
+                    atomic_write(self.data / 'skill-health.json', state)
+        except (ValueError, OSError):
+            print('提示：技能健康记录无法清理，已保留原文件。', file=sys.stderr, flush=True)
+
+    def _put_skill_health(self, member_id, payload):
+        timestamp = _activity_time(now())
+        try:
+            skill_health.validate_report(payload, timestamp)
+        except (ValueError, OverflowError):
+            raise HubError(400, '技能健康上报格式不正确。') from None
+        cards = {card['key']: {row['name'] for row in card['listings']} for card in self._catalog()['cards']}
+        state = self._health_state() or {'hub_salt': secrets.token_hex(32), 'members': {}}
+        devices = state['members'].setdefault(self._health_member(state, member_id), {})
+        device = payload['device_hash']
+        slot = devices.get(device)
+        generated = skill_health.utc_time(payload['generated_at'])
+        if slot and generated < skill_health.utc_time(slot['generated_at']):
+            return {'saved': False}
+        low, _ = skill_health.bounds(timestamp.date(), skill_health.LOCAL_DAYS)
+        records = {key: {'drift': dict(skill_health.DRIFT), 'buckets': dict(r['buckets'])}
+                   for key, r in (slot['cards'].items() if slot else ())}
+        accepted = 0
+        for record in payload['records']:
+            if record['skill_name'] not in cards.get(record['card_key'], ()):
+                continue
+            entry = records.setdefault(skill_health.digest(record['card_key']), {'buckets': {}})
+            entry['drift'] = record['drift']
+            entry['buckets'] = {day: b for day, b in entry['buckets'].items() if day < low}
+            entry['buckets'].update(record['buckets'])
+            accepted += 1
+        devices[device] = {'generated_at': generated.isoformat(), 'seen_day': timestamp.date().isoformat(),
+                           'cards': records}
+        self._prune_health(state, timestamp, cards)
+        atomic_write(self.data / 'skill-health.json', state)
+        return {'saved': True, 'accepted': accepted}
+
+    def _health_summary(self, days, sort):
+        days, sort = skill_health.health_query(days, sort)
+        timestamp = _activity_time(now())
+        cards = self._catalog()['cards']
+        state = self._health_state()
+        reports, pending = {}, {}
+        if state:
+            self._prune_health(state, timestamp, (card['key'] for card in cards))
+            authors = {skill_health.digest(card['key']): {self._health_member(state, row['member']['id'])
+                                                          for row in card['listings']} for card in cards}
+            for member, devices in state['members'].items():
+                for slot in devices.values():
+                    for key, record in slot['cards'].items():
+                        reports.setdefault(key, []).append((member, member in authors[key], record))
+        for suggestion in self._suggestions():
+            if suggestion['status'] == 'pending':
+                key = suggestion['card_key']
+                pending[key] = pending.get(key, 0) + 1
+        return skill_health.ranking(cards, reports, timestamp, days, sort, pending)
+
+    def health_summary(self, days=7, sort='attention'):
+        with self.locked():
+            return self._health_summary(days, sort)
 
     def _activity(self):
         path = self.data / 'activity.json'
@@ -1622,7 +1788,8 @@ class HubStore:
                 for mid in members)
         stored = set(installs.get(member_id, [])) & cards.keys()
         counted_for_me = stored if member_id in with_mine else (stored | own_cards)
-        result = {'cards': sorted(cards.values(), key=lambda c: c['listings'][0]['updated_at'], reverse=True),
+        result = {'skill_health_supported': True,
+                  'cards': sorted(cards.values(), key=lambda c: c['listings'][0]['updated_at'], reverse=True),
                 'packs': sorted([p for m in members.values() for p in self._public_packs(m, member_listings[m['id']])],
                                 key=lambda p: p['updated_at'], reverse=True),
                 'my_installs': sorted(stored - own_cards),
@@ -3000,7 +3167,7 @@ class Handler(BaseHTTPRequestHandler):
                 self.close_connection = True  # The viewer cancelled, e.g. a video scrolled away.
 
     def _read_json_body(self, limit, too_large=None, *, incomplete_msg='配置文件没有传完整，请重新上传。',
-                        invalid_msg='配置文件没能读懂，请重新导出。'):
+                        invalid_msg='配置文件没能读懂，请重新导出。', strict_keys=False):
         length = self._length(limit, too_large or ('上架内容超过 20 MB，请分批上架。' if limit == MAX_BODY else
                               '评价内容超过 64 KB，请缩短后重试。' if limit == MAX_RATING_BODY else
                               '加入信息超过 4096 字节，请缩短后重试。'))
@@ -3012,8 +3179,14 @@ class Handler(BaseHTTPRequestHandler):
             raise HubError(400, incomplete_msg)
         def invalid_constant(value):
             raise ValueError
+        def unique_keys(pairs):
+            result = dict(pairs)
+            if len(result) != len(pairs):
+                raise ValueError
+            return result
         try:
-            data = json.loads(body.decode('utf-8'), parse_constant=invalid_constant)
+            data = json.loads(body.decode('utf-8'), parse_constant=invalid_constant,
+                              object_pairs_hook=unique_keys if strict_keys else None)
         except (ValueError, UnicodeError, RecursionError):
             raise HubError(400, invalid_msg) from None
         if not isinstance(data, dict):
@@ -3058,7 +3231,14 @@ class Handler(BaseHTTPRequestHandler):
             discussion_item = re.fullmatch(r'/api/discussions/([0-9a-f]{32})', path)
             query = urllib.parse.parse_qs(address.query, keep_blank_values=True)
             activity_days = 30
-            if path == '/api/suggestions' and self.command == 'GET':
+            if path == '/api/skill-health' and self.command == 'GET':
+                if query.keys() - {'days', 'sort'} or any(len(v) != 1 for v in query.values()):
+                    raise HubError(404, '没有这个分享站地址，请核对后重试。')
+                try:
+                    health_days, health_sort = skill_health.query_params(query)
+                except ValueError as error:
+                    raise HubError(400, str(error)) from None
+            elif path == '/api/suggestions' and self.command == 'GET':
                 role = query.get('role', ['all'])[0]
                 status = query.get('status', ['pending'])[0]
                 skill = query.get('skill', [''])[0]
@@ -3091,8 +3271,8 @@ class Handler(BaseHTTPRequestHandler):
                        {'GET', 'POST'} if path in {'/api/activity', '/api/suggestions', '/api/discussions'} else
                        {'POST'} if suggestion and suggestion[2] else {'GET', 'DELETE'} if suggestion else
                        {'DELETE'} if discussion_item else
-                       {'GET'} if path in {'/api/me', '/api/catalog'} or package or deliverable or served or feedback_att or doc_item or doc_served else
-                       {'PUT'} if path in {'/api/listings/me', '/api/installs/me', '/api/packs/me'} or blob else
+                       {'GET'} if path in {'/api/me', '/api/catalog', '/api/skill-health'} or package or deliverable or served or feedback_att or doc_item or doc_served else
+                       {'PUT'} if path in {'/api/listings/me', '/api/installs/me', '/api/packs/me', '/api/skill-health/me'} or blob else
                        {'DELETE'} if listing else
                        {'PUT', 'DELETE'} if path == '/api/ratings' or mine or doc_mine else set())
             if not allowed:
@@ -3142,6 +3322,10 @@ class Handler(BaseHTTPRequestHandler):
                     if path == '/api/activity' and self.command == 'POST' else
                     self._read_body(MAX_INSTALL_BODY, '上报内容超过 64 KB，请缩短后重试。')
                     if path == '/api/installs/me' else
+                    self._read_json_body(MAX_SKILL_HEALTH_BODY,
+                                         f'技能健康上报超过 {MAX_SKILL_HEALTH_BODY // 1024} KB。',
+                                         strict_keys=True)[0]
+                    if path == '/api/skill-health/me' else
                     self._read_body(MAX_PACK_BODY, '技能包内容超过 64 KB，请缩短后重试。')
                     if path == '/api/packs/me' else
                     self._read_body(MAX_MANIFEST_BODY, '成品清单超过 1 MB，请减少文件数量。')
@@ -3179,7 +3363,8 @@ class Handler(BaseHTTPRequestHandler):
                               'suggestions_supported': True,
                               'replaces_supported': True,
                               'docs_supported': True,
-                              'discussions_supported': True}
+                              'discussions_supported': True,
+                              'skill_health_supported': True}
                 elif path == '/api/discussions':
                     result = (store._post_discussion(member, data) if self.command == 'POST' else
                               store._list_discussions(member['id'], disc_type, disc_key))
@@ -3205,6 +3390,10 @@ class Handler(BaseHTTPRequestHandler):
                         ]
                 elif path == '/api/catalog':
                     result = store._catalog(member['id'], skill_files)
+                elif path == '/api/skill-health':
+                    result = store._health_summary(health_days, health_sort)
+                elif path == '/api/skill-health/me':
+                    result = store._put_skill_health(member['id'], data)
                 elif path == '/api/activity':
                     result = (store._record_activity(member['id']) if self.command == 'POST' else
                               store._activity_summary(days=activity_days))
@@ -3266,6 +3455,7 @@ class HubServer(ThreadingHTTPServer):
             members = self.store._members()
             self.store._cleanup_feedback_orphans()
             self.store._cleanup_expired_activity()
+            self.store._cleanup_skill_health()
             for member in members:
                 try:
                     self.store._collect_blobs(member['id'], min_age=ORPHAN_BLOB_TTL_SECONDS)
@@ -3312,6 +3502,8 @@ def run(args):
         print('成员编号\t显示名\t创建时间' if members else '还没有成员，请先添加。')
         for member in members:
             print('\t'.join(member[key] for key in ('id', 'name', 'created_at')))
+    elif args.hub_command == 'health':
+        skill_health.print_ranking(store.health_summary(args.days, args.sort), args.json)
     elif args.hub_command == 'activity':
         report = store.activity_summary(days=args.days)
         if args.json:
