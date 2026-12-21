@@ -1,0 +1,360 @@
+"""团队页「健康排行」视图前端静态与行为单测：只读本地静态资源，不启动看板，也不联网。"""
+from __future__ import annotations
+
+import re
+import subprocess
+import unittest
+
+from tests.test_governance_lints import BANNED_UI_JARGON, EMOJI_ICON_RE
+from tests.test_nav_static import STATIC, extract_function
+
+
+def line(source: str, prefix: str) -> str:
+    match = re.search(re.escape(prefix) + r'[^\n]+', source)
+    assert match is not None, f'未找到 {prefix}'
+    return match.group(0)
+
+
+def const_block(source: str, prefix: str) -> str:
+    start = source.index(prefix)
+    end = source.index('];', start) + 2
+    return source[start:end]
+
+
+def block(source: str, signature: str) -> str:
+    start = source.index(signature)
+    return source[start:source.index('\n}\n', start) + 2]
+
+
+class SkillHealthStaticTests(unittest.TestCase):
+    def test_html_rail_tab_order_and_privacy_hint(self) -> None:
+        html = (STATIC / 'index.html').read_text(encoding='utf-8')
+        rail_match = re.search(r'<div id="store-views"[^>]*>([\s\S]*?)</div>', html)
+        self.assertIsNotNone(rail_match, '未找到 #store-views')
+        tabs = re.findall(r'id="(store-tab-[a-z]+)"', rail_match.group(1))
+        self.assertEqual(
+            tabs,
+            [
+                'store-tab-overview',
+                'store-tab-deliverables',
+                'store-tab-docs',
+                'store-tab-packs',
+                'store-tab-skills',
+                'store-tab-github',
+                'store-tab-health',
+            ],
+            '既有 6 个 tab 顺序必须保持不变，健康排行必须追加在末尾',
+        )
+        health_btn = re.search(r'<button id="store-tab-health"[^>]*>[\s\S]*?</button>', rail_match.group(1))
+        self.assertIsNotNone(health_btn)
+        btn_html = health_btn.group(0)
+        for marker in (
+            'class="rail-item team-rail-item"',
+            'role="tab"',
+            'data-store-view="health"',
+            'aria-controls="team-tabpanel"',
+            'aria-selected="false"',
+            'hidden',
+            'id="store-nav-health-n"',
+            '健康排行',
+        ):
+            self.assertIn(marker, btn_html)
+
+        note_match = re.search(r'<p id="team-note"[\s\S]*?</p>', html)
+        self.assertIsNotNone(note_match)
+        self.assertIn(
+            '仅汇总已上架团队技能的调用次数、报错次数与本地是否改过版，不上传任何对话内容、文件路径或个人未上架技能',
+            note_match.group(0),
+        )
+
+    def test_css_responsive_container_rules_and_no_banned_copy(self) -> None:
+        css = (STATIC / 'app.css').read_text(encoding='utf-8')
+        for marker in (
+            '.health-view',
+            '.health-table',
+            'font-variant-numeric: tabular-nums',
+            '@container team-main (inline-size < 760px)',
+            '@container team-main (inline-size < 680px)',
+            '.health-table tbody td[data-label]::before',
+        ):
+            self.assertIn(marker, css)
+
+        source = (STATIC / 'app.js').read_text(encoding='utf-8')
+        health_slice = source[source.index('const STORE_HEALTH_DAYS ='):source.index('function primeDeliverableCovers(')]
+        for pat in BANNED_UI_JARGON:
+            self.assertIsNone(re.search(pat, health_slice, flags=re.IGNORECASE), f'健康排行文案含禁用词：{pat}')
+        self.assertEqual(EMOJI_ICON_RE.findall(health_slice), [], '健康排行不得使用 emoji')
+        self.assertNotIn('助手', health_slice)
+
+    def test_rail_hides_health_on_legacy_hub_and_shows_attention_count(self) -> None:
+        source = (STATIC / 'app.js').read_text(encoding='utf-8')
+        parts = [
+            line(source, 'const number = value => '),
+            line(source, 'const escape = value => '),
+            extract_function(source, 'function storeHealthAttentionCount('),
+            extract_function(source, 'function renderTeamRail('),
+        ]
+        script = '\n'.join(parts) + r'''
+const assert = require('assert');
+const tabs = ['overview', 'deliverables', 'docs', 'packs', 'skills', 'github', 'health'].map(view => ({
+  dataset: {storeView: view},
+  hidden: view !== 'overview' && view !== 'skills',
+  tabIndex: -1,
+  attrs: {},
+  setAttribute(k, v) { this.attrs[k] = v; },
+}));
+const counts = {};
+const nodes = {
+  'store-views': {querySelectorAll: () => tabs},
+  'store-nav-deliverables-n': counts.deliverables = {textContent: ''},
+  'store-nav-docs-n': counts.docs = {textContent: ''},
+  'store-nav-packs-n': counts.packs = {textContent: ''},
+  'store-nav-skills-n': counts.skills = {textContent: ''},
+  'store-nav-github-n': counts.github = {textContent: ''},
+  'store-nav-health-n': counts.health = {textContent: ''},
+  'team-rail-groups-wrap': {hidden: true},
+  'team-rail-groups': {},
+};
+const $ = id => nodes[id] || null;
+const syncTeamRailOrientation = () => {};
+const githubRepos = () => [];
+const storeDocs = () => [];
+const storeGroups = () => [];
+const glideSelection = () => {};
+const renderButtons = () => {};
+const storeQuery = () => '';
+
+// 老版分享站：隐藏健康排行并把停留在 health 的视图回落到 overview
+const state = {
+  store: {cards: []},
+  storeView: 'health',
+  storeMine: false,
+  storeGroup: '',
+  storeHealth: null,
+};
+renderTeamRail([]);
+const healthTab = tabs.find(t => t.dataset.storeView === 'health');
+assert.equal(healthTab.hidden, true);
+assert.equal(state.storeView, 'overview');
+assert.equal(counts.health.textContent, '');
+
+// 新版分享站：显示健康排行并展示需关注技能数
+state.store = {cards: [], skill_health_supported: true};
+state.storeView = 'health';
+state.storeHealth = {
+  items: [
+    {rework_invocations: 2, error_invocations: 0, drifted_members: 0},
+    {rework_invocations: 0, error_invocations: 1, drifted_members: 0},
+    {rework_invocations: 0, error_invocations: 0, drifted_members: 1},
+    {rework_invocations: 0, error_invocations: 0, drifted_members: 0},
+  ],
+};
+renderTeamRail([]);
+assert.equal(healthTab.hidden, false);
+assert.equal(healthTab.attrs['aria-selected'], 'true');
+assert.equal(healthTab.tabIndex, 0);
+assert.equal(counts.health.textContent, '3');
+'''
+        result = subprocess.run(['node', '-e', script], capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    def test_health_view_states_rendering_and_xss_escaping(self) -> None:
+        source = (STATIC / 'app.js').read_text(encoding='utf-8')
+        parts = [
+            line(source, 'const escape = value => '),
+            line(source, 'const icon = (name'),
+            line(source, 'const number = value => '),
+            line(source, 'const emptyInner = '),
+            const_block(source, 'const STORE_HEALTH_DAYS ='),
+            const_block(source, 'const STORE_HEALTH_SORTS ='),
+            const_block(source, 'const STORE_HEALTH_BREAKDOWN ='),
+            line(source, 'const STORE_HEALTH_PRIVACY = '),
+            extract_function(source, 'function storeHealthAttentionCount('),
+            extract_function(source, 'function formatHealthRate('),
+            extract_function(source, 'function storeHealthDeltaHtml('),
+            extract_function(source, 'function storeHealthBreakdownText('),
+            extract_function(source, 'function storeHealthDriftHtml('),
+            extract_function(source, 'function storeHealthRowHtml('),
+            extract_function(source, 'function storeHealthViewHtml('),
+        ]
+        script = '\n'.join(parts) + r'''
+const assert = require('assert');
+let readOnly = false;
+const teamReadOnly = () => readOnly;
+const state = {
+  storeHealthDays: 7,
+  storeHealthSort: 'attention',
+  storeHealth: null,
+  storeHealthLoading: true,
+  storeHealthError: '',
+};
+
+// 加载态
+const loadingHtml = storeHealthViewHtml();
+assert(loadingHtml.includes('正在读取团队技能健康排行…'));
+assert(loadingHtml.includes('#sp-lock'));
+assert(loadingHtml.includes('不上传任何对话内容、文件路径或个人未上架技能'));
+assert(loadingHtml.includes('同步并刷新'));
+
+// 错误态（转义）
+state.storeHealthLoading = false;
+state.storeHealthError = '<img src=x> 连接失败';
+const errHtml = storeHealthViewHtml();
+assert(errHtml.includes('&lt;img src=x&gt; 连接失败'));
+assert(errHtml.includes('data-health-retry'));
+
+// 空态
+state.storeHealthError = '';
+state.storeHealth = {window_days: 7, summary: {tracked_cards: 0, total_invocations: 0}, items: []};
+const emptyHtml = storeHealthViewHtml();
+assert(emptyHtml.includes('近 7 天还没有可统计的团队技能'));
+
+// 完整排行渲染 + 非致命告警 + 只读模式
+readOnly = true;
+state.storeHealthDays = 30;
+state.storeHealthSort = 'rework';
+state.storeHealth = {
+  window_days: 30,
+  message: '本机同步暂时失败：<script>alert(1)</script>',
+  summary: {tracked_cards: 2, active_cards: 2, total_invocations: 25, rework_cards: 1, drifted_cards: 1},
+  items: [
+    {
+      card_key: 'team:abc:weekly-report',
+      name: 'weekly-report',
+      title: '<b>周报生成</b>',
+      author_name: '示例成员',
+      active_members: 4,
+      invocations: 20,
+      prev_invocations: 12,
+      invocation_delta: 8,
+      error_invocations: 5,
+      script_errors: 8,
+      error_rate: 0.25,
+      rework_invocations: 4,
+      rework_rate: 0.2,
+      rework_breakdown: {abort: 1, correction: 1, thrash: 2, patch: 0},
+      drifted_members: 2,
+      pending_suggestions_count: 0,
+      drift_summary: {skill_md_members: 2, scripts_members: 1, max_changed_files: 2, total_changed_lines: 34},
+      author_unpushed_draft: false,
+    },
+    {
+      card_key: 'team:abc:notes',
+      name: 'notes',
+      title: '纪要整理',
+      author_name: '成员乙',
+      active_members: 2,
+      invocations: 5,
+      prev_invocations: 8,
+      invocation_delta: -3,
+      error_invocations: 0,
+      script_errors: 0,
+      error_rate: 0,
+      rework_invocations: 0,
+      rework_rate: 0,
+      rework_breakdown: {abort: 0, correction: 0, thrash: 0, patch: 0},
+      drifted_members: 1,
+      pending_suggestions_count: 2,
+      drift_summary: {skill_md_members: 1, scripts_members: 0, max_changed_files: 1, total_changed_lines: 4},
+      author_unpushed_draft: true,
+    },
+  ],
+};
+const fullHtml = storeHealthViewHtml();
+assert(fullHtml.includes('刷新汇总'), '只读模式下按钮文案应降级为刷新汇总');
+assert(fullHtml.includes('data-health-days="30" aria-pressed="true"'));
+assert(fullHtml.includes('data-health-sort="rework" aria-pressed="true"'));
+assert(fullHtml.includes('&lt;script&gt;alert(1)&lt;/script&gt;'));
+assert(!fullHtml.includes('<script>alert(1)'));
+assert(fullHtml.includes('&lt;b&gt;周报生成&lt;/b&gt;'));
+assert(fullHtml.includes('较上期 +8'));
+assert(fullHtml.includes('较上期 -3'));
+assert(fullHtml.includes('20.0%'));
+assert(fullHtml.includes('4/20 · 中断 1 · 纠偏 1 · 报错拉锯 2'));
+assert(fullHtml.includes('25.0%'));
+assert(fullHtml.includes('5/20 · 共 8 次'));
+assert(fullHtml.includes('改了说明与脚本'));
+assert(fullHtml.includes('可邀请提交改进建议'));
+assert(fullHtml.includes('已有 2 条待审建议'));
+assert(fullHtml.includes('作者本地有草稿'));
+assert(fullHtml.includes('data-health-open="team:abc:weekly-report"'));
+assert(fullHtml.includes('data-health-row="team:abc:weekly-report"'));
+assert(fullHtml.includes('table class="grid health-table"'));
+'''
+        result = subprocess.run(['node', '-e', script], capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    def test_load_store_health_sync_fallback_and_click_bindings(self) -> None:
+        source = (STATIC / 'app.js').read_text(encoding='utf-8')
+        parts = [
+            const_block(source, 'const STORE_HEALTH_SORTS ='),
+            'let storeHealthSequence = 0;',
+            block(source, 'async function loadStoreHealth('),
+        ]
+        script = '\n'.join(parts) + r'''
+const assert = require('assert');
+const calls = [], toasts = [];
+let renders = 0, readOnly = false;
+const teamReadOnly = () => readOnly;
+const renderTeam = () => { renders++; };
+const toast = item => { toasts.push(item); };
+const state = {
+  page: 'team',
+  storeView: 'health',
+  store: {skill_health_supported: true},
+  storeHealthDays: 7,
+  storeHealthSort: 'attention',
+  storeHealth: null,
+  storeHealthLoading: false,
+  storeHealthError: '',
+  storeHealthErrorId: '',
+};
+let mockApi = async (url, body) => {
+  calls.push([url, body]);
+  return {window_days: 7, summary: {tracked_cards: 1, total_invocations: 3}, items: []};
+};
+const api = (url, body) => mockApi(url, body);
+
+(async () => {
+  // 默认拉取
+  await loadStoreHealth();
+  assert.deepEqual(calls[0], ['/api/team/health?days=7&sort=attention', undefined]);
+  assert.equal(state.storeHealthLoading, false);
+  assert.equal(state.storeHealthError, '');
+
+  // 切换周期与排序 + 手动同步
+  state.storeHealthDays = 30;
+  state.storeHealthSort = 'drift';
+  await loadStoreHealth({force: true});
+  assert.deepEqual(calls[1], ['/api/team/health/sync', {days: 30, sort: 'drift'}]);
+  assert.equal(toasts.at(-1).text, '已同步并刷新健康排行。');
+
+  // 只读模式手动刷新反馈
+  readOnly = true;
+  await loadStoreHealth({force: true});
+  assert.equal(toasts.at(-1).text, '只读预览下已刷新团队汇总，未上报本机统计。');
+  readOnly = false;
+
+  // 老分享站降级
+  mockApi = async () => ({skill_health_supported: false, message: '分享站升级后可查看团队汇总'});
+  await loadStoreHealth();
+  assert.equal(state.store.skill_health_supported, false);
+  assert.equal(state.storeHealth, null);
+  assert.equal(toasts.at(-1).text, '分享站升级后可查看团队汇总');
+})().catch(error => { console.error(error); process.exitCode = 1; });
+'''
+        result = subprocess.run(['node', '-e', script], capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+        # 验证点击事件与详情抽屉联动绑定
+        shelves = extract_function(source, 'function renderStoreShelves(')
+        self.assertIn("if (state.storeView === 'health') { box.innerHTML = storeHealthViewHtml(); return; }", shelves)
+        self.assertIn("event.target.closest('[data-health-days]')", source)
+        self.assertIn("event.target.closest('[data-health-sort]')", source)
+        self.assertIn("event.target.closest('[data-health-sync]')", source)
+        self.assertIn("openStoreDetail(healthOpen.dataset.healthOpen, healthOpen)", source)
+        self.assertIn("openStoreDetail(healthRow.dataset.healthRow, healthRow.querySelector('[data-health-open]') || healthRow)", source)
+
+
+if __name__ == '__main__':
+    unittest.main()

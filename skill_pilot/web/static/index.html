@@ -643,7 +643,7 @@
             <p id="team-note" class="note-line">
               <svg class="ico" aria-hidden="true" focusable="false"><use href="#sp-lock"/></svg>
               <span>连接信息仅保存在本机；技能仅在点击“上架”后上传。</span>
-              <button type="button" class="hint" data-hint="分享站仅接收所选技能的名称、说明与推荐语；自制或修改过的技能将包含文件，疑似含密钥或密码的文件会被拦截。AI 服务密钥与本机目录不上传。显示名称供同事识别；连接口令由管理员提供。"></button>
+              <button type="button" class="hint" data-hint="分享站仅接收所选技能的名称、说明与推荐语；自制或修改过的技能将包含文件，疑似含密钥或密码的文件会被拦截。健康排行仅汇总已上架团队技能的调用次数、报错次数与本地是否改过版，不上传任何对话内容、文件路径或个人未上架技能。AI 服务密钥与本机目录不上传。显示名称供同事识别；连接口令由管理员提供。"></button>
             </p>
             <p class="row-wrap"><button id="team-save" class="btn btn-primary">保存并连接</button>
               <button id="team-goto" type="button" class="link-btn" hidden>前往团队</button></p>
@@ -813,6 +813,9 @@
           </button>
           <button id="store-tab-github" class="rail-item team-rail-item" type="button" role="tab" data-store-view="github" aria-controls="team-tabpanel" aria-selected="false" hidden>
             <span class="team-rail-label">GitHub 热门</span><span id="store-nav-github-n" class="team-rail-count"></span>
+          </button>
+          <button id="store-tab-health" class="rail-item team-rail-item" type="button" role="tab" data-store-view="health" aria-controls="team-tabpanel" aria-selected="false" hidden>
+            <span class="team-rail-label">健康排行</span><span id="store-nav-health-n" class="team-rail-count"></span>
           </button>
         </div>
         <div class="rail-list team-rail-mine">
