@@ -55,7 +55,7 @@ function renderButtons(container, markup, key) {
     if (container.children[index] !== button) container.insertBefore(button, container.children[index] || null);
   }
   for (const button of existing.values()) button.remove();
-  if (container.matches('#agent-rail, #skills-tabs, #cleanup-tabs, #plugin-agents, #plugin-tabs, .filter-group-list, .filter-tag-list')) glideSelection(container);
+  if (container.matches('#agent-rail, #project-rail, #skills-tabs, #cleanup-tabs, #plugin-agents, #plugin-tabs, .filter-group-list, .filter-tag-list')) glideSelection(container);
 }
 
 const selectionMotions = new WeakMap();
@@ -852,6 +852,8 @@ function latestActiveJob(predicate) {
 
 const activeJobsCache = new WeakMap();
 
+const intentKey = change => change.project ? `${change.skill}|project:${change.project}` : `${change.skill}|${change.agent}`;
+
 function activeJobsIndex(items) {
   if (!Array.isArray(items) || !items.length) return null;
   let index = activeJobsCache.get(items);
@@ -860,7 +862,7 @@ function activeJobsIndex(items) {
   for (const job of items) {
     if (!jobActive(job)) continue;
     if (job.kind === 'assignment') {
-      for (const change of job.changes || []) index.assignment.set(change.skill + '|' + change.agent, job);
+      for (const change of job.changes || []) index.assignment.set(intentKey(change), job);
     } else if (CLEANUP_JOB_KINDS.has(job.kind)) {
       for (const name of job.skills || []) index.cleanup.set(name, job);
     } else if (job.kind === 'update') {
@@ -871,7 +873,7 @@ function activeJobsIndex(items) {
   return index;
 }
 
-/* 分配用 changes 精确到技能和 Agent；清理和更新用 skills。 */
+/* 分配用 changes 精确到技能和 Agent（或项目）；清理和更新用 skills。 */
 function assignmentJobAt(skill, agent) {
   if (typeof activeJobsIndex === 'function') {
     return activeJobsIndex(state.jobs)?.assignment.get(skill + '|' + agent) || null;
@@ -882,6 +884,18 @@ function assignmentJobAt(skill, agent) {
 
 function assignmentJobChange(job, skill, agent) {
   return (job?.changes || []).find(change => change.skill === skill && change.agent === agent) || null;
+}
+
+function projectJobAt(skill, projectId) {
+  if (typeof activeJobsIndex === 'function') {
+    return activeJobsIndex(state.jobs)?.assignment.get(`${skill}|project:${projectId}`) || null;
+  }
+  return latestActiveJob(job => job.kind === 'assignment'
+    && (job.changes || []).some(change => change.skill === skill && change.project === projectId));
+}
+
+function projectJobChange(job, skill, projectId) {
+  return (job?.changes || []).find(change => change.skill === skill && change.project === projectId) || null;
 }
 
 const cleanupJobFor = name => typeof activeJobsIndex === 'function' ? activeJobsIndex(state.jobs)?.cleanup.get(name) || null : latestActiveJob(job => CLEANUP_JOB_KINDS.has(job.kind) && (job.skills || []).includes(name));
@@ -1810,12 +1824,16 @@ const state = {
   inventory: null,
   table: null,
   agents: [],
+  projects: [],
+  projectIndex: new Map(),
   agentsView: null,
   catalog: new Map(),
   skillIndex: new Map(),
   groupIndex: new Map(),
   saved: {},
   draft: {},
+  projectSaved: {},
+  projectDraft: {},
   pending: null,
   jobs: [],          // 后台任务：技能、清理、更新和团队安装共用一份队列
   jobsVersion: -1,
@@ -1826,6 +1844,7 @@ const state = {
   autoAdded: new Map(),   // 「技能|agent」→ 需要它的那个技能（预览的 auto_added）
   detail: null,
   agent: null,
+  project: null,
   tab: 'on',
   settingsBlock: 'ai',   // 设置页当前看到的块；地址里记成 settings/<块名>
   chip: '',   // 分组筛选：'' 是全部，UPDATES_CHIP 是“有新版”，其余是分组名
@@ -1943,7 +1962,8 @@ function friendlyDate(value) {
 
 /* 地址里记着当前页和分区，刷新时仍从首页开始。 */
 function rememberPlace() {
-  const place = state.page === 'skills' && state.agent ? `skills/${state.agent}`
+  const place = state.page === 'skills' && state.project ? `skills/project/${state.project}`
+    : state.page === 'skills' && state.agent ? `skills/${state.agent}`
     : state.page === 'settings' ? `settings/${state.settingsBlock}`
     : state.page;
   history.replaceState(null, '', location.pathname + location.search + '#' + place);
@@ -2402,6 +2422,36 @@ function currentAgent() {
   return state.agents.find(agent => agent.id === state.agent) || state.agents[0] || null;
 }
 
+function currentProject() {
+  return state.project ? (state.projectIndex.get(state.project) || null) : null;
+}
+
+function projectNameOf(id) {
+  const key = String(id ?? '');
+  return state.projectIndex.get(key)?.name || key;
+}
+
+const projectAssignedNow = (name, projectId) => (state.projectSaved[name] || []).includes(projectId);
+const projectAssignedAfter = (name, projectId) => (state.projectDraft[name] || []).includes(projectId);
+
+function projectLoad(projectId) {
+  let countNow = 0, countAfter = 0, tokensNow = 0, tokensAfter = 0;
+  for (const skill of state.table?.skills || []) {
+    const cost = skill.description_tokens || 0;
+    if (projectAssignedNow(skill.name, projectId)) { countNow++; tokensNow += cost; }
+    if (projectAssignedAfter(skill.name, projectId)) { countAfter++; tokensAfter += cost; }
+  }
+  return {countNow, countAfter, tokensNow, tokensAfter};
+}
+
+function projectDifferentCopies(project) {
+  return (project?.copies || []).filter(c => c.state === 'different');
+}
+
+function projectManageableCopies(project) {
+  return (project?.copies || []).filter(c => c.state === 'different' || c.state === 'identical' || c.state === 'project_only');
+}
+
 /* 在当前这一栏里刚拨过开关的技能。 */
 const justToggled = {view: '', names: new Set()};
 
@@ -2499,10 +2549,11 @@ function renderAgentSummary() {
   const rail = $('agent-rail');
   if (!state.table || !state.agents.length) {
     rail.innerHTML = '<p class="item-note">正在读取 Agent…</p>';
+    renderProjectRail();
     return;
   }
   const {loads, max} = allAgentLoads();
-  const current = currentAgent()?.id;
+  const current = state.project ? null : currentAgent()?.id;
   renderButtons(rail, state.agents.map(agent => {
     const load = loads[agent.id];
     const count = load.countAfter !== load.countNow ? `${load.countNow} → ${load.countAfter} 个` : `${load.countNow} 个`;
@@ -2511,10 +2562,59 @@ function renderAgentSummary() {
       ${loadHtml(agent.id, load, max)}
     </button>`;
   }).join(''), 'data-pick-agent');
+  renderProjectRail();
+}
+
+function renderProjectRail() {
+  const rail = $('project-rail');
+  const empty = $('project-rail-empty');
+  const addBtn = $('project-add-btn');
+  const emptyAdd = $('project-empty-add');
+  if (!rail || !empty) return;
+  const locked = Boolean(writeBusy) || !state.table?.write_allowed;
+  if (addBtn) addBtn.disabled = locked;
+  if (emptyAdd) emptyAdd.disabled = locked;
+  if (!state.table) {
+    rail.hidden = true;
+    empty.hidden = true;
+    return;
+  }
+  const list = state.projects || [];
+  if (!list.length) {
+    rail.hidden = true;
+    rail.innerHTML = '';
+    empty.hidden = false;
+    return;
+  }
+  empty.hidden = true;
+  rail.hidden = false;
+  renderButtons(rail, list.map(project => {
+    const load = projectLoad(project.id);
+    const diffCount = projectDifferentCopies(project).length;
+    const countText = load.countAfter !== load.countNow ? `${load.countNow} → ${load.countAfter}` : `${load.countNow}`;
+    const meta = project.missing
+      ? '<span class="rail-project-status is-warn">未找到文件夹</span>'
+      : project.blocked
+        ? '<span class="rail-project-status is-warn">位置需核对</span>'
+        : `<span>${countText} 个专属 · 约 ${tokenText(load.tokensAfter)} Token</span>`;
+    return `<button class="rail-item" data-pick-project="${escape(project.id)}" aria-current="${project.id === state.project}">
+      <span class="rail-name"><span>${icon('folder')}${escape(project.name)}</span>${diffCount ? `<span class="rail-project-flag" title="发现 ${diffCount} 个内容不同的项目副本">${diffCount} 副本</span>` : ''}</span>
+      <span class="rail-project-meta">${meta}</span>
+    </button>`;
+  }).join(''), 'data-pick-project');
 }
 
 function pickAgent(id) {
+  state.project = null;
   state.agent = id;
+  rememberPlace();
+  renderAgentSummary();
+  renderSkillTable();
+}
+
+function pickProject(id) {
+  state.project = id;
+  if (state.tab === 'external') state.tab = 'on';
   rememberPlace();
   renderAgentSummary();
   renderSkillTable();
@@ -2573,6 +2673,73 @@ function switchHtml(skill, agent, on, pending, locked, job = null) {
         aria-label="${escape(agent.name + ' 使用 ' + titleOf(skill.name) + (queued ? '，' + queued : ''))}" ${locked ? 'disabled' : ''}></button>`;
 }
 
+function skillProjectsNote(skill) {
+  const ids = state.projectSaved[skill.name] || [];
+  if (!ids.length) return '';
+  const first = projectNameOf(ids[0]);
+  const text = ids.length === 1 ? `已在 ${first} 项目启用` : `已在 ${first} 等 ${ids.length} 个项目启用`;
+  return `<span class="project-row-hint">${escape(text)}</span>`;
+}
+
+function projectSwitchHtml(skill, project, on, pending, locked, job = null) {
+  const queued = job ? (job.status === 'running' ? '处理中' : '排队中') : '';
+  return `<button class="switch${pending ? ' is-pending' : ''}${job ? ' is-job' : ''}" role="switch" aria-checked="${on}"
+        data-skill="${escape(skill.name)}" data-project="${escape(project.id)}"
+        aria-label="${escape(project.name + ' 使用 ' + titleOf(skill.name) + (queued ? '，' + queued : ''))}" ${locked ? 'disabled' : ''}></button>`;
+}
+
+function withdrawGlobalControlHtml(skill, projectId, checked, disabled = false) {
+  const globalAgents = state.saved[skill.name] || [];
+  if (!globalAgents.length) return '';
+  const names = globalAgents.slice(0, 2).map(nameOf).join('、') + (globalAgents.length > 2 ? ` 等 ${globalAgents.length} 个` : '');
+  const savedTok = tokenText(skill.description_tokens);
+  return `<label class="project-withdraw-opt"><input type="checkbox" data-withdraw-global="${escape(skill.name)}" data-withdraw-project="${escape(projectId)}"${checked ? ' checked' : ''}${disabled ? ' disabled' : ''}><span>同时从全局（${escape(names)}）撤下，为其他对话省下约 ${savedTok} Token</span></label>`;
+}
+
+function projectSkillRowHtml(skill, project) {
+  const job = projectJobAt(skill.name, project.id);
+  const jobChange = job ? projectJobChange(job, skill.name, project.id) : null;
+  const on = jobChange ? jobChange.enabled : projectAssignedAfter(skill.name, project.id);
+  const pending = !job && on !== projectAssignedNow(skill.name, project.id);
+  const key = `${skill.name}|project:${project.id}`;
+  const intent = state.assignmentIntents.get(key);
+  const unavailable = Boolean(project.missing || project.blocked);
+  const selectable = !unavailable && !skill.read_only && state.table.write_allowed && !job && !pending && on === (state.tab === 'on')
+    && !submittingAssignmentKeys.has(key);
+  const error = state.pending?.conflicts?.find(c => c.skill === skill.name && c.project === project.id)?.message;
+  const locked = Boolean(writeBusy) || !state.table.write_allowed || unavailable;
+  const jobNote = job ? (job.status === 'running' ? '处理中：正在写入' : '排队中：已提交，等待处理') : '';
+  const pendingText = !on ? '待应用：即将从此项目撤下（保留本地文件）' : '待应用：即将启用到此项目';
+  const progress = job ? `<span class="row-note is-job">${escape(jobNote)}</span>`
+    : pending && !error ? `<span class="row-note is-pending">${escape(pendingText)}</span>` : '';
+  const status = progress ? ''
+    : error ? `<span class="row-note is-error">${escape(error)}</span>` : '';
+  const withdrawOpt = pending && on && !error && !job
+    ? withdrawGlobalControlHtml(skill, project.id, Boolean(intent?.withdraw_global), Boolean(assignmentSubmitting || writeBusy))
+    : '';
+  const needs = skill.requires.length;
+  const flags = [
+    skill.local_modified ? `<span class="flag" data-hint="此技能已有本地修改，更新前需选择保留的内容。">${icon('edit')}已本地修改</span>` : '',
+    needs ? `<span class="flag" role="img" aria-label="${escape(`包含 ${needs} 个依赖项`)}" data-hint="${escape(`启用此技能时，将一并启用 ${needs} 个前置依赖。`)}">${icon('link')}${needs}</span>` : '',
+  ].join('');
+  const tags = (skill.tags || []).map(tag => tagPickHtml(tag)).join('');
+  const sum = skill.summary || skill.description;
+  return `<div class="skill-row${pending ? ' is-pending' : ''}${job ? ' is-job' : ''}" data-row="${escape(skill.name)}">
+    <span class="skill-select">${selectable ? `<label class="check-hit"><input type="checkbox" data-skill-select="${escape(skill.name)}"
+      aria-label="${escape('选择「' + titleOf(skill.name) + '」')}"></label>` : ''}</span>
+    <div class="skill-cell">
+      <button class="skill-name" data-open="${escape(skill.name)}"><span class="t">${escape(skill.title || skill.name)}</span>${skill.title ? `<span class="skill-id">${escape(skill.name)}</span>` : ''}${flags}</button>
+      <span class="skill-sub">${progress || `<span class="skill-sum" title="${escape(sum)}">${escape(sum)}</span>`}${tags ? `<span class="row-tags">${tags}</span>` : ''}</span>
+      ${status}
+      ${withdrawOpt}
+    </div>
+    <span class="meta num" data-hint="${escape(TOKEN_HINT)}">${tokenText(skill.description_tokens)} Token</span>
+    <span class="row-end">
+      ${projectSwitchHtml(skill, project, on, pending, locked || Boolean(job), job)}
+    </span>
+  </div>`;
+}
+
 function skillRowHtml(skill, agent) {
   const job = assignmentJobAt(skill.name, agent.id);
   const jobChange = job ? assignmentJobChange(job, skill.name, agent.id) : null;
@@ -2612,6 +2779,7 @@ function skillRowHtml(skill, agent) {
       <span class="skill-sub">${progress || `<span class="skill-sum" title="${escape(sum)}">${escape(sum)}</span>`}${tags ? `<span class="row-tags">${tags}</span>` : ''}</span>
       ${status}
       ${skill.plugin_notes?.[agent.id] ? `<span class="row-note">${escape(skill.plugin_notes[agent.id])}</span>` : ''}
+      ${skillProjectsNote(skill)}
     </div>
     <span class="meta num" data-hint="${escape(TOKEN_HINT)}">${tokenText(skill.description_tokens)} Token</span>
     <span class="row-end">
@@ -3091,10 +3259,26 @@ function batchSplit(names, agentId) {
 }
 const batchAdds = (names, agentId) => batchSplit(names, agentId).adds;
 
-/* 撤下只算当前 Agent 在用、且没在处理中的；按钮上的数和真正处理的是同一批。 */
+function batchProjectSplit(names, projectId) {
+  const split = {adds: [], on: 0, busy: 0, off: 0};
+  const project = state.projectIndex?.get(projectId);
+  if (!project || project.missing || project.blocked) return split;
+  for (const name of names) {
+    if (!batchSelectable(name)) continue;
+    if (projectJobAt(name, projectId)) split.busy++;
+    else if (projectAssignedAfter(name, projectId)) split.on++;
+    else split.adds.push(name);
+  }
+  return split;
+}
+const batchProjectAdds = (names, projectId) => batchProjectSplit(names, projectId).adds;
+
+/* 撤下只算当前 Agent 或项目在用、且没在处理中的；按钮上的数和真正处理的是同一批。 */
 // 只算已经启用的：只在草稿里待启用的不算，否则「撤下 N 个」其实是在取消看不到的草稿。
 const batchRemovals = agentId => [...state.skillSelected].filter(name => batchSelectable(name)
   && assignedNow(name, agentId) && assignedAfter(name, agentId) && !assignmentJobAt(name, agentId));
+const batchProjectRemovals = projectId => [...state.skillSelected].filter(name => batchSelectable(name)
+  && projectAssignedNow(name, projectId) && projectAssignedAfter(name, projectId) && !projectJobAt(name, projectId));
 
 /* 「参照其他 Agent 选」：那个 Agent 有、当前 Agent 还没有且能加的。 */
 function likeCandidates(fromId, toId) {
@@ -3103,7 +3287,7 @@ function likeCandidates(fromId, toId) {
     .map(skill => skill.name);
 }
 
-function renderSkillSelection(agent) {
+function renderSkillSelection(agent, project = null) {
   // 列表还在读取时不清理，免得刷新一下就把选择丢掉。
   if (state.table) {
     for (const name of [...state.skillSelected]) {
@@ -3123,7 +3307,8 @@ function renderSkillSelection(agent) {
     box.checked = state.skillSelected.has(box.dataset.skillSelect);
     box.disabled = locked;
   }
-  $('skills-selection').hidden = !state.table?.write_allowed || !agent || (!boxes.length && !count);
+  const target = project || agent;
+  $('skills-selection').hidden = !state.table?.write_allowed || !target || (!boxes.length && !count);
   const all = $('skills-select-all');
   all.checked = boxes.length > 0 && shownPicked === boxes.length;
   all.indeterminate = shownPicked > 0 && shownPicked < boxes.length;
@@ -3136,14 +3321,16 @@ function renderSkillSelection(agent) {
   $('skills-selection-clear').disabled = locked;
   if (state.table) renderTagsBatchButton();
   $('skills-assign-to').disabled = locked || !count;
-  // 撤下只作用于当前 Agent，按钮写清改谁、改几个。
+  // 撤下只作用于当前 Agent 或当前项目，按钮写清改谁、改几个。
   const stage = $('skills-stage-selected');
-  const removable = agent && state.tab === 'on' ? batchRemovals(agent.id).length : 0;
-  stage.hidden = !agent || state.tab !== 'on';
-  stage.textContent = agent ? `从 ${agent.name} 撤下${removable ? ` ${removable} 个` : ''}` : '';
+  const removable = project
+    ? (state.tab === 'on' && !project.missing && !project.blocked ? batchProjectRemovals(project.id).length : 0)
+    : (agent && state.tab === 'on' ? batchRemovals(agent.id).length : 0);
+  stage.hidden = !target || state.tab !== 'on';
+  stage.textContent = target ? `从 ${target.name} 撤下${removable ? ` ${removable} 个` : ''}` : '';
   stage.disabled = locked || !removable;
   const like = $('skills-select-like');
-  const others = agent && state.tab === 'off' ? state.agents.filter(item => item.id !== agent.id) : [];
+  const others = !project && agent && state.tab === 'off' ? state.agents.filter(item => item.id !== agent.id) : [];
   like.hidden = !others.length;
   like.disabled = locked;
   if (others.length) {
@@ -3160,7 +3347,7 @@ function renderSkillSelection(agent) {
   }
 }
 
-/* 启用到…：技能只选一次、Agent 只选一次，确认后统一放进待应用栏，一次应用、整批撤销。 */
+/* 启用到…：技能只选一次、目标只选一次，确认后统一放进待应用栏，一次应用、整批撤销。 */
 function assignToNote(split) {
   return [split.adds.length ? `新增 ${split.adds.length} 个` : '没有要新增的',
     split.on ? `${split.on} 个已启用` : '', split.busy ? `${split.busy} 个正在处理` : '',
@@ -3168,29 +3355,54 @@ function assignToNote(split) {
 }
 
 function renderAssignTo(names) {
-  const current = currentAgent();
-  $('assign-to-agents').innerHTML = state.agents.map(agent => {
+  const current = state.project ? null : currentAgent();
+  const activeProject = typeof currentProject === 'function' ? currentProject() : null;
+  const hasProjects = (state.projects || []).length > 0;
+  const agentHtml = (hasProjects ? '<p class="assign-to-group-title">全局 Agent</p>' : '') + state.agents.map(agent => {
     const split = batchSplit(names, agent.id);
     const adds = split.adds.length;
     const on = adds && state.tab === 'off' && agent.id === current?.id;
     return `<label class="check-hit">${swatch(agent.id)}<input type="checkbox" data-assign-to="${escape(agent.id)}"${on ? ' checked' : ''}${adds ? '' : ' disabled'}>
       <span>${escape(agent.name)}</span><span class="assign-to-note">${escape(assignToNote(split))}</span></label>`;
   }).join('');
+  const projectHtml = hasProjects
+    ? '<p class="assign-to-group-title">项目</p>' + state.projects.map(project => {
+      const unavailable = Boolean(project.missing || project.blocked);
+      const split = batchProjectSplit(names, project.id);
+      const adds = split.adds.length;
+      const on = adds && state.tab === 'off' && project.id === activeProject?.id;
+      const note = project.missing ? '未找到文件夹' : project.blocked ? '位置需核对' : assignToNote(split);
+      return `<label class="check-hit">${icon('folder')}<input type="checkbox" data-assign-to-project="${escape(project.id)}"${on ? ' checked' : ''}${unavailable || !adds ? ' disabled' : ''}>
+        <span>${escape(project.name)}</span><span class="assign-to-note">${escape(note)}</span></label>`;
+    }).join('')
+    : '';
+  $('assign-to-agents').innerHTML = agentHtml + projectHtml;
   $('assign-to-skills').innerHTML = `<summary>查看已选的 ${names.length} 个技能</summary>
     <ul class="confirm-items">${confirmItems(names.map(name => ({name})))}</ul>`;
   $('assign-to-skills').open = false;
   updateAssignToOk(names);
 }
 
-const assignToPicked = () => [...$('assign-to-agents').querySelectorAll('[data-assign-to]:checked')].map(input => input.dataset.assignTo);
+const assignToPicked = () => ({
+  agents: [...$('assign-to-agents').querySelectorAll('[data-assign-to]:checked')].map(input => input.dataset.assignTo).filter(Boolean),
+  projects: [...$('assign-to-agents').querySelectorAll('[data-assign-to-project]:checked')].map(input => input.dataset.assignToProject).filter(Boolean),
+});
 
 function updateAssignToOk(names) {
   const picked = assignToPicked();
-  const total = picked.reduce((sum, id) => sum + batchAdds(names, id).length, 0);
+  const agentTotal = picked.agents.reduce((sum, id) => sum + batchAdds(names, id).length, 0);
+  const projectTotal = picked.projects.reduce((sum, id) => sum + batchProjectAdds(names, id).length, 0);
+  const total = agentTotal + projectTotal;
+  const count = picked.agents.length + picked.projects.length;
   const ok = $('assign-to-ok');
-  ok.disabled = !picked.length;
-  ok.textContent = picked.length ? `给 ${picked.length} 个 Agent 启用（共 ${total} 处）` : '请选择 Agent';
-  $('assign-to-summary').textContent = `已选 ${names.length} 个技能，选择要启用到哪些 Agent。`;
+  ok.disabled = !count;
+  const targetLabel = picked.agents.length && picked.projects.length ? `${count} 个目标`
+    : picked.projects.length ? `${picked.projects.length} 个项目`
+    : `${picked.agents.length} 个 Agent`;
+  ok.textContent = count ? `给 ${targetLabel} 启用（共 ${total} 处）` : ((state.projects || []).length ? '请选择启用目标' : '请选择 Agent');
+  $('assign-to-summary').textContent = (state.projects || []).length
+    ? `已选 ${names.length} 个技能，选择要启用到哪些全局 Agent 或项目。`
+    : `已选 ${names.length} 个技能，选择要启用到哪些 Agent。`;
 }
 
 /* 默认针对已选的技能；装好后跳过来时直接传入刚装的这几个，不动用户原有的勾选。 */
@@ -3208,25 +3420,31 @@ function openAssignTo(given = null) {
 
 /* 关窗后的处理：取消不动；确认时被锁住就说一声，选择保留。 */
 function finishAssignTo(result, names, picked) {
-  if (result !== 'ok' || !names.length || !picked.length) return 0;
+  const agentIds = Array.isArray(picked) ? picked : (picked?.agents || []);
+  const projectIds = Array.isArray(picked) ? [] : (picked?.projects || []);
+  if (result !== 'ok' || !names.length || (!agentIds.length && !projectIds.length)) return 0;
   if (skillSelectionLocked()) {
     toast({text: '正在处理其他改动，选择已保留，稍后再试。'});
     return 0;
   }
-  return stageBatchAssignments(names, picked);
+  return stageBatchAssignments(names, agentIds, projectIds);
 }
 
-/* 一次放进待应用栏：已启用、处理中、已由你停用的跳过，没有新增的 Agent 不动。返回放进去的处数。 */
-function stageBatchAssignments(names, agentIds) {
+/* 一次放进待应用栏：已启用、处理中、已由你停用的跳过，没有新增的目标不动。返回放进去的处数。 */
+function stageBatchAssignments(names, agentIds, projectIds = []) {
   let staged = 0;
   for (const agentId of agentIds) {
     const adds = batchAdds(names, agentId);
     if (adds.length && changeAssignments(adds, agentId, true)) staged += adds.length;
   }
+  for (const projectId of projectIds) {
+    const adds = batchProjectAdds(names, projectId);
+    if (adds.length && changeProjectAssignments(adds, projectId, true)) staged += adds.length;
+  }
   if (staged) {
     // 只去掉这一批，用户另外勾着的保留。
     for (const name of names) state.skillSelected.delete(name);
-    renderSkillSelection(currentAgent());
+    renderSkillSelection(currentAgent(), typeof currentProject === 'function' ? currentProject() : null);
   }
   return staged;
 }
@@ -3253,9 +3471,83 @@ function shareHtml(names, note) {
   return `<span class="agent-share">${icon('link')}和 ${escape(names.join('、'))} 共用${hint(note)}</span>`;
 }
 
+function renderProjectNotices(project) {
+  const box = $('project-notices');
+  if (!box) return;
+  if (!project) {
+    box.hidden = true;
+    box.innerHTML = '';
+    return;
+  }
+  const locked = Boolean(writeBusy) || !state.table?.write_allowed;
+  const banners = [];
+  if (project.missing) {
+    banners.push(`<div class="banner banner-warn"><div class="banner-row">
+      ${icon('warning')}<span class="note-line">未找到项目文件夹，可能已被移动或外置磁盘未连接。</span>
+      <span class="banner-actions">
+        <button class="btn btn-small" type="button" data-project-move="${escape(project.id)}"${locked ? ' disabled' : ''}>更改位置</button>
+        <button class="btn btn-small btn-quiet" type="button" data-project-remove="${escape(project.id)}"${locked ? ' disabled' : ''}>不再管理此项目</button>
+      </span>
+    </div></div>`);
+  } else if (project.blocked) {
+    banners.push(`<div class="banner banner-warn"><div class="banner-row">
+      ${icon('warning')}<span class="note-line">此项目文件夹的位置需要核对，暂无法调整技能。</span>
+      <span class="banner-actions">
+        <button class="btn btn-small" type="button" data-project-move="${escape(project.id)}"${locked ? ' disabled' : ''}>更改位置</button>
+        <button class="btn btn-small btn-quiet" type="button" data-project-remove="${escape(project.id)}"${locked ? ' disabled' : ''}>不再管理此项目</button>
+      </span>
+    </div></div>`);
+  } else {
+    const diffs = projectDifferentCopies(project);
+    const manageable = projectManageableCopies(project);
+    if (diffs.length) {
+      banners.push(`<div class="banner banner-warn"><div class="banner-row">
+        ${icon('warning')}<span class="note-line">发现 ${diffs.length} 个与技能库内容不同的项目副本，可核对后决定保留原文件或切换。</span>
+        <span class="banner-actions">
+          <button class="btn btn-small" type="button" data-project-copies="${escape(project.id)}"${locked ? ' disabled' : ''}>核对副本</button>
+        </span>
+      </div></div>`);
+    } else if (manageable.length) {
+      banners.push(`<div class="banner"><div class="banner-row">
+        ${icon('inbox')}<span class="note-line">项目内有 ${manageable.length} 个独立技能副本（未改动原文件），可按需核对或收进技能库。</span>
+        <span class="banner-actions">
+          <button class="btn btn-small" type="button" data-project-copies="${escape(project.id)}"${locked ? ' disabled' : ''}>查看副本</button>
+        </span>
+      </div></div>`);
+    }
+    for (const warning of project.warnings || []) {
+      banners.push(`<div class="banner"><div class="banner-row">${icon('info')}<span class="note-line">${escape(warning)}</span></div></div>`);
+    }
+  }
+  box.innerHTML = banners.join('');
+  box.hidden = !banners.length;
+}
+
 function renderAgentHead() {
+  const head = $('agent-head');
+  const project = currentProject();
+  if (state.table && project) {
+    const load = projectLoad(project.id);
+    const locked = Boolean(writeBusy) || !state.table.write_allowed;
+    const delta = load.tokensAfter - load.tokensNow;
+    const deltaText = delta ? ` → ${tokenText(load.tokensAfter)}（${delta > 0 ? '+' : '−'}${tokenText(Math.abs(delta))}）` : '';
+    head.classList.add('is-project');
+    head.innerHTML = `<div class="project-head-main">
+        <h2>${icon('folder')}${escape(project.name)}</h2>
+        <span class="project-head-path" title="${escape(project.path)}">${escape(project.path)}</span>
+        <p class="project-head-meta"><span>${load.countNow} 个专属技能 · 进入此项目时单次对话额外占用约 <b>${tokenText(load.tokensNow)} Token</b>${escape(deltaText)}</span>${hint('专属技能只在这个项目文件夹内加载，不占其他项目的对话空间；适用于本机常规 Agent。')}</p>
+      </div>
+      <div class="project-head-actions">
+        <button class="btn btn-small" type="button" data-project-move="${escape(project.id)}"${locked ? ' disabled' : ''}>更改位置</button>
+        <button class="btn btn-small btn-quiet" type="button" data-project-remove="${escape(project.id)}"${locked ? ' disabled' : ''}>不再管理此项目</button>
+      </div>`;
+    renderProjectNotices(project);
+    return;
+  }
+  head.classList.remove('is-project');
+  renderProjectNotices(null);
   const agent = currentAgent();
-  if (!state.table || !agent) { $('agent-head').innerHTML = ''; return; }
+  if (!state.table || !agent) { head.innerHTML = ''; return; }
   const {loads, max} = allAgentLoads();
   const load = loads[agent.id];
   const facts = [`${load.countNow} 个技能`, agent.activation_text || ''].filter(Boolean).join(' · ');
@@ -3263,7 +3555,7 @@ function renderAgentHead() {
   // 后台写好的说明（共用时哪些技能会自动停用）挑出提到这个 agent 的几句
   const notes = (state.table.notes || []).filter(note => note.includes(agent.name)).join('');
   const sharing = shareHtml(shared, notes || `${agent.name} 和 ${shared.join('、')} 读的是同一个技能文件夹。`);
-  $('agent-head').innerHTML = `<h2>${swatch(agent.id)}${escape(agent.name)}</h2>
+  head.innerHTML = `<h2>${swatch(agent.id)}${escape(agent.name)}</h2>
     <p><span>${escape(facts)}</span>${sharing}</p>
     ${loadHtml(agent.id, load, max, true)}`;
 }
@@ -3276,13 +3568,15 @@ function renderSkillTable() {
     return;
   }
   skillsDirty = false;
-  const agent = currentAgent();
-  if (!state.table || !agent) {
+  const project = currentProject();
+  const agent = project ? null : currentAgent();
+  if (!state.table || (!agent && !project)) {
     $('agent-head').innerHTML = '';
+    renderProjectNotices(null);
     $('skills-tabs').innerHTML = '';
     $('skills-filters').innerHTML = '';
     $('skills-list').innerHTML = '<p class="empty">正在读取技能列表…</p>';
-    renderSkillSelection(null);
+    renderSkillSelection(null, null);
     listedSkillNames = [];
     $('tags-batch').hidden = true;
     return;
@@ -3290,6 +3584,61 @@ function renderSkillTable() {
   renderAgentHead();
 
   const skills = state.table.skills;
+  if (project) {
+    const manageable = skills.filter(skill => !skill.read_only);
+    const nOn = manageable.filter(skill => projectAssignedNow(skill.name, project.id)).length;
+    const nOff = manageable.length - nOn;
+    if (state.tab === 'external') state.tab = 'on';
+    renderButtons($('skills-tabs'), `<button class="seg" data-tab="on" aria-pressed="${state.tab === 'on'}">已启用<span class="n">${nOn}</span></button>
+      <button class="seg" data-tab="off" aria-pressed="${state.tab === 'off'}">可添加<span class="n">${nOff}</span></button>`, 'data-tab');
+    $('skills-search').placeholder = `搜索 ${project.name} 的技能`;
+
+    const query = $('skills-search').value.trim().toLowerCase();
+    const matches = skill => matchesQuery(skill, query);
+    const pending = manageable.filter(skill => updateRow(skill.name));
+    if (state.chip === UPDATES_CHIP && !pending.length) state.chip = '';
+    const view = `project:${project.id}|${state.tab}`;
+    if (justToggled.view !== view) { justToggled.view = view; justToggled.names.clear(); }
+    const inTab = manageable.filter(skill => justToggled.names.has(skill.name)
+      || (state.tab === 'on' ? projectAssignedNow(skill.name, project.id) : !projectAssignedNow(skill.name, project.id))).filter(matches);
+    const withUpdate = pending.filter(matches);
+    const scope = state.chip === UPDATES_CHIP ? withUpdate : inTab;
+    const hasTag = skill => !state.tag || (skill.tags || []).includes(state.tag);
+    const inChip = skill => !state.chip || state.chip === UPDATES_CHIP || groupOf(skill.name) === state.chip;
+    const rows = scope.filter(inChip).filter(hasTag);
+    $('skills-browser').style.removeProperty('--c');
+    renderSkillFilters({skills: manageable, inTab, withUpdate, scope, hasTag, inChip});
+    $('skills-result-title').textContent = [state.chip === UPDATES_CHIP ? '有新版' : state.chip || '全部技能', state.tag].filter(Boolean).join(' · ');
+    $('skills-result-count').textContent = `${rows.length} 个技能`;
+    $('skills-clear-filters').hidden = !state.chip && !state.tag;
+
+    const empty = query ? emptyInner('search', '未找到匹配技能')
+      : state.chip || state.tag ? emptyInner('skills', '该分类下暂无技能', '<button class="link-btn" data-empty="all">查看全部</button>')
+      : state.tab === 'on' ? emptyInner('skills', `${project.name} 暂未启用专属技能`, '<button class="link-btn" data-empty="off">前往「可添加」</button>')
+      : emptyInner('check-circle', '全部技能已在此项目启用');
+    $('skills-list').classList.toggle('is-readonly', !state.table.write_allowed || Boolean(project.missing || project.blocked));
+    const rowEntries = [];
+    for (const group of groupedRows(rows)) {
+      rowEntries.push({
+        key: `group:${group.name}`,
+        html: `<div class="list-group-head"><strong>${escape(group.name)}</strong><span>${group.skills.length} 个</span></div>`,
+      });
+      for (const skill of group.skills) {
+        rowEntries.push({key: `skill:${skill.name}`, html: projectSkillRowHtml(skill, project)});
+      }
+    }
+    renderSkillList(
+      rowEntries.length ? rowEntries.map(entry => entry.html).join('') : `<div class="empty">${empty}</div>`,
+      rowEntries.length ? rowEntries : null,
+    );
+    renderSkillSelection(null, project);
+    listedSkillNames = rows.map(skill => skill.name);
+    renderTagsBatchButton();
+    animateSkillResults(project);
+    $('labels-hint').hidden = Boolean(state.table.groups?.length) || state.table.llm_configured;
+    fitFilterRail();
+    return;
+  }
   const nOn = skills.filter(skill => assignedNow(skill.name, agent.id)).length;
   const nOff = skills.filter(skill => !skill.read_only && !assignedNow(skill.name, agent.id)).length;
   const nExternal = skills.filter(skill => skill.read_only).length;
@@ -3350,20 +3699,36 @@ function renderSkillTable() {
 
 function pendingChanges() {
   if (!state.table) return [];
+  const keyOf = change => change.project ? `${change.skill}|project:${change.project}` : `${change.skill}|${change.agent}`;
   const changes = state.table.skills.filter(skill => !skill.read_only).flatMap(skill => state.agents
     .filter(agent => assignedAfter(skill.name, agent.id) !== assignedNow(skill.name, agent.id))
     .map(agent => ({skill: skill.name, agent: agent.id, enabled: assignedAfter(skill.name, agent.id)})));
+  for (const skill of state.table.skills.filter(s => !s.read_only)) {
+    for (const project of state.projects || []) {
+      const after = projectAssignedAfter(skill.name, project.id);
+      if (after !== projectAssignedNow(skill.name, project.id)) {
+        const intent = state.assignmentIntents.get(`${skill.name}|project:${project.id}`);
+        changes.push({
+          skill: skill.name,
+          project: project.id,
+          enabled: after,
+          ...(intent?.withdraw_global ? {withdraw_global: true} : {}),
+        });
+      }
+    }
+  }
   for (const change of state.pending?.changes || []) {
-    if (!state.skillIndex.has(change.skill) && assignedAfter(change.skill, change.agent) !== assignedNow(change.skill, change.agent)) changes.push(change);
+    if (!state.skillIndex.has(change.skill) && !change.project && assignedAfter(change.skill, change.agent) !== assignedNow(change.skill, change.agent)) changes.push(change);
   }
   for (const intent of state.assignmentIntents.values()) {
-    if (!changes.some(c => c.skill === intent.skill && c.agent === intent.agent) &&
-        (state.pending?.conflicts || []).some(c => c.skill === intent.skill && c.agent === intent.agent)) changes.push(intent);
+    const key = keyOf(intent);
+    if (!changes.some(c => keyOf(c) === key) &&
+        (state.pending?.conflicts || []).some(c => keyOf(c) === key)) changes.push(intent);
   }
   return changes;
 }
 
-/* “给 Claude 加 2 个、从 Codex 撤下 1 个”。 */
+/* “将为 Claude 启用 2 个、将为项目「NST」启用 1 个”。 */
 function changeSummary(changes) {
   const parts = [];
   for (const agent of state.agents) {
@@ -3372,12 +3737,18 @@ function changeSummary(changes) {
     if (added) parts.push(`将为 ${agent.name} 启用 ${added} 个`);
     if (removed) parts.push(`从 ${agent.name} 撤下 ${removed} 个`);
   }
+  for (const project of state.projects || []) {
+    const added = changes.filter(c => c.project === project.id && c.enabled).length;
+    const removed = changes.filter(c => c.project === project.id && !c.enabled).length;
+    if (added) parts.push(`将为项目「${project.name}」启用 ${added} 个`);
+    if (removed) parts.push(`从项目「${project.name}」撤下 ${removed} 个`);
+  }
   return parts.join('、');
 }
 
 /* 后台的说法是“将给 Claude 加 2 个”；做完以后改成过去时。 */
 function pastTense(message) {
-  return String(message || '').replace(/将给/g, '给').replace(/将解除/g, '已解除').replace(/加 (\d+) 个/g, '加了 $1 个').replace(/撤下 (\d+) 个/g, '撤下了 $1 个');
+  return String(message || '').replace(/将给/g, '给').replace(/将解除/g, '已解除').replace(/将更新/g, '已更新').replace(/加 (\d+) 个/g, '加了 $1 个').replace(/撤下 (\d+) 个/g, '撤下了 $1 个');
 }
 
 /* 操作记录和完成提示直接写出是哪个技能，不用展开才知道。 */
@@ -3401,6 +3772,22 @@ function renderSkillsActionBar() {
   const changes = pendingChanges();
   if (!changes.length || !state.table) return hideActionBar();
   const items = changes.map(change => {
+    if (change.project) {
+      const project = state.projectIndex.get(change.project);
+      const skill = state.skillIndex.get(change.skill);
+      const users = change.enabled ? [] : state.table.skills
+        .filter(item => item.requires.includes(change.skill) && projectAssignedAfter(item.name, change.project))
+        .map(item => `「${titleOf(item.name)}」`);
+      const conflict = state.pending?.conflicts?.find(c => c.skill === change.skill && c.project === change.project);
+      const why = conflict ? `<small class="warn">${escape(conflict.message)}</small>`
+        : users.length ? `<small class="warn">注意：此项目的 ${escape(users.join(''))}仍依赖此技能</small>` : '';
+      const withdrawOpt = change.enabled && skill && !conflict
+        ? withdrawGlobalControlHtml(skill, change.project, Boolean(change.withdraw_global), Boolean(assignmentSubmitting || writeBusy))
+        : '';
+      return `<li><span class="action-agent">${icon('folder')}${escape(project?.name || change.project)}</span>
+        <p>${change.enabled ? '启用' : '<span class="verb-off">撤下</span>'}「${escape(titleOf(change.skill))}」${why}${withdrawOpt}</p>
+        <button class="btn btn-quiet btn-small" data-revert-skill="${escape(change.skill)}" data-revert-project="${escape(change.project)}" ${assignmentSubmitting ? 'disabled' : ''}>放弃此项</button></li>`;
+    }
     const agent = state.agents.find(item => item.id === change.agent);
     const because = autoAddedBy(change.skill, change.agent);
     const users = change.enabled ? [] : state.table.skills
@@ -3422,7 +3809,7 @@ function renderSkillsActionBar() {
       <ul>${paths.map(warning => `<li class="mono">${pathLabel(warning.file)}</li>`).join('')}</ul></details>` : '';
   const removing = changes.some(change => !change.enabled);
   const blocked = conflictKeys();
-  const rest = changes.filter(change => !blocked.has(change.skill + '|' + change.agent)).length;
+  const rest = changes.filter(change => !blocked.has(change.project ? `${change.skill}|project:${change.project}` : `${change.skill}|${change.agent}`)).length;
   const checking = previewBusy;
   const problem = previewProblem?.message || '';
   const note = problem ? problem
@@ -3536,8 +3923,12 @@ function acceptAssignmentPlan(plan) {
   state.pending = plan;
   state.saved = plan.base_assignments || state.saved;
   state.draft = plan.assignments;
+  if (plan.project_assignments) {
+    state.projectDraft = clone(plan.project_assignments);
+  }
   state.autoAdded = new Map((plan.auto_added || []).map(item => [item.skill + '|' + item.agent, item.because]));
-  if (plan.changes?.length === 0 && !plan.conflicts?.length) state.assignmentIntents.clear();
+  const hasProjectIntents = [...state.assignmentIntents.values()].some(intent => intent.project);
+  if (!hasProjectIntents && plan.changes?.length === 0 && !plan.conflicts?.length) state.assignmentIntents.clear();
 }
 
 function discardPending() {
@@ -3546,6 +3937,7 @@ function discardPending() {
   previewBusy = false;
   previewProblem = null;
   state.draft = clone(state.saved);
+  if (state.projectSaved) state.projectDraft = clone(state.projectSaved);
   state.pending = null;
   state.assignmentIntents.clear();
   state.autoAdded = new Map();
@@ -3556,6 +3948,24 @@ function setDraft(name, agentId, enabled) {
   const selected = new Set(state.draft[name] || []);
   if (enabled) selected.add(agentId); else selected.delete(agentId);
   state.draft[name] = [...selected];
+  if (typeof draftVersion === 'number') draftVersion++;
+}
+
+function setProjectDraft(name, projectId, enabled) {
+  const selected = new Set(state.projectDraft[name] || []);
+  if (enabled) selected.add(projectId); else selected.delete(projectId);
+  state.projectDraft[name] = [...selected];
+}
+
+function syncGlobalWithdrawDraft(name) {
+  const withdraw = [...state.assignmentIntents.values()].some(intent => intent.project && intent.skill === name && intent.enabled && intent.withdraw_global);
+  const explicitGlobal = state.agents.some(agent => state.assignmentIntents.has(name + '|' + agent.id));
+  if (explicitGlobal) return;
+  if (withdraw) {
+    state.draft[name] = [];
+  } else {
+    state.draft[name] = [...(state.saved[name] || [])];
+  }
   if (typeof draftVersion === 'number') draftVersion++;
 }
 
@@ -3607,23 +4017,93 @@ function changeAssignments(names, agentId, enabled, {localDuplicate = false} = {
   return true;
 }
 
-/* 走不通的改动按「技能|Agent」去重：后端可能给同一处挂好几条原因。 */
-const conflictKeys = () => new Set((state.pending?.conflicts || []).map(conflict => conflict.skill + '|' + conflict.agent));
+function changeProjectAssignment(name, projectId, enabled) {
+  const active = document.activeElement;
+  const refocus = active?.dataset?.skill === name && active?.dataset?.project === projectId
+    ? (active.closest('#detail-body') ? '#detail-body' : '#skills-list') : null;
+  if (changeProjectAssignments([name], projectId, enabled) && refocus) {
+    document.querySelector(`${refocus} [data-skill="${CSS.escape(name)}"][data-project="${CSS.escape(projectId)}"]`)?.focus();
+  }
+}
 
-/* 只放弃标出冲突的那几处，其余选择留着；按 Agent 和方向分组，一组只重画、核对一次。 */
+function changeProjectAssignments(names, projectId, enabled, {withdrawGlobal = false} = {}) {
+  const project = state.projectIndex.get(projectId);
+  if (writeBusy || !state.table?.write_allowed || !project || project.missing || project.blocked) return false;
+  let changed = false;
+  for (const name of names) {
+    const key = `${name}|project:${projectId}`;
+    if (state.skillIndex.get(name)?.read_only || submittingAssignmentKeys.has(key) || projectJobAt(name, projectId)) continue;
+    setProjectDraft(name, projectId, enabled);
+    if (enabled === projectAssignedNow(name, projectId)) {
+      state.assignmentIntents.delete(key);
+    } else {
+      state.assignmentIntents.set(key, {
+        skill: name,
+        project: projectId,
+        enabled,
+        ...(enabled && withdrawGlobal ? {withdraw_global: true} : {}),
+      });
+    }
+    syncGlobalWithdrawDraft(name);
+    changed = true;
+  }
+  if (!changed) return false;
+  if (!pendingChanges().length) {
+    discardPending();
+  } else {
+    invalidatePreview();
+    previewProblem = null;
+    previewBusy = true;
+    state.pending = null;
+    renderAssignmentViews();
+    schedulePreview({renderBar: false});
+  }
+  return true;
+}
+
+function setWithdrawGlobal(name, projectId, checked) {
+  if (assignmentSubmitting || writeBusy) return;
+  const key = `${name}|project:${projectId}`;
+  const intent = state.assignmentIntents.get(key);
+  if (!intent || !intent.enabled) return;
+  if (checked) intent.withdraw_global = true;
+  else delete intent.withdraw_global;
+  quickKeys.delete(key);
+  syncGlobalWithdrawDraft(name);
+  invalidatePreview();
+  previewProblem = null;
+  previewBusy = true;
+  state.pending = null;
+  renderAssignmentViews();
+  schedulePreview({renderBar: false});
+}
+
+/* 走不通的改动按「技能|目标」去重：后端可能给同一处挂好几条原因。 */
+const conflictKeys = () => new Set((state.pending?.conflicts || []).map(conflict => conflict.project ? `${conflict.skill}|project:${conflict.project}` : `${conflict.skill}|${conflict.agent}`));
+
+/* 只放弃标出冲突的那几处，其余选择留着；按目标和方向分组，一组只重画、核对一次。 */
 function discardConflicts() {
   const keys = conflictKeys();
   if (!keys.size || assignmentSubmitting || writeBusy) return;
-  const groups = new Map();
+  const agentGroups = new Map();
+  const projectGroups = new Map();
   for (const key of keys) {
     const intent = state.assignmentIntents.get(key);
     if (!intent) continue;
-    const back = assignedNow(intent.skill, intent.agent);
-    const group = intent.agent + '|' + back;
-    if (!groups.has(group)) groups.set(group, {agent: intent.agent, enabled: back, names: []});
-    groups.get(group).names.push(intent.skill);
+    if (intent.project) {
+      const back = projectAssignedNow(intent.skill, intent.project);
+      const group = intent.project + '|' + back;
+      if (!projectGroups.has(group)) projectGroups.set(group, {project: intent.project, enabled: back, names: []});
+      projectGroups.get(group).names.push(intent.skill);
+    } else {
+      const back = assignedNow(intent.skill, intent.agent);
+      const group = intent.agent + '|' + back;
+      if (!agentGroups.has(group)) agentGroups.set(group, {agent: intent.agent, enabled: back, names: []});
+      agentGroups.get(group).names.push(intent.skill);
+    }
   }
-  for (const {agent, enabled, names} of groups.values()) changeAssignments(names, agent, enabled);
+  for (const {agent, enabled, names} of agentGroups.values()) changeAssignments(names, agent, enabled);
+  for (const {project, enabled, names} of projectGroups.values()) changeProjectAssignments(names, project, enabled);
 }
 
 /* 单独拨开关：核对没有别的影响就直接生效，做完可以从提示条撤销。
@@ -3635,7 +4115,8 @@ let quickTimer = null;
 function quickPlanClean(plan) {
   return Boolean(plan) && !plan.conflicts?.length && !plan.dependency_warnings?.length && !plan.release_warnings?.length
     && !plan.path_warnings?.length && !plan.auto_added?.length
-    && (plan.changes || []).every(change => state.assignmentIntents.has(change.skill + '|' + change.agent));
+    && ![...state.assignmentIntents.values()].some(intent => intent.withdraw_global)
+    && (plan.changes || []).every(change => state.assignmentIntents.has(change.project ? `${change.skill}|project:${change.project}` : `${change.skill}|${change.agent}`));
 }
 
 function quickApplying() {
@@ -3657,7 +4138,7 @@ async function quickApply() {
   const submitted = [...state.assignmentIntents.values()];
   if (!plan || !submitted.length) return;
   assignmentSubmitting = true;
-  submittingAssignmentKeys = new Set(submitted.map(change => change.skill + '|' + change.agent));
+  submittingAssignmentKeys = new Set(submitted.map(change => change.project ? `${change.skill}|project:${change.project}` : `${change.skill}|${change.agent}`));
   try {
     const result = await submitJob({
       kind: 'assignment',
@@ -3666,7 +4147,10 @@ async function quickApply() {
     }, {quiet: true});
     quickKeys.clear();
     if (result && state.page === 'skills') {
-      for (const change of submitted) if (justToggled.view.startsWith(change.agent + '|')) justToggled.names.add(change.skill);
+      for (const change of submitted) {
+        const prefix = change.project ? `project:${change.project}|` : `${change.agent}|`;
+        if (justToggled.view.startsWith(prefix)) justToggled.names.add(change.skill);
+      }
     }
     if (result) dropSubmittedAssignment(submitted);
   } finally {
@@ -3685,14 +4169,32 @@ const toggleAssignment = (name, agentId) => {
   if (alone) quickKeys.add(key);
   changeAssignment(name, agentId, !assignedAfter(name, agentId));
 };
-const revertChange = (name, agentId) => changeAssignment(name, agentId, assignedNow(name, agentId));
 
-/* 分配确认：按 agent 列出具体技能名。只有撤下才多问一句，加技能直接应用、事后可撤销。 */
+const toggleProjectAssignment = (name, projectId) => {
+  const key = `${name}|project:${projectId}`;
+  const nextEnabled = !projectAssignedAfter(name, projectId);
+  const alsoGlobal = (state.saved[name] || []).length > 0;
+  // 在项目里开启当前也在全局启用的技能时，留在底部托盘并展示「同时从全局撤下」一键选项，不自动偷撤也不抢先静默提交。
+  const alone = [...state.assignmentIntents.keys()].every(item => quickKeys.has(item));
+  if (!state.assignmentIntents.size) quickKeys.clear();
+  if (alone && !(nextEnabled && alsoGlobal)) quickKeys.add(key);
+  else quickKeys.delete(key);
+  changeProjectAssignment(name, projectId, nextEnabled);
+};
+
+const revertChange = (name, agentId) => changeAssignment(name, agentId, assignedNow(name, agentId));
+const revertProjectChange = (name, projectId) => changeProjectAssignment(name, projectId, projectAssignedNow(name, projectId));
+
+/* 分配确认：按 Agent 和项目列出具体技能名。只有撤下才多问一句，加技能直接应用、事后可撤销。 */
 function assignmentGroups(changes) {
   const groups = [];
   for (const agent of state.agents) {
     const removed = changes.filter(c => c.agent === agent.id && !c.enabled).map(c => ({name: c.skill}));
     if (removed.length) groups.push({label: `从 ${agent.name} 撤下 ${removed.length} 个`, items: removed});
+  }
+  for (const project of state.projects || []) {
+    const removed = changes.filter(c => c.project === project.id && !c.enabled).map(c => ({name: c.skill}));
+    if (removed.length) groups.push({label: `从项目「${project.name}」撤下 ${removed.length} 个`, items: removed});
   }
   return groups;
 }
@@ -3700,14 +4202,22 @@ function assignmentGroups(changes) {
 /* 提交成功后只移除这次提交的分配选择，其他没提交的改动仍留在托盘里。 */
 function dropSubmittedAssignment(changes) {
   for (const change of changes) {
-    const key = change.skill + '|' + change.agent;
+    const key = change.project ? `${change.skill}|project:${change.project}` : `${change.skill}|${change.agent}`;
     const current = state.assignmentIntents.get(key);
     if (current && current.enabled === change.enabled) state.assignmentIntents.delete(key);
   }
   state.pending = null;
   state.autoAdded = new Map();
   state.draft = clone(state.saved);
-  for (const intent of state.assignmentIntents.values()) setDraft(intent.skill, intent.agent, intent.enabled);
+  if (state.projectSaved) state.projectDraft = clone(state.projectSaved);
+  for (const intent of state.assignmentIntents.values()) {
+    if (intent.project) {
+      setProjectDraft(intent.skill, intent.project, intent.enabled);
+      syncGlobalWithdrawDraft(intent.skill);
+    } else {
+      setDraft(intent.skill, intent.agent, intent.enabled);
+    }
+  }
   if (state.assignmentIntents.size) {
     invalidatePreview();
     renderAssignmentViews();
@@ -3722,7 +4232,7 @@ async function applyAssignment(button) {
   assignmentSubmitting = true;
   try {
     const previous = state.pending || {};
-    const effectKey = c => c.skill + '|' + c.agent + '|' + c.enabled;
+    const effectKey = c => (c.project ? `${c.skill}|project:${c.project}` : `${c.skill}|${c.agent}`) + '|' + c.enabled;
     const seenEffects = new Set((previous.changes || pendingChanges()).map(effectKey));
     const seenWarnings = new Set(previous.dependency_warnings || []);
     const seenPaths = new Set((previous.path_warnings || []).map(w => JSON.stringify(w)));
@@ -3771,20 +4281,22 @@ async function applyAssignment(button) {
       return;
     }
 
-    const changes = plan.changes || pendingChanges();
-    const removed = changes.filter(c => !c.enabled);
-    const extra = changes.filter(c => !seenEffects.has(effectKey(c)));
+    const allChanges = pendingChanges();
+    const serverChanges = plan.changes || [];
+    const removed = allChanges.filter(c => !c.enabled);
+    const extra = serverChanges.filter(c => !seenEffects.has(effectKey(c)));
     const newWarnings = (plan.dependency_warnings || []).filter(w => !seenWarnings.has(w));
     const newPaths = (plan.path_warnings || []).filter(w => !seenPaths.has(JSON.stringify(w)));
     const newImpact = extra.length || newWarnings.length || newPaths.length;
     const releases = plan.release_warnings || [];
-    if (changes.length && (removed.length || newImpact || releases.length)) {
+    const withdrawingGlobal = [...state.assignmentIntents.values()].some(c => c.withdraw_global);
+    if (allChanges.length && (removed.length || newImpact || releases.length || withdrawingGlobal)) {
       const ok = await confirmDialog({
-        title: releases.length ? '解除停用并启用' : newImpact ? '最新状态里有新的影响' : '撤下这些技能',
-        lines: [changeSummary(changes) + (removed.length ? '（撤下的技能保留在本地，随时可恢复）。' : ''), ...(plan.dependency_warnings || []), ...releases.map(w => w.message), ...(newPaths.length ? ['新发现有文件引用会受影响，位置提示已保留在改动托盘里。'] : [])],
+        title: releases.length ? '解除停用并启用' : newImpact ? '最新状态里有新的影响' : withdrawingGlobal ? '启用到项目并从全局撤下' : '撤下这些技能',
+        lines: [changeSummary(allChanges) + (removed.length || withdrawingGlobal ? '（撤下的技能保留在本地，随时可恢复）。' : ''), ...(plan.dependency_warnings || []), ...releases.map(w => w.message), ...(newPaths.length ? ['新发现有文件引用会受影响，位置提示已保留在改动托盘里。'] : [])],
         groups: [...assignmentGroups(removed), ...(extra.filter(c => c.enabled).length ? [{label: '需要一并启用的依赖', items: extra.filter(c => c.enabled).map(c => ({name: c.skill, note: nameOf(c.agent)}))}] : [])],
         note: '你的选择已保留；取消也不用重选。处理完成后仍可撤销。',
-        okText: releases.length ? '确认解除并启用' : newImpact ? '继续应用' : '撤下',
+        okText: releases.length ? '确认解除并启用' : newImpact ? '继续应用' : withdrawingGlobal ? '确认并应用' : '撤下',
       });
       if (!stillCurrent()) return;
       if (!ok) {
@@ -3801,12 +4313,12 @@ async function applyAssignment(button) {
       renderAssignmentViews();
       return;
     }
-    submittingAssignmentKeys = new Set(submitted.map(change => change.skill + '|' + change.agent));
+    submittingAssignmentKeys = new Set(submitted.map(c => c.project ? `${c.skill}|project:${c.project}` : `${c.skill}|${c.agent}`));
     const result = await submitJob({
       kind: 'assignment',
       changes: submitted,
       seen: {
-        changes,
+        changes: serverChanges,
         release_warnings: releases,
         dependency_warnings: plan.dependency_warnings || [],
         path_warnings: plan.path_warnings || [],
@@ -3828,6 +4340,8 @@ async function applyAssignment(button) {
 $('skills-list').addEventListener('click', event => {
   const toggle = event.target.closest('button[data-skill][data-agent]');
   if (toggle) { toggleAssignment(toggle.dataset.skill, toggle.dataset.agent); return; }
+  const projectToggle = event.target.closest('button[data-skill][data-project]');
+  if (projectToggle) { toggleProjectAssignment(projectToggle.dataset.skill, projectToggle.dataset.project); return; }
   const up = event.target.closest('[data-update-up]');
   if (up) { clickUpdateUp(up.dataset.updateUp, up); return; }
   const tag = event.target.closest('[data-tag-pick]');
@@ -3843,11 +4357,15 @@ $('skills-list').addEventListener('click', event => {
 });
 
 $('skills-list').addEventListener('change', event => {
+  if (event.target.dataset.withdrawGlobal) {
+    setWithdrawGlobal(event.target.dataset.withdrawGlobal, event.target.dataset.withdrawProject, event.target.checked);
+    return;
+  }
   const name = event.target.dataset.skillSelect;
   if (!name || skillSelectionLocked()) return;
   if (event.target.checked) state.skillSelected.add(name);
   else state.skillSelected.delete(name);
-  renderSkillSelection(currentAgent());
+  renderSkillSelection(currentAgent(), typeof currentProject === 'function' ? currentProject() : null);
 });
 
 $('skills-select-all').addEventListener('change', event => {
@@ -3856,12 +4374,12 @@ $('skills-select-all').addEventListener('change', event => {
     if (event.target.checked) state.skillSelected.add(box.dataset.skillSelect);
     else state.skillSelected.delete(box.dataset.skillSelect);
   }
-  renderSkillSelection(currentAgent());
+  renderSkillSelection(currentAgent(), typeof currentProject === 'function' ? currentProject() : null);
 });
 
 $('skills-selection-clear').addEventListener('click', () => {
   state.skillSelected.clear();
-  renderSkillSelection(currentAgent());
+  renderSkillSelection(currentAgent(), typeof currentProject === 'function' ? currentProject() : null);
 });
 
 $('skills-select-like').addEventListener('change', event => {
@@ -3876,12 +4394,24 @@ $('skills-select-like').addEventListener('change', event => {
 $('skills-assign-to').addEventListener('click', () => openAssignTo());
 
 $('skills-stage-selected').addEventListener('click', () => {
+  const project = typeof currentProject === 'function' ? currentProject() : null;
+  if (project) {
+    if (skillSelectionLocked() || state.tab !== 'on' || project.missing || project.blocked) return;
+    const names = batchProjectRemovals(project.id);
+    if (changeProjectAssignments(names, project.id, false)) {
+      for (const name of names) state.skillSelected.delete(name);
+      renderSkillSelection(null, project);
+      $('action-summary').tabIndex = -1;
+      $('action-summary').focus({preventScroll: true});
+    }
+    return;
+  }
   const agent = currentAgent();
   if (!agent || skillSelectionLocked() || state.tab !== 'on') return;
   const names = batchRemovals(agent.id);
   if (changeAssignments(names, agent.id, false)) {
     for (const name of names) state.skillSelected.delete(name);
-    renderSkillSelection(agent);
+    renderSkillSelection(agent, null);
     $('action-summary').tabIndex = -1;
     $('action-summary').focus({preventScroll: true});
   }
@@ -3922,6 +4452,11 @@ $('agent-rail').addEventListener('click', event => {
   if (button) pickAgent(button.dataset.pickAgent);
 });
 
+$('project-rail').addEventListener('click', event => {
+  const button = event.target.closest('[data-pick-project]');
+  if (button) pickProject(button.dataset.pickProject);
+});
+
 $('skills-tabs').addEventListener('click', event => {
   const button = event.target.closest('[data-tab]');
   if (!button) return;
@@ -3931,14 +4466,30 @@ $('skills-tabs').addEventListener('click', event => {
 
 $('page-skills').addEventListener('click', event => {
   const target = event.target.closest('[data-goto]');
-  if (target) gotoPlace(target.dataset.goto);
+  if (target) { gotoPlace(target.dataset.goto); return; }
+  const move = event.target.closest('[data-project-move]');
+  if (move) { openProjectDialog('move', move.dataset.projectMove); return; }
+  const remove = event.target.closest('[data-project-remove]');
+  if (remove) { removeProject(remove.dataset.projectRemove, remove); return; }
+  const copies = event.target.closest('[data-project-copies]');
+  if (copies) { openProjectCopyDialog(copies.dataset.projectCopies); return; }
 });
 
 $('action-bar').addEventListener('click', event => {
   const revert = event.target.closest('[data-revert-skill]');
-  if (revert) { revertChange(revert.dataset.revertSkill, revert.dataset.revertAgent); return; }
+  if (revert) {
+    if (revert.dataset.revertProject) revertProjectChange(revert.dataset.revertSkill, revert.dataset.revertProject);
+    else revertChange(revert.dataset.revertSkill, revert.dataset.revertAgent);
+    return;
+  }
   const unpick = event.target.closest('[data-cleanup-unpick]');
   if (unpick) { cleanupSelection().delete(unpick.dataset.cleanupUnpick); renderCleanup(); }
+});
+
+$('action-bar').addEventListener('change', event => {
+  if (event.target.dataset.withdrawGlobal) {
+    setWithdrawGlobal(event.target.dataset.withdrawGlobal, event.target.dataset.withdrawProject, event.target.checked);
+  }
 });
 
 debounceInput($('skills-search'), renderSkillTable);
@@ -4087,12 +4638,24 @@ async function refreshTable(preserveDraft = true) {
   state.tableReadAt = new Date().toISOString();
   state.skillIndex = new Map(table.skills.map(s => [s.name, s]));
   state.groupIndex = new Map((table.groups || []).flatMap(group => group.skills.map(name => [name, group.name])));
+  state.projects = table.projects || [];
+  state.projectIndex = new Map(state.projects.map(p => [p.id, p]));
+  if (state.project && !state.projectIndex.has(state.project)) state.project = null;
   state.saved = table.actual_assignments || Object.fromEntries(table.skills.map(s => [s.name, [...s.assigned_agents]]));
   state.draft = clone(state.saved);
+  state.projectSaved = Object.fromEntries(table.skills.map(s => [s.name, [...(s.assigned_projects || [])]]));
+  state.projectDraft = clone(state.projectSaved);
   state.pending = null;
   state.autoAdded = new Map();
   if (state.assignmentIntents.size) {
-    for (const change of state.assignmentIntents.values()) setDraft(change.skill, change.agent, change.enabled);
+    for (const change of state.assignmentIntents.values()) {
+      if (change.project) {
+        setProjectDraft(change.skill, change.project, change.enabled);
+        syncGlobalWithdrawDraft(change.skill);
+      } else {
+        setDraft(change.skill, change.agent, change.enabled);
+      }
+    }
     state.pending = pending;
     schedulePreview();
   }
@@ -9474,13 +10037,35 @@ function renderDetail(assignmentsOnly = false) {
     </div>`;
   }).join('');
 
+  const whoProjects = (state.projects || []).map(project => {
+    const job = projectJobAt(skill.name, project.id);
+    const jobChange = job ? projectJobChange(job, skill.name, project.id) : null;
+    const on = jobChange ? jobChange.enabled : projectAssignedAfter(skill.name, project.id);
+    const pending = !job && on !== projectAssignedNow(skill.name, project.id);
+    const unavailable = Boolean(project.missing || project.blocked);
+    let text;
+    if (project.missing) text = '未找到文件夹';
+    else if (project.blocked) text = '位置需核对';
+    else if (job) text = job.status === 'running' ? '处理中：已提交，正在写入' : '排队中：已提交，等待处理';
+    else if (pending) text = on ? '待应用：即将启用到此项目' : '待应用：即将从此项目撤下（保留本地文件）';
+    else text = on ? '已启用' : '未启用';
+    return `<div class="who-row${pending ? ' is-pending' : ''}${job ? ' is-job' : ''}">
+      <span class="who-name">${icon('folder')}${escape(project.name)}</span>
+      <p${pending ? ' class="is-pending"' : ''}>${escape(text)}</p>
+      ${projectSwitchHtml(skill, project, on, pending, locked || unavailable || Boolean(job), job)}
+    </div>`;
+  }).join('');
+
   // 拨动详情里的开关时，只更新状态和说明，保留正在滑动的按钮。
   if (assignmentsOnly) {
-    const rows = [...$('detail-body').querySelectorAll('.who-row')];
-    const template = document.createElement('template');
-    template.innerHTML = who;
-    const next = [...template.content.children];
-    if (rows.length === next.length && rows.every((row, index) => row.querySelector('.switch').dataset.agent === next[index].querySelector('.switch').dataset.agent)) {
+    const patchWho = (selector, markup, attr) => {
+      const box = $('detail-body').querySelector(selector);
+      if (!box) return !markup;
+      const rows = [...box.querySelectorAll('.who-row')];
+      const template = document.createElement('template');
+      template.innerHTML = markup;
+      const next = [...template.content.children];
+      if (rows.length !== next.length || rows.some((row, index) => row.querySelector('.switch')?.dataset?.[attr] !== next[index].querySelector('.switch')?.dataset?.[attr])) return false;
       rows.forEach((row, index) => {
         row.className = next[index].className;
         row.querySelector('p').replaceWith(next[index].querySelector('p'));
@@ -9490,8 +10075,9 @@ function renderDetail(assignmentsOnly = false) {
         button.setAttribute('aria-label', updated.getAttribute('aria-label'));
         button.disabled = updated.disabled;
       });
-      return;
-    }
+      return true;
+    };
+    if (patchWho('.who-agents', who, 'agent') && patchWho('.who-projects', whoProjects, 'project')) return;
   }
 
   const requires = skill.requires.map(name => `<span class="chip"><button data-open="${escape(name)}">${escape(titleOf(name))}</button>
@@ -9534,7 +10120,8 @@ function renderDetail(assignmentsOnly = false) {
     ${tags}
 
     <h3 class="sub-title">Agent 分配情况</h3>
-    <div class="who">${who}</div>
+    <div class="who who-agents">${who}</div>
+    ${whoProjects ? `<h3 class="sub-title">项目分配情况</h3><div class="who who-projects">${whoProjects}</div>` : ''}
 
     <h3 class="sub-title">前置依赖${hint('启用此技能时，所依赖的技能将一并启用。')}</h3>
     ${requires ? `<div class="chips">${requires}</div>` : `<p class="item-note">${icon('link')} 无前置依赖</p>`}
@@ -11091,6 +11678,7 @@ $('detail-body').addEventListener('click', async event => {
   if (button.dataset.githubDigestRetry) { retryGithubDigest(button.dataset.githubDigestRetry, button); return; }
   if (button.dataset.goto) { closeDetail(); gotoPlace(button.dataset.goto); return; }
   if (button.dataset.skill && button.dataset.agent) { toggleAssignment(button.dataset.skill, button.dataset.agent); return; }
+  if (button.dataset.skill && button.dataset.project) { toggleProjectAssignment(button.dataset.skill, button.dataset.project); return; }
   if (button.dataset.open) { openDetail(button.dataset.open); return; }
   if (button.dataset.tagRemove) { await writeDetailTag('remove', button.dataset.tagRemove); return; }
   if (button.dataset.tagPick) {
@@ -11456,15 +12044,21 @@ async function showIncomingConflicts(result, reviewId) {
   const conflicts = result.conflicts || [];
   let shown = 0;
   for (const conflict of conflicts) {
+    const skillName = conflict.name || conflict.skill;
     const incoming = [...(state.table?.new_skills || []), ...(state.table?.changed_skills || [])]
-      .find(s => s.name === conflict.name && (!conflict.incoming || s.path === conflict.incoming));
+      .find(s => s.name === skillName && (!conflict.incoming || s.path === conflict.incoming));
     try {
-      const comparison = await api('/api/incoming/compare', {name: conflict.name, review_id: reviewId, relative: incoming?.relative});
+      const comparison = await api('/api/incoming/compare', {
+        name: skillName,
+        review_id: reviewId,
+        relative: incoming?.relative,
+        ...(conflict.project ? {project: conflict.project, entry: conflict.entry} : {}),
+      });
       const item = document.createElement('details');
       item.className = 'fold fold-inner';
       item.open = true;
       const summary = document.createElement('summary');
-      summary.textContent = conflict.name;
+      summary.textContent = conflict.project ? `${skillName}（项目：${projectNameOf(conflict.project)}）` : skillName;
       const pre = document.createElement('pre');
       pre.textContent = comparison.comparison;
       item.append(summary, pre);
@@ -11965,19 +12559,33 @@ function cleanupMeta(skill) {
     withdrawn: Boolean(skill?.withdrawn),
     withdrawn_at: skill?.withdrawn_at ?? null,
     previous_agents: Array.isArray(skill?.previous_agents) ? skill.previous_agents : [],
+    previous_projects: Array.isArray(skill?.previous_projects) ? skill.previous_projects : [],
   };
 }
 
-/* 在用：至少给了一个 agent。未启用：哪个 agent 都没给，包括撤下来的和从没启用过的。 */
+const skillInUseNow = name => (state.saved[name] || []).length > 0 || (state.projectSaved[name] || []).length > 0;
+
+/* 在用：至少给了一个 Agent 或项目。未启用：全局和项目都没给，包括撤下来的和从没启用过的。 */
 function cleanupTabSkills(tab = state.cleanupTab) {
   return (state.table?.skills || []).filter(skill => !skill.read_only).filter(skill => {
-    const assigned = (state.saved[skill.name] || []).length > 0;
+    const assigned = (state.saved[skill.name] || []).length > 0 || (state.projectSaved?.[skill.name] || []).length > 0;
     return tab === 'on' ? assigned : !assigned;
   });
 }
 
-const cleanupAgentIds = (skill, tab = state.cleanupTab) =>
-  tab === 'on' ? (state.saved[skill.name] || []) : cleanupMeta(skill).previous_agents;
+const cleanupAgentIds = (skill, tab = state.cleanupTab) => {
+  if (tab === 'on') {
+    return [
+      ...(state.saved[skill.name] || []),
+      ...(state.projectSaved?.[skill.name] || []).map(id => `project:${id}`),
+    ];
+  }
+  const meta = cleanupMeta(skill);
+  return [
+    ...meta.previous_agents,
+    ...meta.previous_projects.map(id => `project:${id}`),
+  ];
+};
 
 function cleanupMatchesFilters(skill) {
   const {agent, group, tag, source} = state.cleanupFilters;
@@ -12045,8 +12653,12 @@ function cleanupOptionEntries(key, map) {
   return entries;
 }
 
-const cleanupOptionLabel = (key, value) =>
-  key === 'agent' ? nameOf(value) : key === 'source' ? cleanupSourceLabel(value) : value;
+const cleanupOptionLabel = (key, value) => {
+  if (key === 'agent') {
+    return String(value).startsWith('project:') ? `项目：${projectNameOf(String(value).slice(8))}` : nameOf(value);
+  }
+  return key === 'source' ? cleanupSourceLabel(value) : value;
+};
 
 /* 筛选只在当前栏真有可选项时出现，选项后面带数量。下拉框不重画，键盘选择不会丢焦点。 */
 function renderCleanupFilters(skills) {
@@ -12082,27 +12694,29 @@ function renderCleanupFilters(skills) {
 }
 
 function renderCleanupTabs(allSkills) {
-  const nOn = allSkills.filter(skill => (state.saved[skill.name] || []).length).length;
+  const nOn = allSkills.filter(skill => skillInUseNow(skill.name)).length;
   const disabled = Boolean(writeBusy) ? ' disabled' : '';
   renderButtons($('cleanup-tabs'), `<button type="button" class="seg" data-cleanup-tab="on" aria-pressed="${state.cleanupTab === 'on'}"${disabled}>在用<span class="n">${nOn}</span></button>
     <button type="button" class="seg" data-cleanup-tab="off" aria-pressed="${state.cleanupTab === 'off'}"${disabled}>未启用<span class="n">${allSkills.length - nOn}</span></button>`, 'data-cleanup-tab');
 }
 
-const cleanupAgentTags = ids =>
-  ids.map(id => `<span class="agent-tag">${swatch(id)}${escape(nameOf(id))}</span>`).join('');
+const cleanupAgentTags = (agentIds, projectIds = []) => [
+  ...(agentIds || []).map(id => `<span class="agent-tag">${swatch(id)}${escape(nameOf(id))}</span>`),
+  ...(projectIds || []).map(id => `<span class="agent-tag project-tag">${icon('folder')}项目：${escape(projectNameOf(id))}</span>`),
+].join('');
 
 function cleanupRowHtml(skill, locked) {
   const job = cleanupJobFor(skill.name);
   const selected = !job && cleanupSelection().has(skill.name);
   const meta = cleanupMeta(skill);
   const agents = state.cleanupTab === 'on'
-    ? `<div class="cleanup-agents">${cleanupAgentTags(state.saved[skill.name] || [])}</div>`
-    : meta.previous_agents.length
+    ? `<div class="cleanup-agents">${cleanupAgentTags(state.saved[skill.name] || [], state.projectSaved[skill.name] || [])}</div>`
+    : (meta.previous_agents.length || meta.previous_projects.length)
       ? `<div class="cleanup-agent-cell">
-          <div><span class="cleanup-was">撤下前：</span><span class="cleanup-agents">${cleanupAgentTags(meta.previous_agents)}</span></div>
+          <div><span class="cleanup-was">撤下前：</span><span class="cleanup-agents">${cleanupAgentTags(meta.previous_agents, meta.previous_projects)}</span></div>
           ${meta.withdrawn_at ? `<span class="cell-note">撤下于 ${escape(friendlyDate(meta.withdrawn_at))}</span>` : ''}
         </div>`
-      : '<span class="muted">尚未在任何 Agent 启用</span>';
+      : '<span class="muted">尚未在任何 Agent 或项目启用</span>';
   const label = state.cleanupTab === 'on' ? `选择要撤下的 ${titleOf(skill.name)}` : `选择 ${titleOf(skill.name)}`;
   const jobNote = job
     ? `<p class="row-note is-job">${job.status === 'running' ? '处理中：正在写入' : '排队中：已提交，等待处理'}</p>`
@@ -12148,10 +12762,10 @@ function renderCleanup() {
   // 已经不符合所在栏的选择自动去掉：在用的现在没分给任何 Agent，未启用的又被分配回去了。
   if (state.table) {
     for (const name of [...state.cleanupSelected]) {
-      if (!known.has(name) || !(state.saved[name] || []).length || cleanupJobFor(name)) state.cleanupSelected.delete(name);
+      if (!known.has(name) || !skillInUseNow(name) || cleanupJobFor(name)) state.cleanupSelected.delete(name);
     }
     for (const name of [...state.idleSelected]) {
-      if (!known.has(name) || (state.saved[name] || []).length || cleanupJobFor(name)) state.idleSelected.delete(name);
+      if (!known.has(name) || skillInUseNow(name) || cleanupJobFor(name)) state.idleSelected.delete(name);
     }
   }
   renderCleanupTabs((state.table?.skills || []).filter(skill => !skill.read_only));
@@ -12887,7 +13501,9 @@ function homeSkillCount() {
 }
 
 function homeInUseCount() {
-  return (state.table?.skills || []).filter(skill => (state.saved[skill.name] || []).length).length;
+  return (state.table?.skills || []).filter(skill =>
+    (state.saved[skill.name] || []).length > 0 || (state.projectSaved?.[skill.name] || []).length > 0
+  ).length;
 }
 
 function homeAgentInfo() {
@@ -13120,13 +13736,17 @@ function renderHomeMap() {
   box.innerHTML = homeGroupNames().map(group => {
     const list = skills
       .filter(skill => groupOf(skill.name) === group)
-      .sort((a, b) => (state.saved[b.name] || []).length - (state.saved[a.name] || []).length);
+      .sort((a, b) => ((state.saved[b.name] || []).length + (state.projectSaved?.[b.name] || []).length)
+        - ((state.saved[a.name] || []).length + (state.projectSaved?.[a.name] || []).length));
     if (!list.length) return '';
     const dots = list.map(skill => {
-      const using = state.saved[skill.name] || [];
-      const kind = using.length >= 2 ? 'on' : using.length === 1 ? 'n1' : 'idle';
+      const usingAgents = (state.saved[skill.name] || []).map(nameOf);
+      const usingProjects = (state.projectSaved?.[skill.name] || []).map(id => `项目：${projectNameOf(id)}`);
+      const totalUsing = usingAgents.length + usingProjects.length;
+      const kind = totalUsing >= 2 ? 'on' : totalUsing === 1 ? 'n1' : 'idle';
       const label = titleOf(skill.name);
-      const who = using.length ? `使用中：${using.map(nameOf).join('、')}` : '暂未分配给任何 Agent';
+      const allUsing = [...usingAgents, ...usingProjects];
+      const who = allUsing.length ? `使用中：${allUsing.join('、')}` : '暂未分配给任何 Agent 或项目';
       return `<button type="button" class="home-dot ${kind}" tabindex="-1" data-home-skill="${escape(skill.name)}" data-kind="${kind}" aria-label="${escape(`${label}：${who}`)}"></button>`;
     }).join('');
     return `<div class="home-cluster">
@@ -13484,10 +14104,13 @@ function bindHomeAgents() {
 function homeShowTip(dot) {
   const name = dot.dataset.homeSkill || '';
   const skill = state.skillIndex.get(name);
-  const using = (state.saved[name] || []).map(nameOf);
+  const using = [
+    ...(state.saved[name] || []).map(nameOf),
+    ...(state.projectSaved?.[name] || []).map(id => `项目：${projectNameOf(id)}`),
+  ];
   const tip = $('home-tip');
   if (!tip) return;
-  tip.innerHTML = `<b>${escape(skill?.title || name)}</b><span>${escape(using.length ? `使用中：${using.join('、')}` : '暂未分配给任何 Agent')}</span>`;
+  tip.innerHTML = `<b>${escape(skill?.title || name)}</b><span>${escape(using.length ? `使用中：${using.join('、')}` : '暂未分配给任何 Agent 或项目')}</span>`;
   const box = dot.getBoundingClientRect();
   const width = Math.min(280, innerWidth - 16);
   tip.style.left = `${Math.max(8, Math.min(innerWidth - width - 8, box.left + box.width / 2 - width / 2))}px`;
@@ -14576,3 +15199,296 @@ $('feedback-copy').addEventListener('click', async () => {
 $('feedback-export').addEventListener('click', () => {
   downloadTextFile('skill-pilot-feedback.json', $('feedback-text').value, 'application/json;charset=utf-8');
 });
+
+/* ==================== 项目管理：添加、更改位置、移除与副本核对 ==================== */
+
+const projectDialogState = {mode: 'add', projectId: '', preview: null, busy: false};
+
+function resetProjectPreview() {
+  projectDialogState.preview = null;
+  $('project-preview').hidden = true;
+  $('project-preview').innerHTML = '';
+  $('project-dialog-error').hidden = true;
+  $('project-dialog-error').textContent = '';
+  $('project-dialog-submit').textContent = '下一步：核对';
+}
+
+function openProjectDialog(mode = 'add', projectId = '') {
+  if (writeBusy || !state.table?.write_allowed) return;
+  const project = mode === 'move' ? state.projectIndex.get(projectId) : null;
+  if (mode === 'move' && !project) return;
+  projectDialogState.mode = mode;
+  projectDialogState.projectId = project ? project.id : '';
+  projectDialogState.busy = false;
+  $('project-dialog-title').textContent = mode === 'move' ? '更改项目位置' : '添加项目文件夹';
+  $('project-dialog-lead').textContent = mode === 'move'
+    ? `重新指定「${project.name}」对应的文件夹位置，已分配的专属技能会自动同步过去。`
+    : '专属技能只在这个项目文件夹内生效，不会占其他对话的上下文。';
+  $('project-path').value = project ? project.path : '';
+  $('project-name').value = project ? project.name : '';
+  resetProjectPreview();
+  $('project-dialog').showModal();
+  $('project-path').focus();
+}
+
+function renderProjectPreview(plan) {
+  const box = $('project-preview');
+  const lines = [];
+  lines.push(`<p><strong>${escape(plan.project.name)}</strong> · <span class="mono">${escape(plan.project.path)}</span></p>`);
+  const managed = (plan.copies || []).filter(c => c.state === 'managed').length;
+  const diffs = (plan.copies || []).filter(c => c.state === 'different').length;
+  const others = (plan.copies || []).filter(c => c.state === 'identical' || c.state === 'project_only').length;
+  if (managed) lines.push(`<p>发现 ${managed} 个已指向技能库的入口，将自动纳管。</p>`);
+  if (diffs) lines.push(`<p class="project-preview-warn">发现 ${diffs} 个与技能库内容不同的项目副本，添加后可核对处理，原文件保持不动。</p>`);
+  else if (others) lines.push(`<p>发现 ${others} 个项目内独立技能副本，将保留原文件不动。</p>`);
+  for (const warning of plan.warnings || []) {
+    lines.push(`<p class="project-preview-warn">${escape(warning)}</p>`);
+  }
+  box.innerHTML = lines.join('');
+  box.hidden = false;
+  $('project-dialog-submit').textContent = projectDialogState.mode === 'move' ? '确认更改' : '确认添加';
+}
+
+async function submitProjectDialog(event) {
+  event.preventDefault();
+  if (projectDialogState.busy) return;
+  const rawPath = $('project-path').value.trim();
+  const rawName = $('project-name').value.trim();
+  const errEl = $('project-dialog-error');
+  errEl.hidden = true;
+  if (!rawPath) {
+    errEl.textContent = '请填写项目文件夹的位置。';
+    errEl.hidden = false;
+    $('project-path').focus();
+    return;
+  }
+  const mode = projectDialogState.mode;
+  const body = {path: rawPath, ...(rawName ? {name: rawName} : {})};
+  if (mode === 'move') body.project = projectDialogState.projectId;
+  const submitBtn = $('project-dialog-submit');
+  projectDialogState.busy = true;
+  submitBtn.disabled = true;
+  try {
+    if (!projectDialogState.preview) {
+      const plan = await api(`/api/projects/${mode}/preview`, body);
+      projectDialogState.preview = {plan, body};
+      renderProjectPreview(plan);
+    } else {
+      const {plan, body: prevBody} = projectDialogState.preview;
+      const result = await runWrite({
+        button: submitBtn,
+        busyText: mode === 'move' ? '正在更改…' : '正在添加…',
+        work: async () => {
+          const applied = await api(`/api/projects/${mode}/apply`, {
+            ...prevBody,
+            revision: plan.revision,
+            confirmed: true,
+          });
+          await refreshTable(true);
+          if (applied.project?.id) pickProject(applied.project.id);
+          return applied;
+        },
+        success: applied => ({
+          text: mode === 'move' ? `已更新项目「${applied.project?.name || ''}」位置。` : `已添加项目「${applied.project?.name || ''}」。`,
+          undo: applied.id ? undoBtn => undoOperation(applied.id, {message: mode === 'move' ? '已撤销更改项目位置。' : '已撤销添加项目。', button: undoBtn}) : null,
+        }),
+      });
+      if (result) $('project-dialog').close();
+    }
+  } catch (error) {
+    errEl.textContent = error.message || '操作未能完成，请核对路径后重试。';
+    errEl.hidden = false;
+  } finally {
+    projectDialogState.busy = false;
+    submitBtn.disabled = false;
+  }
+}
+
+async function removeProject(projectId, button = null) {
+  const project = state.projectIndex.get(projectId);
+  if (!project || writeBusy || !state.table?.write_allowed) return;
+  try {
+    const plan = await api('/api/projects/remove/preview', {project: projectId});
+    const ok = await confirmDialog({
+      title: `不再管理「${project.name}」`,
+      lines: [
+        '将取消此项目的托管登记，并自动清理项目内指向技能库的入口。',
+        '项目自身的源码、配置和独立技能文件都会保持原样，不会被删除。',
+        ...(plan.warnings || []),
+      ],
+      note: '操作前会自动备份登记信息，可在操作记录中随时撤销。',
+      okText: '不再管理',
+    });
+    if (!ok) return;
+    await runWrite({
+      button,
+      busyText: '正在移除…',
+      work: async () => {
+        const result = await api('/api/projects/remove/apply', {
+          project: projectId,
+          revision: plan.revision,
+          confirmed: true,
+        });
+        if (state.project === projectId) state.project = null;
+        await refreshTable(true);
+        return result;
+      },
+      success: result => ({
+        text: `已停止管理项目「${project.name}」。`,
+        undo: result.id ? undoBtn => undoOperation(result.id, {message: '已恢复项目登记。', button: undoBtn}) : null,
+      }),
+    });
+  } catch (error) {
+    toast({error_id: error.error_id, text: error.message || '移除项目失败。', tone: 'error', sticky: true});
+  }
+}
+
+const projectCopyState = {projectId: '', items: [], busy: false};
+
+function renderProjectCopyApply() {
+  const chosen = projectCopyState.items.filter(item => item.choice !== 'keep').length;
+  const apply = $('project-copy-apply');
+  apply.disabled = projectCopyState.busy || !chosen || !state.table?.write_allowed;
+  apply.textContent = chosen ? `确认处理 (${chosen})` : '确认处理';
+}
+
+function renderProjectCopyList() {
+  const box = $('project-copy-list');
+  const stateLabel = {
+    different: {text: '内容不同', cls: 'tag-warn'},
+    identical: {text: '内容相同', cls: 'tag-quiet'},
+    project_only: {text: '项目自带', cls: 'tag'},
+  };
+  box.innerHTML = projectCopyState.items.map((item, index) => {
+    const badge = stateLabel[item.state] || stateLabel.different;
+    const canUseStore = item.state !== 'project_only';
+    const projectLabel = item.state === 'project_only' ? '收进技能库并统一管理' : '采用项目版本更新技能库';
+    const projectDesc = item.state === 'project_only'
+      ? '将项目自带的技能收入技能库，并在本项目启用；原件备份，可撤销。'
+      : '用项目中的版本覆盖技能库正本（同步更新所有共用处）；原件备份，可撤销。';
+    const affected = [
+      ...(item.affected_agents || []).map(nameOf),
+      ...(item.affected_projects || []).map(id => `项目：${projectNameOf(id)}`),
+    ];
+    return `<div class="project-copy-card" data-copy-index="${index}">
+      <div class="project-copy-head">
+        <strong>${nameHtml(item.skill)}</strong>
+        <span class="tag ${badge.cls}">${escape(badge.text)}</span>
+      </div>
+      <p class="item-note mono">${escape(item.entry)}</p>
+      ${affected.length ? `<p class="item-note">当前共用位置：${escape(affected.join('、'))}</p>` : ''}
+      ${(item.warnings || []).map(w => `<p class="row-note is-pending">${escape(w)}</p>`).join('')}
+      <div class="project-copy-choices" role="radiogroup" aria-label="${escape('选择「' + item.skill + '」的处理方式')}">
+        <label class="project-copy-choice">
+          <input type="radio" name="project-copy-${index}" value="keep"${item.choice === 'keep' ? ' checked' : ''}>
+          <span><strong>保留项目原文件不动</strong><small>不做任何改动，继续保留项目内的独立副本。</small></span>
+        </label>
+        ${canUseStore ? `<label class="project-copy-choice">
+          <input type="radio" name="project-copy-${index}" value="store"${item.choice === 'store' ? ' checked' : ''}>
+          <span><strong>改用技能库当前版本</strong><small>备份项目原件并切换为技能库统一入口，支持撤销。</small></span>
+        </label>` : ''}
+        <label class="project-copy-choice">
+          <input type="radio" name="project-copy-${index}" value="project"${item.choice === 'project' ? ' checked' : ''}>
+          <span><strong>${escape(projectLabel)}</strong><small>${escape(projectDesc)}</small></span>
+        </label>
+      </div>
+      ${item.comparison ? `<details class="fold fold-inner"${item.state === 'different' ? ' open' : ''}>
+        <summary>查看与技能库内容的差别</summary>
+        <pre>${escape(item.comparison)}</pre>
+      </details>` : ''}
+    </div>`;
+  }).join('') || '<p class="item-note">当前没有需要核对的独立副本。</p>';
+  renderProjectCopyApply();
+}
+
+async function openProjectCopyDialog(projectId) {
+  const project = state.projectIndex.get(projectId);
+  if (!project) return;
+  const entries = projectManageableCopies(project);
+  if (!entries.length) return;
+  const order = {different: 0, identical: 1, project_only: 2};
+  entries.sort((a, b) => (order[a.state] ?? 9) - (order[b.state] ?? 9) || a.skill.localeCompare(b.skill));
+  projectCopyState.projectId = projectId;
+  projectCopyState.items = [];
+  projectCopyState.busy = true;
+  $('project-copy-title').textContent = `核对「${project.name}」的技能副本`;
+  $('project-copy-message').textContent = '正在读取副本差异…';
+  $('project-copy-list').innerHTML = '';
+  renderProjectCopyApply();
+  $('project-copy-dialog').showModal();
+  try {
+    const previews = await Promise.all(entries.map(entry =>
+      api('/api/projects/copy/preview', {project: projectId, entry: entry.entry, choice: 'keep'})));
+    projectCopyState.items = previews.map(p => ({...p, choice: 'keep'}));
+    $('project-copy-message').textContent = `共找到 ${previews.length} 个独立副本，默认均保留原文件不动。`;
+  } catch (error) {
+    $('project-copy-message').textContent = error.message || '读取副本差异失败，请稍后重试。';
+  } finally {
+    projectCopyState.busy = false;
+    renderProjectCopyList();
+  }
+}
+
+async function applyProjectCopies() {
+  const selected = projectCopyState.items.filter(item => item.choice !== 'keep');
+  if (!selected.length || projectCopyState.busy || writeBusy || !state.table?.write_allowed) return;
+  projectCopyState.busy = true;
+  renderProjectCopyApply();
+  const applyBtn = $('project-copy-apply');
+  try {
+    await runWrite({
+      button: applyBtn,
+      busyText: '正在处理…',
+      work: async () => {
+        let lastResult = null;
+        for (let i = 0; i < selected.length; i++) {
+          const item = selected[i];
+          const fresh = i === 0 ? item : await api('/api/projects/copy/preview', {
+            project: projectCopyState.projectId,
+            entry: item.entry,
+            choice: item.choice,
+          });
+          lastResult = await api('/api/projects/copy/apply', {
+            project: projectCopyState.projectId,
+            entry: item.entry,
+            choice: item.choice,
+            revision: fresh.revision,
+            confirmed: true,
+          });
+        }
+        await refreshTable(true);
+        return lastResult;
+      },
+      success: result => ({
+        text: `已处理 ${selected.length} 个项目技能副本。`,
+        undo: selected.length === 1 && result?.id
+          ? undoBtn => undoOperation(result.id, {message: '已撤销副本切换。', button: undoBtn})
+          : null,
+      }),
+    });
+    $('project-copy-dialog').close();
+  } catch (error) {
+    $('project-copy-message').textContent = error.message || '处理副本未能完成，请重试。';
+  } finally {
+    projectCopyState.busy = false;
+    renderProjectCopyApply();
+  }
+}
+
+$('project-add-btn')?.addEventListener('click', () => openProjectDialog('add'));
+$('project-empty-add')?.addEventListener('click', () => openProjectDialog('add'));
+$('project-dialog-cancel')?.addEventListener('click', () => $('project-dialog').close());
+$('project-path')?.addEventListener('input', resetProjectPreview);
+$('project-name')?.addEventListener('input', resetProjectPreview);
+$('project-dialog')?.querySelector('form')?.addEventListener('submit', submitProjectDialog);
+$('project-copy-close')?.addEventListener('click', () => $('project-copy-dialog').close());
+$('project-copy-list')?.addEventListener('change', event => {
+  const card = event.target.closest('[data-copy-index]');
+  if (!card || event.target.type !== 'radio') return;
+  const item = projectCopyState.items[Number(card.dataset.copyIndex)];
+  if (item) {
+    item.choice = event.target.value;
+    renderProjectCopyApply();
+  }
+});
+$('project-copy-apply')?.addEventListener('click', applyProjectCopies);

@@ -118,6 +118,9 @@
       <circle cx="17" cy="16" r="3.5"/>
       <path d="M17 14.5V16l1 1"/>
     </symbol>
+    <symbol id="sp-folder" viewBox="0 0 24 24">
+      <path d="M3 6.5a2 2 0 0 1 2-2h4.2l2 2.2H19a2 2 0 0 1 2 2v8.8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V6.5Z"/>
+    </symbol>
   </defs>
 </svg>
 
@@ -297,7 +300,24 @@
 
     <div id="skills-split" class="skills-split">
       <aside class="rail">
-        <nav id="agent-rail" class="rail-list" aria-label="选择 Agent"></nav>
+        <div class="rail-section">
+          <div class="rail-section-head"><span>全局 Agent</span></div>
+          <nav id="agent-rail" class="rail-list" aria-label="选择 Agent"></nav>
+        </div>
+        <div id="project-rail-section" class="rail-section">
+          <div class="rail-section-head">
+            <span>项目</span>
+            <button id="project-add-btn" class="btn btn-quiet btn-small rail-add-btn" type="button" aria-label="添加项目文件夹">
+              <svg class="btn-icon" aria-hidden="true" focusable="false"><use href="#sp-plus"/></svg>
+              <span>添加</span>
+            </button>
+          </div>
+          <nav id="project-rail" class="rail-list" aria-label="选择项目" hidden></nav>
+          <div id="project-rail-empty" class="rail-note rail-project-empty" hidden>
+            <p class="rail-project-hint">把业务专属技能放到具体项目，减少其他对话占用。</p>
+            <button id="project-empty-add" class="btn btn-small" type="button">添加项目文件夹</button>
+          </div>
+        </div>
         <div id="install-rail" class="install-rail">
           <div class="install-box">
             <input id="install-url" type="url" class="input" placeholder="粘贴 GitHub 技能链接并回车" aria-label="技能链接" autocomplete="off" spellcheck="false">
@@ -310,6 +330,7 @@
 
       <div class="skills-main">
         <div id="agent-head" class="agent-head"></div>
+        <div id="project-notices" class="project-notices" hidden></div>
 
         <div class="toolbar">
           <label class="search-field">
@@ -930,6 +951,42 @@
     <div class="dialog-actions">
       <button id="assign-to-cancel" type="button" class="btn">取消</button>
       <button value="ok" id="assign-to-ok" class="btn btn-primary">启用</button>
+    </div>
+  </form>
+</dialog>
+
+<dialog id="project-dialog" class="dialog" aria-labelledby="project-dialog-title">
+  <form class="dialog-form" novalidate>
+    <h2 id="project-dialog-title">添加项目文件夹</h2>
+    <p id="project-dialog-lead" class="muted">专属技能只在这个项目文件夹内生效，不会占其他对话的上下文。</p>
+    <div class="dialog-body project-dialog-body">
+      <label class="project-field" for="project-path">
+        <span>文件夹位置</span>
+        <input id="project-path" type="text" class="input" placeholder="例如：~/Work/my-project 或粘贴完整路径" autocomplete="off" spellcheck="false" required>
+      </label>
+      <label class="project-field" for="project-name">
+        <span>显示名称（选填）</span>
+        <input id="project-name" type="text" class="input" placeholder="留空则默认使用文件夹名称" autocomplete="off" maxlength="100">
+      </label>
+      <div id="project-preview" class="project-preview" hidden></div>
+      <p id="project-dialog-error" class="row-note is-error" role="alert" hidden></p>
+    </div>
+    <div class="dialog-actions">
+      <button id="project-dialog-cancel" type="button" class="btn">取消</button>
+      <button id="project-dialog-submit" type="submit" class="btn btn-primary">下一步：核对</button>
+    </div>
+  </form>
+</dialog>
+
+<dialog id="project-copy-dialog" class="dialog dialog-wide" aria-labelledby="project-copy-title">
+  <form class="dialog-form" novalidate>
+    <h2 id="project-copy-title">核对项目技能副本</h2>
+    <p id="project-copy-lead" class="muted">先看清项目副本与技能库版本的差别，再决定是否切换。切换前会自动备份原件，可随时撤销。</p>
+    <p id="project-copy-message" class="row-note" role="status" aria-live="polite"></p>
+    <div id="project-copy-list" class="dialog-body list"></div>
+    <div class="dialog-actions">
+      <button id="project-copy-close" type="button" class="btn">关闭</button>
+      <button id="project-copy-apply" type="button" class="btn btn-primary" disabled>确认处理</button>
     </div>
   </form>
 </dialog>

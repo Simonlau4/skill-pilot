@@ -986,7 +986,7 @@ def apply_assign(changes, expected=None, confirmed=False, home=None, recheck=Fal
         if had_drift:
             result['_assignment_before'] = before
         return sorted(changed), [], result
-    return _run(home, registry, agents, check_current, plan['message'], apply_latest)
+    return _run(home, registry, agents, check_current, review['message'], apply_latest)
 
 
 def decide_dependencies(decisions, expected=None, home=None):

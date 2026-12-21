@@ -189,8 +189,12 @@ def job_parameters(body):
     def names(value, empty=False):
         return isinstance(value, list) and (empty or bool(value)) and all(text(n) for n in value)
     def changes(value):
-        return isinstance(value, list) and all(isinstance(c, dict) and text(c.get('skill')) and
-            text(c.get('agent')) and type(c.get('enabled')) is bool for c in value)
+        return isinstance(value, list) and all(
+            isinstance(c, dict) and text(c.get('skill')) and type(c.get('enabled')) is bool and
+            (text(c.get('agent')) != text(c.get('project'))) and
+            ('withdraw_global' not in c or (text(c.get('project')) and type(c.get('withdraw_global')) is bool and
+                                            (c.get('enabled') is True or c.get('withdraw_global') is False)))
+            for c in value)
     if kind == 'team_install':
         if not text(body.get('key')):
             raise JobInputError('请选择要装上的团队技能。')
@@ -203,12 +207,16 @@ def job_parameters(body):
         return result
     if kind == 'assignment':
         value = body.get('changes')
-        if not changes(value) or not value or len({(c['skill'], c['agent']) for c in value}) != len(value):
-            raise JobInputError('分配改动需逐项填写技能、Agent 和是否启用，同一处只能选择一次。')
+        if not changes(value) or not value or len({
+                (c['skill'], 'project' if text(c.get('project')) else 'agent', c.get('project') or c.get('agent'))
+                for c in value}) != len(value):
+            raise JobInputError('分配改动需逐项填写技能、目标位置和是否启用，同一处只能选择一次。')
         result['changes'] = sorted([
-            {**{k: c[k] for k in ('skill', 'agent', 'enabled')},
+            {**{'skill': c['skill'], 'enabled': c['enabled']},
+             **({'project': c['project']} if text(c.get('project')) else {'agent': c['agent']}),
+             **({'withdraw_global': True} if c.get('withdraw_global') is True else {}),
              **({'local_duplicate': True} if c.get('local_duplicate') is True else {})} for c in value],
-                                   key=lambda c: (c['skill'], c['agent']))
+                                   key=lambda c: (c['skill'], c.get('agent', ''), c.get('project', '')))
     else:
         if not names(body.get('skills')):
             raise JobInputError('请选择要处理的技能，名称需放在列表中。')
@@ -225,6 +233,10 @@ def job_parameters(body):
         if not names(body.get('agents'), empty=True):
             raise JobInputError('请把所选 Agent 放在列表中。')
         result['agents'] = sorted(set(body['agents']))
+        if body.get('project') is not None:
+            if not text(body.get('project')):
+                raise JobInputError('请选择有效的目标项目。')
+            result['project'] = body['project']
     if kind == 'update':
         for field in ('choices', 'merge_ids', 'reviewed'):
             value = body.get(field, {})
@@ -705,7 +717,7 @@ class Dashboard(ThreadingHTTPServer):
                     self.jobs_version += 1
                 return {'job': self.public_job(existing), 'duplicate': True, 'version': self.jobs_version}
             skills = parameters.get('skills', sorted({c['skill'] for c in parameters.get('changes', [])}))
-            agents = parameters.get('agents', sorted({c['agent'] for c in parameters.get('changes', [])}))
+            agents = parameters.get('agents', sorted({c['agent'] for c in parameters.get('changes', []) if c.get('agent')}))
             titles = self.skill_titles()
             action = {'assignment': '调整分配', 'install': '安装', 'update': '更新', 'cleanup_withdraw': '撤下',
                       'cleanup_delete': '删除', 'restore': '恢复', 'team_install': '安装团队技能', 'github_install': '安装',
@@ -1384,11 +1396,16 @@ class Dashboard(ThreadingHTTPServer):
             _, _, agents = operations.load(self.home)
             if not set(parameters['agents']) <= set(agents):
                 raise ValueError('所选 Agent 已不再接入，没有安装，请重新选择。')
-            result = operations.install(review, names, parameters['agents'], home=self.home)
+            result = operations.install(review, names, parameters['agents'], home=self.home, project=parameters.get('project'))
             if result.get('conflicts'):
                 return {'status': 'attention', 'attention': 'conflict', 'review_id': parameters['review_id'],
-                        'conflicts': [{'skill': c['name'], 'agent': None,
-                                       **{k: c[k] for k in ('name', 'same_content', 'message')}} for c in result['conflicts']],
+                        'conflicts': [
+                            {'skill': c['skill'], 'name': c['skill'], 'agent': None,
+                             **{k: c[k] for k in ('project', 'entry', 'message') if k in c}}
+                            if 'project' in c else
+                            {'skill': c['name'], 'agent': None,
+                             **{k: c[k] for k in ('name', 'same_content', 'message')}}
+                            for c in result['conflicts']],
                         'message': result['message']}
         elif kind == 'update':
             with self.update_review(parameters['review_id']) as review:
@@ -2769,14 +2786,29 @@ class Handler(BaseHTTPRequestHandler):
                 self.reply(200, preview_absorb(self.server.home, body.get('selected')))
                 return
             if path == '/api/incoming/compare':
-                existing = self.server.home / '.skill-pilot/store' / body['name']
+                name = body.get('name') or body.get('skill')
+                if not isinstance(name, str) or not name:
+                    raise ValueError('请指定要对比的技能名称。')
+                if body.get('project') is not None:
+                    home = operations.load(self.server.home)[0]
+                    row = projects.find(projects.load(home), body['project'])
+                    root = projects.validate_project_root(row['path'], home, stored=True)
+                    entry = body.get('entry')
+                    if not isinstance(entry, str) or Path(entry).is_absolute() or '..' in Path(entry).parts:
+                        raise ValueError('请选择项目里的独立技能入口。')
+                    existing = projects._slot(root / entry, root)
+                    if existing.name != name:
+                        raise ValueError('项目副本与对比的技能名称不一致。')
+                    projects._validate_copy(existing)
+                else:
+                    existing = self.server.home / '.skill-pilot/store' / name
                 if body.get('review_id'):
                     review = self.server.install_reviews[body['review_id']]
-                    incoming = Path(next(s['path'] for s in review['skills'] if s['name'] == body['name']))
+                    incoming = Path(next(s['path'] for s in review['skills'] if s['name'] == name))
                 else:
                     home, registry, agents = operations.load(self.server.home)
                     incoming = Path(next(s['path'] for s in operations.external_skills(home, agents, registry)
-                                         if s['relative'] == body['relative'] and s['name'] == body['name']))
+                                         if s['relative'] == body['relative'] and s['name'] == name))
                 github.safe_skill(incoming)
                 self.reply(200, {'comparison': compare_files(existing, incoming)})
                 return
