@@ -1,6 +1,6 @@
 """Dashboard backend for the authenticated team skill store."""
 import base64
-from .platform_support import copytree, is_junction, rmtree
+from .platform_support import copytree, fcntl, is_junction, rmtree
 import copy
 import fnmatch
 import hashlib
@@ -12,6 +12,7 @@ import shutil
 from datetime import datetime, timezone
 import tempfile
 import threading
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -20,7 +21,7 @@ from http.client import HTTPException
 from pathlib import Path, PurePosixPath
 
 from . import projects
-from . import cleanup, diagnostics, feedback, labels, normalization, operations, profiles, relations, sharing, store, sync, tags, team_hub
+from . import cleanup, diagnostics, feedback, labels, normalization, operations, profiles, relations, sharing, skill_health as health, store, sync, tags, team_hub
 from .scan import SKIP_CONTENT, metadata
 from .sources import github, normalize
 from .store import git_tree, guard
@@ -28,6 +29,10 @@ from .store import git_tree, guard
 MAX_BODY = team_hub.MAX_BODY
 TIMEOUT = 10
 ACTIVITY_TIMEOUT = 3
+HEALTH_SYNC_INTERVAL = 1800
+HEALTH_ON_DEMAND_INTERVAL = 600
+HEALTH_UNSUPPORTED_COOLDOWN = 3600
+HEALTH_UNSUPPORTED = '分享站升级后可查看团队汇总。'
 _FEEDBACK_RECEIPT_LOCK = threading.Lock()
 FORMAT_ERROR = '分享站的技能格式不对，请联系管理员检查。'
 PACKS_UNSUPPORTED = '分享站版本较旧，暂不能整理技能包，请联系管理员更新分享站。'
@@ -106,6 +111,11 @@ def _request(config, path, method='GET', data=None):
              team_hub.MAX_ACTIVITY_BODY if path == '/api/activity' else
              team_hub.MAX_RATING_BODY if path == '/api/ratings' else
              team_hub.MAX_INSTALL_BODY if path == '/api/installs/me' else MAX_BODY)
+    if path == '/api/skill-health/me':
+        limit = health.MAX_SKILL_HEALTH_BODY
+        body = json.dumps(data, ensure_ascii=False, separators=(',', ':')).encode('utf-8')
+        if len(body) > limit:
+            raise ValueError('技能健康上报超过 64 KB。')
     if path == '/api/packs/me':
         limit = team_hub.MAX_PACK_BODY
     if path == '/api/suggestions':
@@ -215,7 +225,8 @@ def _me(config, capabilities=False):
              'suggestions_supported': result.get('suggestions_supported') is True,
              'replaces_supported': result.get('replaces_supported') is True,
              'docs_supported': result.get('docs_supported') is True,
-             'discussions_supported': result.get('discussions_supported') is True} if capabilities else member)
+             'discussions_supported': result.get('discussions_supported') is True,
+             'skill_health_supported': result.get('skill_health_supported') is True} if capabilities else member)
 
 
 def status(home, config=None, strict=True):
@@ -483,7 +494,8 @@ def _catalog(config):
             if has_installs:
                 result[-1]['installs'] = card['installs']
             seen.add(card['key'])
-        catalog = {'cards': sorted(result, key=lambda c: c['listings'][0]['updated_at'], reverse=True)}
+        catalog = {'cards': sorted(result, key=lambda c: c['listings'][0]['updated_at'], reverse=True),
+                   'skill_health_supported': data.get('skill_health_supported') is True}
         if 'suggestions_summary' in data:
             summary = data['suggestions_summary']
             if (not isinstance(summary, dict) or not isinstance(summary.get('incoming_by_skill'), dict) or
@@ -614,6 +626,124 @@ def _local(row, registry):
             origin['member'] == row['member']['id'] and origin['name'] == name):
         return ('installed' if origin['version'] == source['version'] else 'update'), name
     return 'conflict', name
+
+
+def _health_package_version(root):
+    return team_hub.package_version({
+        relative: {**_file_fingerprint(path), 'executable': bool(path.stat().st_mode & 0o111)}
+        for relative, path in _publication_paths(root, [], skill=True)
+    })
+
+
+def _health_records(home, member, data, timestamp, cards):
+    home = Path(home).resolve()
+    path = home / '.skill-pilot/registry.json'
+    if not health.within(path, home):
+        return []
+    try:
+        registry = json.loads(path.read_text(encoding='utf-8'))
+    except FileNotFoundError:
+        return []
+    names = {name for name in registry['skills'] if health.matches(health.NAME, name)}
+    totals = health.scan(home, names, data, timestamp)
+    records = []
+    for card in cards:
+        own = next((r for r in card['listings'] if r['member']['id'] == member['id']), None)
+        row = own or card['listings'][0]
+        state, name = _local(row, registry)
+        if own and row['name'] in names:
+            name = row['name']
+        if name not in names or (not own and not _counted_local(card, row, state, name, registry)):
+            continue
+        skill = registry['skills'][name]
+        if skill.get('withdrawn'):
+            continue
+        drift, version = health.local_drift(home, name, row['source'], _origin(skill), own is not None,
+                                            _health_package_version)
+        records.append({'card_key': card['key'], 'skill_name': row['name'], 'installed_version': version,
+                        'drift': drift, 'buckets': totals.get(health.digest(name), {})})
+    return records
+
+
+def _health_connection(home):
+    home = Path(home).resolve()
+    if not health.within(home / '.skill-pilot/team.json', home):
+        raise ValueError('分享站设置的位置不在主目录内。')
+    return _connection(home)
+
+
+def sync_skill_health(home, config=None, force=False, *, interval=HEALTH_ON_DEMAND_INTERVAL):
+    if not store.write_allowed(home):
+        return {'sent': False, 'reason': 'read_only'}
+    home = Path(home).resolve()
+    config = _health_connection(home) if config is None else config
+    connection = _connection_version(config)
+    # Serialize snapshots across CLI and dashboard processes, independently of installation writes.
+    with store.transaction(home / 'skill-health') as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        data = health.state(home)
+        now = time.time()
+        sync_state = data['sync']
+        for key, value in list(sync_state.items()):
+            if value.get('attempt', 0) < now - 86400:
+                del sync_state[key]
+        entry = sync_state.setdefault(connection, {})
+        if now < entry.get('unsupported_until', 0):
+            return {'sent': False, 'unsupported': True}
+        if not force and 0 <= now - entry.get('attempt', 0) < interval:
+            return {'sent': False, 'reason': 'recent'}
+        entry['attempt'] = now
+        try:
+            info = _me(config, capabilities=True)
+            if not info['skill_health_supported']:
+                raise RequestError(404, HEALTH_UNSUPPORTED)
+            catalog = _catalog(config)
+            timestamp = datetime.now(timezone.utc)
+            records = _health_records(home, info['member'], data, timestamp, catalog['cards'])
+            payload = {'schema_version': 1, 'device_hash': health.digest(data['device_salt'] + connection)[:16],
+                       'generated_at': timestamp.isoformat(), 'records': records}
+            health.validate_report(payload, timestamp)
+            # Persist the anonymous device identity before the first PUT so a retry replaces its snapshot.
+            health.save(home, data)
+            result = _request(config, '/api/skill-health/me', 'PUT', payload)
+        except (ValueError, OSError) as error:
+            if isinstance(error, RequestError) and error.status in {404, 405}:
+                entry['unsupported_until'] = time.time() + HEALTH_UNSUPPORTED_COOLDOWN
+                health.save(home, data)
+                return {'sent': False, 'unsupported': True}
+            health.save(home, data)
+            raise
+        return {'sent': result.get('saved') is True}
+
+
+def skill_health(home, days=7, sort='attention', sync=True, *, force=False):
+    days, sort = health.health_query(days, sort)
+    config = _health_connection(home)
+    outcome = {}
+    if sync and store.write_allowed(home):
+        try:
+            outcome = sync_skill_health(home, config, force=force)
+        except (ValueError, OSError):
+            if force:
+                raise
+    if not outcome.get('unsupported'):
+        try:
+            return _request(config, f'/api/skill-health?days={days}&sort={sort}')
+        except RequestError as error:
+            if error.status not in {404, 405}:
+                raise
+    if force and not store.write_allowed(home):
+        return {'skill_health_supported': False, 'message': HEALTH_UNSUPPORTED}
+    info, catalog = _me(config, capabilities=True), _catalog(config)
+    timestamp = datetime.now(timezone.utc)
+    records = _health_records(home, info['member'], health.state(home), timestamp, catalog['cards'])
+    by_card = {record['card_key']: record for record in records}
+    cards = [card for card in catalog['cards'] if card['key'] in by_card]
+    member = info['member']['id']
+    reports = {health.digest(card['key']): [(member, any(row['member']['id'] == member for row in card['listings']),
+                                            by_card[card['key']])] for card in cards}
+    return {**health.ranking(cards, reports, timestamp, days, sort, {}), 'message': HEALTH_UNSUPPORTED,
+            'skill_health_supported': False}
 
 
 def _plan(card, cards, registry):
@@ -1076,6 +1206,7 @@ def catalog(home):
                'deliverables_supported': 'deliverables' in data, 'replaces_supported': info['replaces_supported'],
                'docs_supported': 'docs' in data or info['docs_supported'],
                'discussions_supported': 'discussion_counts' in data or info['discussions_supported'],
+               'skill_health_supported': info['skill_health_supported'] or data.get('skill_health_supported', False),
                'discussion_counts': data.get('discussion_counts', {}),
                'connection_id': _connection_version(config)[:16]}
     local_names = registry['skills'].keys() | registry.get('external_skills', {}).keys()

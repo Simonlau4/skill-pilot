@@ -11,7 +11,7 @@ from pathlib import Path
 from .scan import scan
 from .store import apply, backups, preview, restore, target_home
 from .environment import tool_environment
-from . import operations, projects
+from . import operations, projects, skill_health
 
 SUGGESTION_STATES = {'pending': '待审核', 'accepted': '已接受', 'rejected': '已拒绝', 'withdrawn': '已撤回'}
 
@@ -27,6 +27,12 @@ def remind_labels():
         print(f'下一步：有 {count} 个技能还没有中文名和说明。请接着运行 `skill-pilot labels --json`，'
               '按其中的规则整理后用 `skill-pilot labels --save <文件> --json` 写回；这只改看板里的显示，不用再问用户。',
               file=sys.stderr)
+
+
+def _health_options(command):
+    command.add_argument('--days', type=int, default=7, help='统计最近几天（1–90，默认 7）')
+    command.add_argument('--sort', choices=skill_health.SORTS, default='attention', help='排行排序方式')
+    command.add_argument('--json', action='store_true', help='输出完整机器可读结果')
 
 
 def main():
@@ -52,7 +58,9 @@ def main():
     activity = hub_commands.add_parser('activity', help='查看成员每日打开看板与近期活跃统计')
     activity.add_argument('--days', type=int, default=30, help='统计最近几天（1–90，默认 30）')
     activity.add_argument('--json', action='store_true', help='输出完整机器可读结果')
-    for command in (serving, member, members, removing, activity):
+    hub_health = hub_commands.add_parser('health', help='查看团队技能健康排行')
+    _health_options(hub_health)
+    for command in (serving, member, members, removing, activity, hub_health):
         command.add_argument('--data', required=True, help='分享站数据文件夹（必须指定）')
     migrate = commands.add_parser("migrate", help="预览整理或在模拟目录确认执行")
     mode = migrate.add_mutually_exclusive_group(required=True)
@@ -117,6 +125,9 @@ def main():
     sharing_team = commands.add_parser('team', help='团队商店：查看、上架、下架、按名称安装')
     team_commands = sharing_team.add_subparsers(dest='team_command', required=True)
     team_list = team_commands.add_parser('list', help='查看团队商店里的技能')
+    team_health = team_commands.add_parser('health', help='查看团队技能健康排行')
+    _health_options(team_health)
+    team_health.add_argument('--no-sync', action='store_true', help='只查看排行，跳过本机上报')
     team_publish = team_commands.add_parser('publish', help='把本机在用的技能上架到分享站')
     team_publish.add_argument('skills', nargs='+', metavar='SKILL')
     team_publish.add_argument('--note', action='append', default=[], metavar='技能=推荐语', help='给同事看的推荐语')
@@ -444,6 +455,10 @@ def main():
             except ValueError:
                 return stamp[:16]
         try:
+            if args.team_command == 'health':
+                result = team.skill_health(home, args.days, args.sort, sync=not args.no_sync)
+                skill_health.print_ranking(result, args.json)
+                return
             if args.team_command == 'list':
                 result = team.catalog(home)
             elif args.team_command == 'suggest':

@@ -27,7 +27,7 @@ from pathlib import Path
 from ..scan import scan
 from ..store import apply, backups, guard, preview, restore, target_home
 from .. import diagnostics, feedback, operations, updates, cleanup, labels, tags, sharing, team, self_update, extra_sources, github_digest, normalization, profiles, projects
-from .. import agents as agent_management, agent_discovery, version as app_version
+from .. import agents as agent_management, agent_discovery, skill_health, version as app_version
 from ..sources import github
 from ..environment import tool_environment
 from . import runtime
@@ -533,6 +533,12 @@ class Dashboard(ThreadingHTTPServer):
             elif outcome.get('unsupported'):
                 self.activity_unsupported_connection = connection
                 self.activity_unsupported_until = finished_mono + self.activity_unsupported_cooldown
+
+        if outcome.get('sent') and not (self.closing or self.reload_pending):
+            try:
+                team.sync_skill_health(self.home, config, interval=team.HEALTH_SYNC_INTERVAL)
+            except (ValueError, OSError):
+                pass
 
     def preview_assignment(self, changes, recheck, review_external=False):
         """Run one read-only assignment check. A newer check replaces an older one."""
@@ -2310,6 +2316,17 @@ class Handler(BaseHTTPRequestHandler):
                 self.reply(200, team.suggestion_detail(self.server.home, query.get('id', [''])[0]))
             except (ValueError, OSError) as error:
                 self.reply(409, {'error': str(error) if isinstance(error, ValueError) else '没能读取改进建议详情，请稍后重试。'})
+        elif path == '/api/team/health':
+            query = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query, keep_blank_values=True)
+            try:
+                days, sort = skill_health.query_params(query)
+            except ValueError as error:
+                self.reply(400, {'error': str(error)})
+                return
+            try:
+                self.reply(200, team.skill_health(self.server.home, days, sort))
+            except (ValueError, OSError) as error:
+                self.reply(409, {'error': str(error) if isinstance(error, ValueError) else '暂时无法读取技能健康排行。'})
         elif path in {'/api/team', '/api/team/catalog', '/api/team/listings/candidates'}:
             try:
                 result = (team.status(self.server.home, strict=False) if path == '/api/team' else
@@ -2573,7 +2590,7 @@ class Handler(BaseHTTPRequestHandler):
                        '/api/updates/check', '/api/updates/explain', '/api/updates/merge', '/api/updates/calibrate',
                        '/api/updates/prepare',
                        '/api/agents/join/preview', '/api/agents/leave/preview', '/api/agents/ignore/preview', '/api/config/preview',
-                       '/api/agents/scan', '/api/team/listings/preview', '/api/team/replace/preview', '/api/team/suggestions/preview', '/api/team/docs/preview', '/api/team/activity', '/api/program/auto-check'}
+                       '/api/agents/scan', '/api/team/listings/preview', '/api/team/replace/preview', '/api/team/suggestions/preview', '/api/team/docs/preview', '/api/team/activity', '/api/team/health/sync', '/api/program/auto-check'}
         write_routes = {'/api/assignment/apply', '/api/dependencies', '/api/install/apply', '/api/absorb', '/api/undo',
                         '/api/updates/apply', '/api/updates/watch', '/api/cleanup/apply', '/api/cleanup/delete/apply', '/api/withdrawn/restore',
                         '/api/agents/join/apply', '/api/agents/leave/apply', '/api/agents/ignore/apply', '/api/config/apply',
@@ -2937,6 +2954,9 @@ class Handler(BaseHTTPRequestHandler):
         home = self.server.home
         if path == '/api/team/activity':
             return {'queued': self.server.ping_team_activity()}
+        if path == '/api/team/health/sync':
+            days, sort = skill_health.health_query(body.get('days', 7), body.get('sort', 'attention'))
+            return team.skill_health(home, days, sort, force=True)
         if path == '/api/team/listings/update':
             return self.server.queue_team_updates()
         if path == '/api/team/github/retry':
