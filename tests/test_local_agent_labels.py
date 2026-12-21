@@ -51,8 +51,15 @@ class LocalAgentLabelsTests(unittest.TestCase):
     def install(self, command):
         path = self.home / '.local/bin' / command
         path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(FAKE.replace('{python}', sys.executable))
-        path.chmod(path.stat().st_mode | stat.S_IEXEC)
+        source = FAKE.replace('{python}', sys.executable)
+        if os.name == 'nt':
+            script = path.with_suffix('.py')
+            script.write_text(source, encoding='utf-8')
+            path = path.with_suffix('.cmd')
+            path.write_text(f'@"{sys.executable}" "%~dp0{script.name}" %*\n', encoding='utf-8')
+        else:
+            path.write_text(source, encoding='utf-8')
+            path.chmod(path.stat().st_mode | stat.S_IEXEC)
         return path
 
     def calls(self):
