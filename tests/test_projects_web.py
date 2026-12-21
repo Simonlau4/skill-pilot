@@ -84,3 +84,32 @@ class ProjectsWebTests(unittest.TestCase):
         self.call('/api/projects/copy/apply', {**apply, 'revision': fresh['revision']})
         self.assertTrue(own.is_symlink())
         self.assertIn('changed', (self.target / 'SKILL.md').read_text(encoding='utf-8'))
+
+    def test_job_queue_accepts_project_assignment_and_withdraw_global(self):
+        project = self.add()
+        changes = [{'skill': 'example', 'project': project['id'], 'enabled': True, 'withdraw_global': True}]
+        plan = self.call('/api/assignment/preview', {'changes': changes, 'recheck': True, 'review_external': True})
+        queued = self.call('/api/jobs', {
+            'kind': 'assignment',
+            'confirmed': True,
+            'changes': changes,
+            'seen': {
+                'changes': plan.get('changes', []),
+                'release_warnings': plan.get('release_warnings', []),
+                'dependency_warnings': plan.get('dependency_warnings', []),
+                'path_warnings': plan.get('path_warnings', []),
+            },
+        })
+        job_id = queued['job']['id']
+        for _ in range(100):
+            jobs = self.call('/api/jobs')['items']
+            job = next(item for item in jobs if item['id'] == job_id)
+            if job['status'] in {'done', 'failed', 'attention'}:
+                break
+            threading.Event().wait(0.02)
+        self.assertEqual(job['status'], 'done', job)
+        self.assertTrue(self.entry.is_symlink())
+        table = self.call('/api/table')
+        row = next(s for s in table['skills'] if s['name'] == 'example')
+        self.assertEqual(row['assigned_projects'], [project['id']])
+        self.assertEqual(row['assigned_agents'], [])

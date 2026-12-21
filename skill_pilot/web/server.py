@@ -189,8 +189,12 @@ def job_parameters(body):
     def names(value, empty=False):
         return isinstance(value, list) and (empty or bool(value)) and all(text(n) for n in value)
     def changes(value):
-        return isinstance(value, list) and all(isinstance(c, dict) and text(c.get('skill')) and
-            text(c.get('agent')) and type(c.get('enabled')) is bool for c in value)
+        return isinstance(value, list) and all(
+            isinstance(c, dict) and text(c.get('skill')) and type(c.get('enabled')) is bool and
+            (text(c.get('agent')) != text(c.get('project'))) and
+            ('withdraw_global' not in c or (text(c.get('project')) and type(c.get('withdraw_global')) is bool and
+                                            (c.get('enabled') is True or c.get('withdraw_global') is False)))
+            for c in value)
     if kind == 'team_install':
         if not text(body.get('key')):
             raise JobInputError('请选择要装上的团队技能。')
@@ -203,12 +207,16 @@ def job_parameters(body):
         return result
     if kind == 'assignment':
         value = body.get('changes')
-        if not changes(value) or not value or len({(c['skill'], c['agent']) for c in value}) != len(value):
-            raise JobInputError('分配改动需逐项填写技能、Agent 和是否启用，同一处只能选择一次。')
+        if not changes(value) or not value or len({
+                (c['skill'], 'project' if text(c.get('project')) else 'agent', c.get('project') or c.get('agent'))
+                for c in value}) != len(value):
+            raise JobInputError('分配改动需逐项填写技能、目标位置和是否启用，同一处只能选择一次。')
         result['changes'] = sorted([
-            {**{k: c[k] for k in ('skill', 'agent', 'enabled')},
+            {**{'skill': c['skill'], 'enabled': c['enabled']},
+             **({'project': c['project']} if text(c.get('project')) else {'agent': c['agent']}),
+             **({'withdraw_global': True} if c.get('withdraw_global') is True else {}),
              **({'local_duplicate': True} if c.get('local_duplicate') is True else {})} for c in value],
-                                   key=lambda c: (c['skill'], c['agent']))
+                                   key=lambda c: (c['skill'], c.get('agent', ''), c.get('project', '')))
     else:
         if not names(body.get('skills')):
             raise JobInputError('请选择要处理的技能，名称需放在列表中。')
@@ -225,6 +233,10 @@ def job_parameters(body):
         if not names(body.get('agents'), empty=True):
             raise JobInputError('请把所选 Agent 放在列表中。')
         result['agents'] = sorted(set(body['agents']))
+        if body.get('project') is not None:
+            if not text(body.get('project')):
+                raise JobInputError('请选择有效的目标项目。')
+            result['project'] = body['project']
     if kind == 'update':
         for field in ('choices', 'merge_ids', 'reviewed'):
             value = body.get(field, {})
@@ -705,7 +717,7 @@ class Dashboard(ThreadingHTTPServer):
                     self.jobs_version += 1
                 return {'job': self.public_job(existing), 'duplicate': True, 'version': self.jobs_version}
             skills = parameters.get('skills', sorted({c['skill'] for c in parameters.get('changes', [])}))
-            agents = parameters.get('agents', sorted({c['agent'] for c in parameters.get('changes', [])}))
+            agents = parameters.get('agents', sorted({c['agent'] for c in parameters.get('changes', []) if c.get('agent')}))
             titles = self.skill_titles()
             action = {'assignment': '调整分配', 'install': '安装', 'update': '更新', 'cleanup_withdraw': '撤下',
                       'cleanup_delete': '删除', 'restore': '恢复', 'team_install': '安装团队技能', 'github_install': '安装',
@@ -1384,7 +1396,7 @@ class Dashboard(ThreadingHTTPServer):
             _, _, agents = operations.load(self.home)
             if not set(parameters['agents']) <= set(agents):
                 raise ValueError('所选 Agent 已不再接入，没有安装，请重新选择。')
-            result = operations.install(review, names, parameters['agents'], home=self.home)
+            result = operations.install(review, names, parameters['agents'], home=self.home, project=parameters.get('project'))
             if result.get('conflicts'):
                 return {'status': 'attention', 'attention': 'conflict', 'review_id': parameters['review_id'],
                         'conflicts': [{'skill': c['name'], 'agent': None,
