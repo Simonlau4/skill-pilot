@@ -6874,13 +6874,26 @@ function storeHealthViewHtml() {
   </section>`;
 }
 
-function renderTeamKeepingHealthFocus(focusSelector) {
+function healthFocusSelector(element) {
+  if (!element?.dataset) return '';
+  if (element.dataset.healthDays) return `[data-health-days="${CSS.escape(element.dataset.healthDays)}"]`;
+  if (element.dataset.healthSort) return `[data-health-sort="${CSS.escape(element.dataset.healthSort)}"]`;
+  if ('healthSync' in element.dataset) return '[data-health-sync]';
+  if ('healthRetry' in element.dataset) return '[data-health-retry]';
+  if (element.dataset.healthOpen) return `[data-health-open="${CSS.escape(element.dataset.healthOpen)}"]`;
+  if (element.id === 'shelf-health') return '#shelf-health';
+  return '';
+}
+
+function renderTeamKeepingHealthFocus(fallbackSelector) {
   const shelves = typeof $ === 'function' ? $('store-shelves') : null;
   const active = typeof document !== 'undefined' ? document.activeElement : null;
-  const keepFocus = Boolean(focusSelector && shelves && active && shelves.contains(active));
+  const inShelves = Boolean(shelves && active && shelves.contains(active));
+  const targetSelector = inShelves ? (healthFocusSelector(active) || fallbackSelector) : '';
   renderTeam();
-  if (keepFocus) {
-    shelves.querySelector(focusSelector)?.focus({preventScroll: true});
+  if (targetSelector) {
+    const next = shelves.querySelector(targetSelector);
+    if (next && !next.disabled) next.focus({preventScroll: true});
   }
 }
 

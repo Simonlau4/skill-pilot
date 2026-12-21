@@ -71,6 +71,9 @@ class SkillHealthStaticTests(unittest.TestCase):
         css = (STATIC / 'app.css').read_text(encoding='utf-8')
         for marker in (
             '.health-view',
+            'grid-template-columns: minmax(0, 1fr);',
+            '.health-view > * { min-width: 0; }',
+            '.health-controls .segmented { max-width: 100%; min-width: 0; overflow-x: auto; }',
             '.health-table',
             'font-variant-numeric: tabular-nums',
             '@container team-main (inline-size < 760px)',
@@ -308,18 +311,36 @@ assert(staleFailHtml.includes('role="alert"') && staleFailHtml.includes('分享�
             const_block(source, 'const STORE_HEALTH_SORTS ='),
             'let storeHealthSequence = 0;',
             extract_function(source, 'function resetStoreHealth('),
+            extract_function(source, 'function healthFocusSelector('),
             extract_function(source, 'function renderTeamKeepingHealthFocus('),
             block(source, 'async function loadStoreHealth('),
         ]
         script = '\n'.join(parts) + r'''
 const assert = require('assert');
+const CSS = {escape: value => String(value)};
 const calls = [], toasts = [], focused = [];
 let renders = 0, readOnly = false;
 const teamReadOnly = () => readOnly;
 const renderTeam = () => { renders++; };
 const toast = item => { toasts.push(item); };
-const outsideEl = {id: 'store-search'};
-const insideBtn = selector => ({selector, focus() { focused.push(selector); document.activeElement = this; }});
+const outsideEl = {id: 'store-search', dataset: {}};
+const makeDataset = selector => {
+  const days = selector.match(/data-health-days="([^"]+)"/);
+  if (days) return {healthDays: days[1]};
+  const sort = selector.match(/data-health-sort="([^"]+)"/);
+  if (sort) return {healthSort: sort[1]};
+  if (selector === '[data-health-sync]') return {healthSync: ''};
+  if (selector === '[data-health-retry]') return {healthRetry: ''};
+  const open = selector.match(/data-health-open="([^"]+)"/);
+  if (open) return {healthOpen: open[1]};
+  return {};
+};
+const insideBtn = selector => ({
+  selector,
+  dataset: makeDataset(selector),
+  disabled: false,
+  focus() { focused.push(selector); document.activeElement = this; },
+});
 const shelves = {
   contains(el) { return Boolean(el && el !== outsideEl); },
   querySelector(selector) { return insideBtn(selector); },
@@ -377,6 +398,21 @@ const api = (url, body) => mockApi(url, body);
   await slowReq;
   assert.deepEqual(focused, ['[data-health-sort="rework"]'], '用户移走焦点后，finally 重绘不应抢回焦点');
   assert.equal(document.activeElement, outsideEl);
+
+  // R2 回归 1：请求期间用户在排行容器内 Tab 移到另一控件，响应后保留在用户当前所在控件，绝不抢回旧按钮
+  focused.length = 0;
+  document.activeElement = insideBtn('[data-health-sort="errors"]');
+  let resolveTab;
+  mockApi = () => new Promise(resolve => { resolveTab = resolve; });
+  state.storeHealthSort = 'errors';
+  const tabReq = loadStoreHealth({focusSelector: '[data-health-sort="errors"]'});
+  assert.deepEqual(focused, ['[data-health-sort="errors"]']);
+  document.activeElement = insideBtn('[data-health-sort="drift"]');
+  resolveTab({window_days: 30, summary: {tracked_cards: 1, total_invocations: 6}, items: []});
+  await tabReq;
+  assert.deepEqual(focused, ['[data-health-sort="errors"]', '[data-health-sort="drift"]'],
+    '容器内 Tab 移到私改人数后，finally 重绘应保留在私改人数上');
+  assert.equal(document.activeElement.selector, '[data-health-sort="drift"]');
 
   // R1 回归 1：切换/断开分享站调用 resetStoreHealth() 后，缓存清空且在途旧响应失效
   let resolveStale;

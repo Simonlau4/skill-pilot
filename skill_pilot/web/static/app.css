@@ -3508,7 +3508,9 @@ p.store-queue-state { margin: var(--sp-2) 0 0; }
 .project-tag .ico { width: 13px; height: 13px; }
 
 /* ---------- 团队页 · 健康排行 ---------- */
-.health-view { display: grid; gap: var(--sp-3); }
+.health-view { display: grid; grid-template-columns: minmax(0, 1fr); gap: var(--sp-3); min-width: 0; }
+.health-view > * { min-width: 0; }
+.health-view .banner-row { flex-wrap: wrap; }
 .health-head {
   display: flex;
   align-items: center;
@@ -3544,8 +3546,9 @@ p.store-queue-state { margin: var(--sp-2) 0 0; }
   justify-content: space-between;
   gap: var(--sp-2);
   flex-wrap: wrap;
+  min-width: 0;
 }
-.health-controls .segmented { max-width: 100%; overflow-x: auto; }
+.health-controls .segmented { max-width: 100%; min-width: 0; overflow-x: auto; }
 .health-table-wrap { overflow-x: auto; }
 .health-table { font-variant-numeric: tabular-nums; }
 .health-table tbody tr { cursor: pointer; }
