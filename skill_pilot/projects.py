@@ -91,7 +91,7 @@ def validate_project_root(raw, home, *, stored=False):
 
 
 def load(home):
-    path = home / FILE
+    path = Path(home).resolve() / FILE
     if path.is_symlink() or is_junction(path) or path.resolve() != path:
         raise ValueError('项目登记文件的位置不安全。')
     try:
