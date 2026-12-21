@@ -139,6 +139,16 @@ class _Sanitizer:
             except (ValueError, UnicodeError):
                 pass
         hidden.update(hosts)
+        projects = read_json(private / 'projects.json').get('projects', [])
+        for row in projects if isinstance(projects, list) else []:
+            if not isinstance(row, dict):
+                continue
+            for field in ('name', 'path'):
+                value = row.get(field)
+                if isinstance(value, str) and value:
+                    hidden.add(value)
+                    if field == 'path' and value.startswith('~/'):
+                        hidden.add(str(Path(home) / value[2:]))
         registry = read_json(private / 'registry.json')
         for field in ('skills', 'external_skills'):
             skills = registry.get(field, {})

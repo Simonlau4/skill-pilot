@@ -30,6 +30,10 @@ INSTRUCTIONS = [
 
 
 def export_config(home=None, agent=None, *, translated_description=False):
+    return _export_config(home, agent, translated_description=translated_description)
+
+
+def _export_config(home=None, agent=None, *, translated_description=False, additional=()):
     home, registry, agents = operations.load(home)
     if agent is not None and agent not in agents:
         raise ValueError('请选择已经接入的 agent。')
@@ -38,7 +42,7 @@ def export_config(home=None, agent=None, *, translated_description=False):
     display = {name: {'title': label['title'], 'summary': label['summary'], 'group': group['name'],
                       'description': label.get('description', '')}
                for group in labels.read(home) for name, label in group['skills'].items()}
-    selected = {n for n, s in skills.items() if set(s['assigned_agents']) & set(selected_agents)}
+    selected = {n for n, s in skills.items() if set(s['assigned_agents']) & set(selected_agents)} | set(additional)
     pending = list(selected)
     while pending:
         for dependency in skills.get(pending.pop(), {}).get('requires', []):

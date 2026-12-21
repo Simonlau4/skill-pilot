@@ -11,7 +11,7 @@ from pathlib import Path
 from .scan import scan
 from .store import apply, backups, preview, restore, target_home
 from .environment import tool_environment
-from . import operations
+from . import operations, projects
 
 SUGGESTION_STATES = {'pending': '待审核', 'accepted': '已接受', 'rejected': '已拒绝', 'withdrawn': '已撤回'}
 
@@ -224,15 +224,27 @@ def main():
     updating.add_argument('--merge-id', action='append', default=[], help='已核对合并的 技能=编号')
     updating.add_argument('--confirm-lark-cli', action='store_true', help='单独确认同时升级飞书工具')
     updating.add_argument('--json', action='store_true')
+    project_commands = commands.add_parser('project', help='管理项目文件夹').add_subparsers(dest='project_command', required=True)
+    for action in ('list', 'add', 'remove'):
+        command = project_commands.add_parser(action)
+        command.add_argument('--json', action='store_true')
+        if action != 'list':
+            command.add_argument('location', help='项目文件夹的位置' if action == 'add' else '项目编号或名称')
+            command.add_argument('--yes', action='store_true')
+        if action == 'add':
+            command.add_argument('--name', help='项目显示名称')
     for name in ('status', 'list', 'assign', 'unassign', 'absorb', 'install', 'log', 'undo'):
         command = commands.add_parser(name)
         command.add_argument('--json', action='store_true')
         if name in {'list', 'assign', 'unassign'}:
-            command.add_argument('--agent', required=True)
+            command.add_argument('--agent')
+        if name in {'list', 'assign', 'unassign', 'install'}:
+            command.add_argument('--project', help='已登记的项目编号或名称')
         if name in {'assign', 'unassign'}:
             command.add_argument('skill')
             command.add_argument('--yes', action='store_true')
         if name == 'assign':
+            command.add_argument('--withdraw-global', action='store_true', help='启用到项目时同时撤下全局分配')
             command.add_argument('--confirm-external', action='store_true', help='确认解除 Codex 中此技能的停用设置并启用')
         if name == 'absorb':
             command.add_argument('--all', action='store_true')
@@ -252,6 +264,10 @@ def main():
     release.add_argument('--yes', action='store_true')
     release.add_argument('--json', action='store_true')
     args = parser.parse_args()
+    if args.command in {'list', 'assign', 'unassign'} and not (args.agent or args.project):
+        parser.error('请指定 --agent 或 --project。')
+    if args.command == 'assign' and args.withdraw_global and not args.project:
+        parser.error('同时撤下全局分配时，请指定 --project。')
     installing = args.command in {'install', 'absorb', 'import-config'} or getattr(args, 'team_command', '') == 'install'
     if installing and getattr(args, 'yes', False):
         atexit.register(remind_labels)
@@ -785,6 +801,34 @@ def main():
             if review and not keep_review:
                 rmtree(review['temporary'], ignore_errors=True)
         return
+    if args.command == 'project':
+        try:
+            action = args.project_command
+            if action == 'list':
+                result = {'projects': operations.table()['projects']}
+            else:
+                options = ({'path': args.location, 'name': args.name} if action == 'add' else
+                           {'project': args.location})
+                result = projects.manage(action, target_home(), confirmed=args.yes, **options)
+            if args.json:
+                print(json.dumps(result, ensure_ascii=False, indent=2))
+            elif action == 'list':
+                for row in result['projects']:
+                    status = '，未找到文件夹' if row['missing'] else ''
+                    copies = sum(e['state'] != 'managed' for e in row['copies'])
+                    print(f'{row["name"]}（{row["id"]}） {row["path"]}，{row["count"]} 个技能，'
+                          f'约 {row["description_tokens"]} Token，{copies} 个独立副本{status}')
+            else:
+                print(f'{result["message"]}「{result["project"]["name"]}」')
+                for warning in result['warnings']:
+                    print(warning)
+                if result.get('needs_confirmation'):
+                    print('请核对后加 --yes 执行。')
+            if result.get('needs_confirmation'):
+                raise SystemExit(2)
+        except (ValueError, OSError, KeyError, TypeError) as error:
+            fail(error)
+        return
     if args.command in {'status', 'list', 'assign', 'unassign', 'absorb', 'install', 'log', 'undo', 'release'}:
         try:
             if args.command == 'release':
@@ -793,11 +837,20 @@ def main():
             elif args.command in {'status', 'list'}:
                 data = operations.table()
                 if args.command == 'list':
-                    if args.agent not in {a['id'] for a in data['agents']}:
-                        raise ValueError('这个 agent 还没有接入。')
-                    data = {'agent': args.agent, 'skills': [s for s in data['skills'] if args.agent in s['assigned_agents']]}
+                    if args.agent and args.agent not in {a['id'] for a in data['agents']}:
+                        raise ValueError('这个 Agent 还没有接入。')
+                    project = projects.find(data['projects'], args.project) if args.project else None
+                    data = {'agent': args.agent, 'skills': [s for s in data['skills']
+                            if (not args.agent or args.agent in s['assigned_agents']) and
+                            (not project or project['id'] in s['assigned_projects'])]}
+                    if project:
+                        data['project'] = project
             elif args.command in {'assign', 'unassign'}:
-                changes = [{'skill': args.skill, 'agent': args.agent, 'enabled': args.command == 'assign'}]
+                enabled = args.command == 'assign'
+                changes = [{'skill': args.skill, 'agent': args.agent, 'enabled': enabled}] if args.agent else []
+                if args.project:
+                    changes.append({'skill': args.skill, 'project': args.project, 'enabled': enabled,
+                                    'withdraw_global': enabled and args.withdraw_global})
                 confirm_external = getattr(args, 'confirm_external', False)
                 data = operations.apply_assign(changes, confirmed=args.yes or confirm_external,
                                                confirm_external=confirm_external,
@@ -824,13 +877,14 @@ def main():
                     if not review['skills']:
                         raise ValueError('这个位置没有找到技能。')
                     names = args.skill or [s['name'] for s in review['skills']]
-                    data = operations.install(review, names, args.agent, confirmed=args.yes)
+                    data = operations.install(review, names, args.agent, confirmed=args.yes, project=args.project)
                     if review.get('notes'):
                         data['reasons'] = review['notes'] + data.get('reasons', [])
                     if data.get('conflicts'):
                         from .web.server import compare_files
                         for conflict in data['conflicts']:
-                            conflict['comparison'] = compare_files(Path(conflict['existing']), Path(conflict['incoming']))
+                            if 'existing' in conflict:
+                                conflict['comparison'] = compare_files(Path(conflict['existing']), Path(conflict['incoming']))
                 finally:
                     if 'temporary' in review:
                         rmtree(review['temporary'])
@@ -868,7 +922,7 @@ def main():
                     flag = '--confirm-external' if releases else '--yes'
                     print(f'请核对上述影响，加 {flag} 执行。')
                 for conflict in data.get('conflicts', []):
-                    print(conflict['name'] + '：' + conflict['message'])
+                    print(conflict.get('name', conflict.get('skill', '')) + '：' + conflict['message'])
                     if conflict.get('comparison'):
                         print(conflict['comparison'])
                     for option in conflict.get('options', []):

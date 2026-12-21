@@ -26,7 +26,7 @@ from pathlib import Path
 
 from ..scan import scan
 from ..store import apply, backups, guard, preview, restore, target_home
-from .. import diagnostics, feedback, operations, updates, cleanup, labels, tags, sharing, team, self_update, extra_sources, github_digest, normalization, profiles
+from .. import diagnostics, feedback, operations, updates, cleanup, labels, tags, sharing, team, self_update, extra_sources, github_digest, normalization, profiles, projects
 from .. import agents as agent_management, agent_discovery, version as app_version
 from ..sources import github
 from ..environment import tool_environment
@@ -2315,12 +2315,14 @@ class Handler(BaseHTTPRequestHandler):
                 review = (self.server.update_reviews.get(review_id) if review_id
                           else next(reversed(self.server.update_reviews.values()), None))
                 self.reply(200, updates.public(review) if review else None)
-        elif path in ('/api/table', '/api/log', '/api/agents', '/api/cleanup', '/api/plugins'):
+        elif path in ('/api/table', '/api/log', '/api/agents', '/api/cleanup', '/api/plugins', '/api/projects'):
             try:
-                result = (operations.table(self.server.home) if path == '/api/table' else
+                result = (operations.table(self.server.home) if path in {'/api/table', '/api/projects'} else
                           self.server.agents_view() if path == '/api/agents' else
                           operations.plugins(self.server.home) if path == '/api/plugins' else
                           cleanup.list_withdrawn(self.server.home) if path == '/api/cleanup' else operations.history(self.server.home))
+                if path == '/api/projects':
+                    result = {k: result[k] for k in ('projects', 'write_allowed', 'revision')}
                 self.reply(200, result)
             except (ValueError, OSError, KeyError) as error:
                 self.reply(409, {'error': str(error)})
@@ -2564,6 +2566,9 @@ class Handler(BaseHTTPRequestHandler):
                         '/api/team/docs/save', '/api/team/docs/remove',
                         '/api/team/discussions/post', '/api/team/discussions/delete'}
         job_routes = {'/api/jobs', '/api/jobs/retry', '/api/jobs/clear'}
+        project_actions = {'add', 'remove', 'move', 'copy'}
+        read_routes.update(f'/api/projects/{action}/preview' for action in project_actions)
+        write_routes.update(f'/api/projects/{action}/apply' for action in project_actions)
         write_routes |= job_routes
         read_routes.add('/api/external/preview')
         write_routes.add('/api/external/release')
@@ -2705,6 +2710,31 @@ class Handler(BaseHTTPRequestHandler):
                     result = action(review, body['name'])
                 self.reply(200, result)
                 return
+            if path.startswith('/api/projects/'):
+                _, _, _, action, phase = path.split('/')
+                confirmed = phase == 'apply'
+                expected = body.get('revision')
+                if confirmed and (body.get('confirmed') is not True or not isinstance(expected, str) or not expected):
+                    self.reply(400, {'error': '请先核对并确认这次项目操作。'})
+                    return
+                if confirmed and not preview_allowed(self.server.home):
+                    self.reply(403, {'error': '当前处于只读模式，文件没有改动。'})
+                    return
+                def project_action():
+                    if action == 'copy':
+                        return projects.resolve_copy(self.server.home, body.get('project'), body.get('entry'),
+                                                     choice=body.get('choice', 'keep'), confirmed=confirmed, expected=expected)
+                    return projects.manage(action, self.server.home, project=body.get('project'),
+                                           path=body.get('path'), name=body.get('name'),
+                                           confirmed=confirmed, expected=expected)
+                if confirmed:
+                    with self.server.local_write():
+                        result = project_action()
+                        self.server.invalidate_agents()
+                else:
+                    result = project_action()
+                self.reply(200, result)
+                return
             if path == '/api/assignment/preview':
                 self.reply(200, self.server.preview_assignment(body['changes'], body.get('recheck') is True,
                                                                    body.get('review_external') is True))
@@ -2799,7 +2829,8 @@ class Handler(BaseHTTPRequestHandler):
                     result = operations.decide_dependencies(body['decisions'], body['revision'], self.server.home)
                 elif path == '/api/install/apply':
                     result = operations.install(self.server.install_reviews[body['review_id']], body['skills'],
-                                                body.get('agents'), body['revision'], self.server.home)
+                                                body.get('agents'), body['revision'], self.server.home,
+                                                project=body.get('project'))
                 elif path == '/api/absorb':
                     result = operations.absorb(body.get('all', True), body.get('selected'), body['revision'], self.server.home,
                                                body.get('choices'))

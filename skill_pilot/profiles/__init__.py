@@ -73,7 +73,7 @@ def all_profiles(home=None, applications=None):
         if profile['id'] in {p['id'] for p in profiles}:
             raise ValueError('agent 编号重复，请核对档案。')
         # Older custom profiles may contain fields that have since been retired.
-        profiles.append({k: v for k, v in profile.items() if k in PROFILES[0]})
+        profiles.append({**{k: v for k, v in profile.items() if k in PROFILES[0]}, 'project_link_root': None})
     return profiles
 
 
@@ -94,7 +94,7 @@ def managed(home, agent_ids=None):
 
 def custom(identifier, name, root):
     return validate({'id': identifier, 'name': name.strip(), 'detect': {'config_dirs': [str(Path(root).parent)], 'apps': [], 'cli': None},
-                     'skill_roots': [root], 'link_root': root, 'nested': False, 'readonly_roots': [],
+                     'skill_roots': [root], 'link_root': root, 'project_link_root': None, 'nested': False, 'readonly_roots': [],
                      'activation': 'new_session', 'activation_note': '需新开对话生效', 'manual_only': [],
                      'disable': None, 'disable_note': '没有独立停用设置',
                      'visibility_note': '按技能目录直属条目盘点。'})
@@ -232,3 +232,8 @@ def new_session_agents(agent_ids, home=None, catalog=None):
                 'activation_note': activation_note(profile),
             })
     return result
+
+
+def project_link_roots(home):
+    builtins = {p['id']: p.get('project_link_root') for p in PROFILES + ADDITIONAL_PROFILES}
+    return {'.agents/skills'} | {builtins[p['id']] for p in managed(home) if builtins.get(p['id'])}

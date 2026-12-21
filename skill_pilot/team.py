@@ -19,6 +19,7 @@ from contextlib import nullcontext
 from http.client import HTTPException
 from pathlib import Path, PurePosixPath
 
+from . import projects
 from . import cleanup, diagnostics, feedback, labels, normalization, operations, profiles, relations, sharing, store, sync, tags, team_hub
 from .scan import SKIP_CONTENT, metadata
 from .sources import github, normalize
@@ -722,6 +723,7 @@ def inspect_replaced_local(home, names, *, registry=None, agents=None, visibilit
         titles = {n: l['title'] for g in labels.read(home) for n, l in g['skills'].items()}
     write_ok = store.write_allowed(home)
     skills = registry['skills']
+    project_map = projects.assigned_map(home)
     external = registry.get('external_skills', {})
     items = []
     for old_name in names:
@@ -730,12 +732,13 @@ def inspect_replaced_local(home, names, *, registry=None, agents=None, visibilit
             skill = skills[old_name]
             assigned = [a for a in skill.get('assigned_agents', []) if a in agents]
             withdrawn = bool(skill.get('withdrawn'))
+            in_use = projects.in_use(old_name, skill, project_map)
             title = titles.get(old_name, old_name)
             dependents = [
                 {'name': other, 'title': titles.get(other, other),
                  'agents': [a for a in row.get('assigned_agents', []) if a in agents]}
                 for other, row in sorted(skills.items())
-                if other != old_name and row.get('assigned_agents') and old_name in row.get('requires', [])
+                if other != old_name and projects.in_use(other, row, project_map) and old_name in row.get('requires', [])
             ]
             dep_text = '、'.join(d['title'] for d in dependents)
             if not write_ok:
@@ -747,7 +750,7 @@ def inspect_replaced_local(home, names, *, registry=None, agents=None, visibilit
                 can_delete = False
                 delete_reason = f'「{dep_text}」正在使用且依赖「{title}」，不能删除。'
             else:
-                if withdrawn or not assigned:
+                if withdrawn or not in_use:
                     can_withdraw, withdraw_reason = False, '当前未启用给任何 Agent，无需撤下。'
                 else:
                     can_withdraw, withdraw_reason = True, ''
@@ -766,13 +769,14 @@ def inspect_replaced_local(home, names, *, registry=None, agents=None, visibilit
                     irreplaceable = True
                 if irreplaceable_cache is not None:
                     irreplaceable_cache[old_name] = irreplaceable
-            status = 'active' if (assigned and not withdrawn) else ('withdrawn' if withdrawn else 'idle')
+            status = 'active' if (in_use and not withdrawn) else ('withdrawn' if withdrawn else 'idle')
             blocked_reason = ('当前处于只读模式，不能撤下或删除技能。' if not write_ok else
                               f'「{dep_text}」正在使用且依赖「{title}」，为避免影响正常使用，已拦下撤下和删除。'
                               if dependents else '')
             items.append({
                 'name': old_name, 'title': title, 'status': status,
                 'agents': assigned, 'agent_names': [agent_names.get(a, a) for a in assigned],
+                **({'projects': project_map[old_name]} if old_name in project_map else {}),
                 'visible_agents': visible_agents, 'dependents': dependents,
                 'can_withdraw': can_withdraw, 'withdraw_reason': withdraw_reason,
                 'can_delete': can_delete, 'delete_reason': delete_reason,
@@ -839,13 +843,14 @@ def _check_replace_live(home, registry, acting, *, allowed=None, required_presen
             raise ValueError('新版技能尚未独立保存在本机技能库中，已停止清理旧版以免误删唯一副本。')
     if titles is None:
         titles = {n: l['title'] for g in labels.read(home) for n, l in g['skills'].items()}
+    project_map = projects.assigned_map(home)
     for name in sorted(acting):
         if name not in skills:
             raise ValueError(f'「{name}」已不在本机技能库中，请刷新后再试。')
         active_deps = [
             titles.get(other, other)
             for other, row in sorted(skills.items())
-            if other not in acting and row.get('assigned_agents') and name in row.get('requires', [])
+            if other not in acting and projects.in_use(other, row, project_map) and name in row.get('requires', [])
         ]
         if active_deps:
             raise ValueError(
@@ -2157,7 +2162,10 @@ def _files(root):
 def _candidates(home, registry, member, cards):
     shared = _owned(cards, member['id'])
     result = {}
-    for row in sharing.export_config(home, translated_description=True)['skills']:
+    project_map = projects.assigned_map(home)
+    config = (sharing._export_config(home, translated_description=True, additional=project_map) if project_map else
+              sharing.export_config(home, translated_description=True))
+    for row in config['skills']:
         name = row['name']
         skill = registry['skills'][name]
         origin = _origin(skill)
@@ -2217,8 +2225,9 @@ def listing_candidates(home):
         row['missing_requires'] = sorted(r['requires'] for r in detected.get(name, [])
                                          if r['requires'] not in shared.get(name, {}).get('requires', []))
     packs = [p for p in data.get('packs', []) if p['member']['id'] == member['id']]
+    project_map = projects.assigned_map(home)
     return {'skills': [{k: v for k, v in row.items() if not k.startswith('_')} for name, row in rows.items()
-                       if registry['skills'][name]['assigned_agents']], 'packs': packs,
+                       if projects.in_use(name, registry['skills'][name], project_map)], 'packs': packs,
             'pack_suggestions': relations.suggest_packs(home, registry, shared, packs) if 'packs' in data else [],
             'packs_supported': 'packs' in data, 'replaces_supported': info['replaces_supported']}
 
@@ -2232,9 +2241,10 @@ def listings_preview(home, skills, rejected=None, packs=None):
     data = _catalog(config)
     cards = data['cards']
     candidates = _candidates(home, registry, member, cards)
+    project_map = projects.assigned_map(home)
     if (not isinstance(skills, list) or not skills or
             any(not isinstance(s, dict) or not isinstance(s.get('name'), str) or s['name'] not in candidates or
-                not registry['skills'][s['name']]['assigned_agents'] for s in skills) or
+                not projects.in_use(s['name'], registry['skills'][s['name']], project_map) for s in skills) or
             len({s['name'] for s in skills}) != len(skills)):
         raise ValueError('请从本机在用的技能里选择要上架的技能。')
     notes = {s['name']: team_hub.short_text(s.get('note', ''), '推荐语') for s in skills}

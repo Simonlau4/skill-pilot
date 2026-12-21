@@ -42,10 +42,12 @@ def entries(home, names, *, digest=True, scanned_roots=None):
 
 
 def preview(name, home=None):
-    from . import operations
+    from . import operations, projects
     home, registry, agents = operations.load(home)
     if not isinstance(name, str) or name not in registry['skills'] or name == 'skill-pilot':
         raise ValueError('请选择仍由 Skill Pilot 托管的普通技能。')
+    if projects.has_link(home, name):
+        raise ValueError('仍有项目入口使用库内副本，请先从项目撤下，再退出托管。')
     copies = entries(home, [name])[name]
     if not copies or any(not s['valid'] for s in copies):
         raise ValueError('还没有完整可用的外部副本，请先由原应用接管入口，再退出托管。')
