@@ -124,6 +124,24 @@ class LocalHealthTests(unittest.TestCase):
         self.assertEqual(self.totals()['invocations'], 0)
         self.assertFalse(self.state['files'])
 
+    def test_registry_change_keeps_archived_counts_and_rescans_live_logs(self):
+        weekly = codex('function_call', name='read_file', arguments={'path': '/weekly/SKILL.md'})
+        other = codex('function_call', name='read_file', arguments={'path': '/other/SKILL.md'})
+        archived = write_log(self.home, self.log, [weekly])
+        write_log(self.home, '.codex/sessions/live.jsonl', [weekly, other])
+
+        def scan(*names):
+            totals = health.scan(self.home, names, self.state, self.now)
+            return {name: totals.get(health.digest(name), {}).get(self.day, {}).get('invocations', 0)
+                    for name in names}
+
+        self.assertEqual(scan('weekly'), {'weekly': 2})
+        archived.rename(archived.with_suffix('.zst'))
+        self.assertEqual(scan('weekly', 'other'), {'weekly': 2, 'other': 1})
+        self.assertEqual(scan('weekly', 'other'), {'weekly': 2, 'other': 1})
+        self.assertEqual(scan('other'), {'other': 1})
+        self.assertEqual(scan('weekly', 'other'), {'weekly': 1, 'other': 1})
+
     @unittest.skipIf(os.name == 'nt', 'Creating symbolic links requires Windows privileges.')
     def test_session_root_cannot_escape_home(self):
         with tempfile.TemporaryDirectory(prefix='skill pilot outside ') as external:

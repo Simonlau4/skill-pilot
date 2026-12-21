@@ -11,7 +11,7 @@ from pathlib import Path
 
 from .platform_support import is_junction
 
-MAX_SKILL_HEALTH_BODY = 64 * 1024
+MAX_SKILL_HEALTH_BODY = 256 * 1024
 SKILL_HEALTH_RETENTION_DAYS = 90
 SKILL_HEALTH_MAX_BYTES = 2 * 1024 * 1024
 LOCAL_DAYS = 14
@@ -449,7 +449,8 @@ def scan(home, names, data, timestamp):
     home = Path(home).resolve()
     skills = {name: digest(name) for name in names}
     managed = digest('\0'.join(sorted(skills)))
-    old_files = data['files'] if managed == data.get('managed') else {}
+    old_managed = data.get('managed')
+    old_files = data['files']
     prior_locations = {(cursor.get('device'), cursor['inode']): key for key, cursor in old_files.items()
                        if cursor.get('inode')}
     cutoff = timestamp.timestamp() - LOCAL_DAYS * 86400
@@ -462,16 +463,28 @@ def scan(home, names, data, timestamp):
             visited.update((key, prior))
             if info.st_mtime < cutoff:
                 continue
-            cursor = scan_file(path, engine, old_files.get(key, old_files.get(prior, {})),
-                               info, skills, timestamp.date())
+            previous = old_files.get(key, old_files.get(prior, {}))
+            if previous.get('managed', old_managed) != managed:
+                previous = {}
+            cursor = scan_file(path, engine, previous, info, skills, timestamp.date())
+            cursor['managed'] = managed
         except (OSError, ValueError, KeyError, TypeError):
             continue
         files[key] = cursor
     # Rotated or compressed logs stop being scan candidates. Keep their already counted days.
-    for key, cursor in old_files.items():
-        if key not in visited and cursor.get('mtime_ns', 0) >= cutoff * 10**9:
-            files[key] = cursor
     low, high = bounds(timestamp.date(), LOCAL_DAYS)
+    skill_ids = set(skills.values())
+    for key, cursor in old_files.items():
+        if key in visited or cursor.get('mtime_ns', 0) < cutoff * 10**9:
+            continue
+        if cursor.get('managed', old_managed) != managed:
+            # A restored file must be rescanned even if the registry later returns to its old set.
+            cursor['managed'] = None
+        cursor['buckets'] = {skill: {day: bucket for day, bucket in days.items() if low <= day <= high}
+                             for skill, days in cursor['buckets'].items() if skill in skill_ids}
+        cursor['active_window'] = {skill: window for skill, window in cursor['active_window'].items()
+                                   if cursor['buckets'].get(skill, {}).get(window['day'])}
+        files[key] = cursor
     for cursor in files.values():
         for skill, days in cursor['buckets'].items():
             for day, counts in days.items():
@@ -509,11 +522,12 @@ def local_drift(home, name, source, origin, mine, version_for):
         if source['kind'] == 'files' or source.get('version'):
             version = version_for(current)
             installed = origin.get('version') if origin['kind'] == 'team' else None
-            if mine:
-                drift['drifted'] = version != source['version']
-                if not drift['drifted']:
+            if mine and version:
+                if version == source['version']:
                     drift = dict(DRIFT)
-            elif installed and version not in {installed, source['version']}:
+                else:
+                    drift['drifted'] = True
+            elif installed and version and version not in {installed, source['version']}:
                 drift['drifted'] = True
         elif origin['kind'] == 'github':
             version = origin.get('commit', '')

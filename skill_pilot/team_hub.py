@@ -3322,7 +3322,9 @@ class Handler(BaseHTTPRequestHandler):
                     if path == '/api/activity' and self.command == 'POST' else
                     self._read_body(MAX_INSTALL_BODY, '上报内容超过 64 KB，请缩短后重试。')
                     if path == '/api/installs/me' else
-                    self._read_json_body(MAX_SKILL_HEALTH_BODY, '技能健康上报超过 64 KB。', strict_keys=True)[0]
+                    self._read_json_body(MAX_SKILL_HEALTH_BODY,
+                                         f'技能健康上报超过 {MAX_SKILL_HEALTH_BODY // 1024} KB。',
+                                         strict_keys=True)[0]
                     if path == '/api/skill-health/me' else
                     self._read_body(MAX_PACK_BODY, '技能包内容超过 64 KB，请缩短后重试。')
                     if path == '/api/packs/me' else

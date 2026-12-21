@@ -1,3 +1,4 @@
+import base64
 import builtins
 import copy
 import io
@@ -8,6 +9,8 @@ import threading
 import urllib.request
 import unittest
 from contextlib import ExitStack, redirect_stdout
+from datetime import timedelta
+from types import SimpleNamespace
 from pathlib import Path
 from unittest.mock import patch
 
@@ -18,8 +21,9 @@ from tests.test_skill_health_local import codex, write_log
 
 
 class HealthPrivacyTests(HealthHubFixture, unittest.TestCase):
-    def local_setup(self):
-        self.publish()
+    def local_setup(self, publish=True):
+        if publish:
+            self.publish()
         root = self.home / '.skill-pilot'
         version = self.get('/api/catalog')['cards'][0]['listings'][0]['source']['version']
         origin = {'source': '团队商店', 'team': {'member': self.author['id'], 'member_name': self.author['name'],
@@ -74,6 +78,133 @@ class HealthPrivacyTests(HealthHubFixture, unittest.TestCase):
         row = self.get()['items'][0]
         self.assertEqual((row['invocations'], row['script_errors'], row['drifted_members']), (3, 2, 1))
         self.assertEqual(row['drift_summary']['scripts_members'], 1)
+
+    def test_same_name_private_skill_never_reports_under_another_authors_card(self):
+        root = self.local_setup()
+        (root / 'registry.json').write_text(json.dumps({'skills': {'weekly': {'source': {'source': '自制'}}}}),
+                                            encoding='utf-8')
+        (root / 'bases/weekly/SKILL.md').write_bytes(b'private start')
+        (root / 'store/weekly/SKILL.md').write_bytes(b'private draft')
+        write_log(self.home, '.codex/sessions/session.jsonl', [
+            codex('function_call', name='read_file', arguments={'path': '/weekly/SKILL.md'})])
+        with patch.object(team, '_request', wraps=team._request) as network:
+            self.assertTrue(team.sync_skill_health(self.home)['sent'])
+        uploads = [args[3] for args, _ in network.call_args_list if len(args) == 4 and args[2] == 'PUT']
+        self.assertEqual([report['records'] for report in uploads], [[]])
+        row = self.get()['items'][0]
+        self.assertEqual((row['invocations'], row['drifted_members']), (0, 0))
+
+    def test_author_draft_requires_matching_published_copy_or_baseline(self):
+        root = self.local_setup()
+        config = {**self.config, 'key': self.author['token']}
+        (root / 'registry.json').write_text(json.dumps({'skills': {'weekly': {'source': {'source': '自制'}}}}),
+                                            encoding='utf-8')
+        (root / 'bases/weekly/SKILL.md').write_bytes(b'different private skill')
+        (root / 'store/weekly/SKILL.md').write_bytes(b'unrelated draft')
+        write_log(self.home, '.codex/sessions/session.jsonl', [
+            codex('function_call', name='read_file', arguments={'path': '/weekly/SKILL.md'})])
+        self.assertTrue(team.sync_skill_health(self.home, config)['sent'])
+        row = self.get()['items'][0]
+        self.assertEqual(row['invocations'], 0)
+        self.assertFalse(row['author_unpushed_draft'])
+        (root / 'bases/weekly/SKILL.md').write_bytes(b'published content\n')
+        self.assertTrue(team.sync_skill_health(self.home, config, force=True)['sent'])
+        row = self.get()['items'][0]
+        self.assertEqual(row['invocations'], 1)
+        self.assertTrue(row['author_unpushed_draft'])
+        self.assertEqual(row['drifted_members'], 0)
+
+    def test_windows_executable_manifest_and_local_content_drift(self):
+        published = {'SKILL.md': b'published content\n', 'run.sh': b'echo team\n'}
+        files = [{'path': path, 'content': base64.b64encode(data).decode(), 'executable': path == 'run.sh'}
+                 for path, data in published.items()]
+        config = {**self.config, 'key': self.author['token']}
+        team._request(config, '/api/listings/me', 'PUT', {'listings': [
+            {'name': 'weekly', 'requires': [], 'source': {'kind': 'files', 'files': files}}]})
+        root = self.local_setup(publish=False)
+        for folder in ('bases', 'store'):
+            for name, data in published.items():
+                path = root / folder / 'weekly' / name
+                path.write_bytes(data)
+                path.chmod(0o644)
+        with patch.object(team, 'os', SimpleNamespace(name='nt')):
+            # A legacy installation reads the pinned package. The saved modes also work after republishing.
+            self.assertTrue(team.sync_skill_health(self.home)['sent'])
+            self.assertEqual(self.get()['items'][0]['drifted_members'], 0)
+            registry_path = root / 'registry.json'
+            registry = json.loads(registry_path.read_text(encoding='utf-8'))
+            registry['skills']['weekly']['source']['team']['executable_paths'] = ['run.sh']
+            registry_path.write_text(json.dumps(registry), encoding='utf-8')
+            self.publish(contents='new upstream version')
+            self.assertTrue(team.sync_skill_health(self.home, force=True)['sent'])
+            self.assertEqual(self.get()['items'][0]['drifted_members'], 0)
+            for folder in ('bases', 'store'):
+                (root / folder / 'weekly/run.sh').write_bytes(b'echo modified locally\n')
+            self.assertTrue(team.sync_skill_health(self.home, force=True)['sent'])
+            self.assertEqual(self.get()['items'][0]['drifted_members'], 1)
+            (root / 'store/weekly/run.sh').unlink()
+            (root / 'store/weekly/new.sh').write_bytes(b'echo new\n')
+            self.assertTrue(team.sync_skill_health(self.home, force=True)['sent'])
+            self.assertEqual(self.get()['items'][0]['drift_summary']['scripts_members'], 1)
+
+    def test_large_snapshot_uploads_all_cards_and_removes_unlisted_records(self):
+        root = self.home / '.skill-pilot'
+        names = [f'weekly-{i:02}' for i in range(32)]
+        config = {**self.config, 'key': self.author['token']}
+        source = {'kind': 'files', 'files': [{'path': 'SKILL.md', 'content': 'YQ==', 'executable': False}]}
+        team._request(config, '/api/listings/me', 'PUT', {'listings': [
+            {'name': name, 'requires': [], 'source': source} for name in names]})
+        skills = {}
+        for card in self.get('/api/catalog')['cards']:
+            row = card['listings'][0]
+            name = row['name']
+            skills[name] = {'source': {'source': '团队商店', 'team': {
+                'member': self.author['id'], 'member_name': self.author['name'], 'name': name,
+                'key': card['key'], 'version': row['source']['version']}}}
+            for folder in ('bases', 'store'):
+                path = root / folder / name
+                path.mkdir(parents=True)
+                (path / 'SKILL.md').write_bytes(b'local drift' if folder == 'store' and name in
+                                                {names[0], names[-1]} else b'a')
+        (root / 'registry.json').write_text(json.dumps({'skills': skills}), encoding='utf-8')
+        (root / 'team.json').write_text(json.dumps(self.config), encoding='utf-8')
+        # Each day has its own reply, so all 14 buckets count for each card.
+        rows = []
+        for day in range(14):
+            stamp = (self.timestamp - timedelta(days=day)).isoformat()
+            rows.append({'type': 'event_msg', 'payload': {'type': 'turn_started'}, 'timestamp': stamp})
+            rows.extend({**codex('function_call', name='read_file', arguments={'path': f'/{name}/SKILL.md'}),
+                         'timestamp': stamp} for name in names)
+        write_log(self.home, '.codex/sessions/large.jsonl', rows)
+        with patch.object(team, '_request', wraps=team._request) as network:
+            self.assertTrue(team.sync_skill_health(self.home)['sent'])
+        report = next(args[3] for args, _ in network.call_args_list if len(args) == 4 and args[2] == 'PUT')
+        self.assertGreater(len(json.dumps(report, separators=(',', ':')).encode()), 64 * 1024)
+        self.assertEqual(len(report['records']), len(names))
+        results = self.get('/api/skill-health?days=14')
+        self.assertEqual(results['summary']['total_invocations'], 14 * len(names))
+        self.assertEqual(results['summary']['drifted_cards'], 2)
+        team._request(config, '/api/listings/me/' + names[0], 'DELETE')
+        self.assertTrue(team.sync_skill_health(self.home, force=True)['sent'])
+        results = self.get('/api/skill-health?days=14')
+        self.assertEqual(results['summary']['total_invocations'], 14 * (len(names) - 1))
+        self.assertEqual(results['summary']['drifted_cards'], 1)
+        self.assertNotIn(health.digest(skills[names[0]]['source']['team']['key']), self.path.read_text())
+
+    def test_upload_failure_is_visible_even_during_the_retry_interval(self):
+        self.local_setup()
+        original = team._request
+
+        def request(config, path, method='GET', data=None):
+            if path == '/api/skill-health/me':
+                raise team.RequestError(413, '上报超过限制')
+            return original(config, path, method, data)
+
+        with patch.object(team, '_request', side_effect=request):
+            for _ in range(2):
+                self.assertEqual(team.skill_health(self.home)['message'], team.HEALTH_SYNC_WARNING)
+        self.assertNotIn('message', team.skill_health(self.home, force=True))
+        self.assertNotIn('message', team.skill_health(self.home))
 
     def test_unknown_keys_and_out_of_range_values_are_rejected_before_writing(self):
         self.publish()
