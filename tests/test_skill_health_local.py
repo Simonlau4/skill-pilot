@@ -37,7 +37,8 @@ class LocalHealthTests(unittest.TestCase):
             health.digest(name), {}).get(self.day, dict.fromkeys(health.COUNTS, 0))
 
     def test_codex_incremental_batch_failures_patch_and_truncation(self):
-        read = codex('function_call', name='exec_command', arguments={'cmd': r'cat "C:\space home\weekly\SKILL.md"'})
+        windows_path = str(self.home / '.skill-pilot/store/weekly/SKILL.md').replace('/', '\\')
+        read = codex('function_call', name='exec_command', arguments={'cmd': f'cat "{windows_path}"'})
         file = write_log(self.home, self.log, [read, read, codex('function_call', name='exec_command',
                          call_id='a', arguments={'cmd': 'python /skills/weekly/run.py'})])
         self.assertEqual(self.totals()['invocations'], 1)
@@ -57,7 +58,7 @@ class LocalHealthTests(unittest.TestCase):
         self.assertEqual(self.totals()['invocations'], 1)
 
     def test_managed_codex_roots_claude_and_agy_ignore_duplicate_sources(self):
-        read = codex('function_call', name='read_file', arguments={'path': '/weekly/SKILL.md'})
+        read = codex('function_call', name='read_file', arguments={'path': '.skill-pilot/store/weekly/SKILL.md'})
         for location in ('Library/Application Support', 'AppData/Roaming', '.config'):
             write_log(self.home, location + '/CindyGlobal/codex-home/sessions/run.jsonl', [read])
         claude = {'type': 'assistant', 'message': {'id': 'response', 'content': [
@@ -68,7 +69,7 @@ class LocalHealthTests(unittest.TestCase):
                                                      'is_error': True}]}},
             {'type': 'user', 'toolUseResult': {'interrupted': True}}])
         agy = {'type': 'PLANNER_RESPONSE', 'tool_calls': [
-            {'name': 'view_file', 'args': {'path': '/weekly/SKILL.md'}}] * 2}
+            {'name': 'view_file', 'args': {'path': '.skill-pilot/store/weekly/SKILL.md'}}] * 2}
         for agent in ('antigravity-cli', 'antigravity'):
             root = f'.gemini/{agent}/brain/session/.system_generated/logs/'
             write_log(self.home, root + 'transcript.jsonl', [agy, {'type': 'GENERIC',
@@ -80,7 +81,7 @@ class LocalHealthTests(unittest.TestCase):
 
     def test_window_expiry_explicit_target_and_ignored_inputs(self):
         def read(name):
-            return codex('function_call', name='exec', arguments={'cmd': 'cat /' + name + '/SKILL.md'})
+            return codex('function_call', name='exec', arguments={'cmd': 'cat .skill-pilot/store/' + name + '/SKILL.md'})
 
         write_log(self.home, self.log, [read('weekly'), read('other'),
                   codex('function_call', name='exec', call_id='run', arguments={'cmd': 'bash /other/script.sh'}),
@@ -89,14 +90,14 @@ class LocalHealthTests(unittest.TestCase):
                   *[codex('message', role='assistant', id=str(i)) for i in range(8)],
                   codex('message', role='user', content='不对'),
                   codex('function_call_output', output='Script failed'),
-                  codex('function_call', name='exec', arguments={'cmd': 'cp /weekly/SKILL.md /other/SKILL.md'}),
-                  codex('function_call', name='read_file', arguments={'path': '/weekly/SKILL.md.backup'})])
+                  codex('function_call', name='exec', arguments={'cmd': 'cp .skill-pilot/store/weekly/SKILL.md .skill-pilot/store/other/SKILL.md'}),
+                  codex('function_call', name='read_file', arguments={'path': '.skill-pilot/store/weekly/SKILL.md.backup'})])
         self.assertEqual(self.totals()['invocations'], 1)
         self.assertEqual(self.totals()['rework_invocations'], 0)
         self.assertEqual(self.totals('other')['error_invocations'], 1)
 
     def test_partial_line_and_14_day_cursor_cleanup(self):
-        row = codex('function_call', name='read_file', arguments={'path': '/weekly/SKILL.md'})
+        row = codex('function_call', name='read_file', arguments={'path': '.skill-pilot/store/weekly/SKILL.md'})
         file = write_log(self.home, self.log, [row])
         self.assertEqual(self.totals()['invocations'], 1)
         line = json.dumps({'type': 'event_msg', 'payload': {'type': 'turn_aborted'}})
@@ -112,7 +113,7 @@ class LocalHealthTests(unittest.TestCase):
         self.assertEqual(self.state['files'], {})
 
     def test_rotated_session_keeps_recent_usage_without_counting_rename_twice(self):
-        row = codex('function_call', name='read_file', arguments={'path': '/weekly/SKILL.md'})
+        row = codex('function_call', name='read_file', arguments={'path': '.skill-pilot/store/weekly/SKILL.md'})
         file = write_log(self.home, self.log, [row])
         self.assertEqual(self.totals()['invocations'], 1)
         renamed = file.with_name('renamed.jsonl')
@@ -125,8 +126,8 @@ class LocalHealthTests(unittest.TestCase):
         self.assertFalse(self.state['files'])
 
     def test_registry_change_keeps_archived_counts_and_rescans_live_logs(self):
-        weekly = codex('function_call', name='read_file', arguments={'path': '/weekly/SKILL.md'})
-        other = codex('function_call', name='read_file', arguments={'path': '/other/SKILL.md'})
+        weekly = codex('function_call', name='read_file', arguments={'path': '.skill-pilot/store/weekly/SKILL.md'})
+        other = codex('function_call', name='read_file', arguments={'path': '.skill-pilot/store/other/SKILL.md'})
         archived = write_log(self.home, self.log, [weekly])
         write_log(self.home, '.codex/sessions/live.jsonl', [weekly, other])
 
@@ -146,7 +147,7 @@ class LocalHealthTests(unittest.TestCase):
     def test_session_root_cannot_escape_home(self):
         with tempfile.TemporaryDirectory(prefix='skill pilot outside ') as external:
             write_log(Path(external), 'session.jsonl', [
-                codex('function_call', name='read_file', arguments={'path': '/weekly/SKILL.md'})])
+                codex('function_call', name='read_file', arguments={'path': '.skill-pilot/store/weekly/SKILL.md'})])
             (self.home / '.codex').symlink_to(external, target_is_directory=True)
             (Path(external) / 'sessions').symlink_to(external, target_is_directory=True)
             self.assertEqual(self.totals()['invocations'], 0)

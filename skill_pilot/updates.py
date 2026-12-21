@@ -173,11 +173,13 @@ def _fetch_update(row, home, temporary, reader=None, team_config=None):
     if source['kind'] == 'team':
         from . import team
         config = team_config if team_config is not None else team._fetch(home)[0]
-        incoming = team.package(config, source['member'], source['name'], row['version'], temporary / 'package')
+        manifest = {}
+        incoming = team.package(config, source['member'], source['name'], row['version'], temporary / 'package', manifest)
         processing = normalization.apply(incoming)
         digest = git_tree(incoming)
         return {'_upstream_path': str(incoming), 'tree_sha': digest,
-                'normalized_tree_sha': digest, 'normalization': processing}
+                'normalized_tree_sha': digest, 'normalization': processing,
+                '_team_executable_paths': sorted(name for name, entry in manifest.items() if entry['executable'])}
     if reader is None:
         reader = Reader(temporary, time.monotonic() + DOWNLOAD_TIMEOUT, seed_paths=_seed_paths(home, [row['name']]))
     return reader.current(source, row['commit'], row['tree_sha'])
@@ -694,7 +696,7 @@ def _apply_group(review, names, choices, merge_ids, batch):
             if row['source']['kind'] == 'github':
                 skill['source'].update(repository=row['source']['repository'], commit=row['commit'], source_path=row['source']['path'])
             elif row['source']['kind'] == 'team':
-                skill['source']['team']['version'] = row['version']
+                skill['source']['team'].update(version=row['version'], executable_paths=row['_team_executable_paths'])
             else:
                 skill['source'].update(cli_version=review['lark']['latest_version'], digest=row['package']['digest'])
             skill['last_update_choice'] = row['_choice']

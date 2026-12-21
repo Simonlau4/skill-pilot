@@ -4,10 +4,11 @@ import json
 import os
 import re
 import secrets
+import shlex
 import stat
 import unicodedata
 from datetime import date, datetime, timedelta, timezone
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 
 from .platform_support import is_junction
 
@@ -28,7 +29,8 @@ CORRECTION = re.compile(
     r'不对|不是这样|错了|搞错|重来|重新做|重新跑|别用|停一下|撤回|回退|还是不行|没生效|报错了|翻车|'
     r'\b(?:not right|not what i|wrong|undo|revert|redo|try again|still broken)\b', re.I)
 FAILURE = re.compile(r'(?:Process|Command) exited with code\s+-?[1-9]\d*|"exit_code"\s*:\s*-?[1-9]\d*')
-SKILL_PATH = re.compile(r'(?<![A-Za-z0-9_.-])(' + NAME + r')/SKILL\.md(?![A-Za-z0-9_.-])')
+SKILL_PATH = re.compile(r'(?:^|/)(' + NAME + r')/SKILL\.md$')
+PATH_ATTRIBUTION_VERSION = 1
 DIRECTORY = re.compile(r'(?<![A-Za-z0-9_.-])(' + NAME + r')(?=/)')
 WRITE_COMMAND = re.compile(r'>|\b(?:tee|cp|mv)\b')
 EDIT_TOOLS = {'write', 'edit', 'multiedit', 'write_file', 'edit_file', 'apply_patch',
@@ -270,7 +272,88 @@ def correction(content):
     return len(message) <= 400 and bool(CORRECTION.search(message[:160])) if message else None
 
 
-def attribute(cursor, engine, row, day, skills):
+def session_cwd(row):
+    payload = row.get('payload') if row.get('type') in {'session_meta', 'turn_context', 'event_msg'} else None
+    for fields in (row, payload):
+        if isinstance(fields, dict) and isinstance(fields.get('cwd'), str) and fields['cwd']:
+            return fields['cwd']
+    return None
+
+
+def call_paths(args, cwd):
+    if isinstance(args, str):
+        args = {'command': args}
+    if not isinstance(args, dict):
+        return
+    fields = {re.sub(r'[_-]', '', key.lower()): value for key, value in args.items()}
+    cwd = next((fields[key] for key in ('workdir', 'workingdirectory', 'cwd')
+                if isinstance(fields.get(key), str) and fields[key]), cwd)
+    for key in ('path', 'paths', 'file', 'filepath', 'filename', 'absolutepath', 'targetfile'):
+        values = fields.get(key)
+        for value in values if isinstance(values, list) else [values]:
+            if isinstance(value, str):
+                yield value, cwd
+    for key in ('cmd', 'command', 'commandline'):
+        command = fields.get(key)
+        if not isinstance(command, str):
+            continue
+        # Preserve shell-escaped spaces while accepting Windows path separators.
+        command = re.sub(r"""\\(?![ 	"'])""", '/', command)
+        parser = shlex.shlex(command, posix=True, punctuation_chars=True)
+        parser.whitespace_split = True
+        try:
+            tokens = list(parser)
+        except ValueError:
+            continue
+        start = True
+        index = 0
+        while index < len(tokens):
+            token = tokens[index]
+            if start and token == 'cd' and index + 1 < len(tokens):
+                cwd = str(Path(cwd or '.') / tokens[index + 1])
+                index += 2
+                start = False
+                continue
+            if token in {'&&', '||', ';', '|'}:
+                start = True
+            else:
+                yield token, cwd
+                start = False
+            index += 1
+
+
+def managed_read(home, skill, raw, cwd):
+    if not raw or '\0' in raw:
+        return False
+    raw = raw.replace('\\', '/')
+    if os.name != 'nt' and PureWindowsPath(raw).drive:
+        return False
+    prefix, separator, remainder = raw.partition('/')
+    if prefix in {'~', '$HOME', '${HOME}', '$env:USERPROFILE'} and separator:
+        path = home / remainder
+    elif '$' in raw:
+        return False
+    else:
+        path = Path(raw)
+    if not path.is_absolute():
+        directory = Path(cwd.replace('\\', '/')) if cwd else home
+        if os.name != 'nt' and cwd and PureWindowsPath(cwd).drive:
+            return False
+        path = home / directory / path
+    # Check the lexical boundary before resolving any links, then check the actual target.
+    if not Path(os.path.abspath(path)).is_relative_to(home):
+        return False
+    try:
+        resolved = path.resolve()
+        if not resolved.is_relative_to(home):
+            return False
+        managed = (home / '.skill-pilot/store' / skill).resolve()
+        return resolved.parent == managed
+    except (OSError, RuntimeError, ValueError):
+        return False
+
+
+def attribute(cursor, engine, row, day, skills, home, cwd):
     active = cursor['active_window']
     for event, value in log_events(engine, row):
         if event == 'turn':
@@ -305,13 +388,20 @@ def attribute(cursor, engine, row, day, skills):
                     args = '\n'.join(re.findall(r'^\*\*\* (?:Add|Delete|Update) File: (.+)$', args, re.M))
             argument = re.sub(r'/+', '/', text(args).replace('\\', '/'))
             targets = list(dict.fromkeys(skills[n] for n in DIRECTORY.findall(argument) if n in skills))
-            if targets and isinstance(call_id, str):
-                cursor['pending'][digest(call_id)] = [cursor['round'], targets]
             invoked = set()
+            rejected = set()
             if name == 'skill' and isinstance(args, dict) and isinstance(args.get('skill'), str):
                 invoked.update([skills[args['skill']]] if args['skill'] in skills else [])
             elif (name in READ_TOOLS or name.startswith(('exec', 'shell'))) and not WRITE_COMMAND.search(argument):
-                invoked.update(skills[n] for n in SKILL_PATH.findall(argument) if n in skills)
+                for raw, workdir in call_paths(args, cwd):
+                    match = SKILL_PATH.search(raw.replace('\\', '/'))
+                    if not match or match[1] not in skills:
+                        continue
+                    skill = skills[match[1]]
+                    (invoked if managed_read(home, match[1], raw, workdir) else rejected).add(skill)
+            targets = [skill for skill in targets if skill not in rejected or skill in invoked]
+            if isinstance(call_id, str) and (targets or rejected):
+                cursor['pending'][digest(call_id)] = [cursor['round'], targets or None]
             for skill in sorted(invoked):
                 previous = active.get(skill)
                 if previous and previous['round'] == cursor['round']:
@@ -333,7 +423,7 @@ def attribute(cursor, engine, row, day, skills):
             targets = cursor['pending'].pop(digest(call_id), [0, []])[1] if isinstance(call_id, str) else []
             if engine == 'codex':
                 cursor['open_turn'] = False
-            if not failed:
+            if not failed or targets is None:
                 continue
             latest = max((w['round'] for w in active.values()), default=0)
             selected = targets[:1] if targets else [n for n, w in active.items() if w['round'] == latest]
@@ -364,7 +454,7 @@ def attribute(cursor, engine, row, day, skills):
                 mark(window, bucket, signal)
 
 
-def scan_file(path, engine, previous, info, skills, today):
+def scan_file(path, engine, previous, info, skills, today, home):
     fallback = datetime.fromtimestamp(info.st_mtime, timezone.utc)
     low, high = bounds(today, LOCAL_DAYS)
     stable = all(previous.get(k) == v for k, v in
@@ -387,10 +477,18 @@ def scan_file(path, engine, previous, info, skills, today):
             offset = 0
             cursor = {'buckets': {}, 'active_window': {}, 'pending': {}, 'round': 0,
                       'turn_id': '', 'open_turn': False}
+        cwd = None
+        if 'cwd_offset' in cursor:
+            stream.seek(cursor['cwd_offset'])
+            try:
+                cwd = session_cwd(json.loads(stream.readline()))
+            except (ValueError, UnicodeError, RecursionError, AttributeError):
+                pass
         stream.seek(offset)
         for line in stream:
             if not line.endswith(b'\n'):
                 break
+            line_offset = offset
             offset += len(line)
             try:
                 row = json.loads(line)
@@ -398,6 +496,9 @@ def scan_file(path, engine, previous, info, skills, today):
                     continue
             except (ValueError, UnicodeError, RecursionError):
                 continue
+            if directory := session_cwd(row):
+                cwd = directory
+                cursor['cwd_offset'] = line_offset
             stamp = row.get('timestamp', row.get('time', row.get('created_at')))
             try:
                 if isinstance(stamp, str):
@@ -410,7 +511,7 @@ def scan_file(path, engine, previous, info, skills, today):
                 event_time = fallback
             day = event_time.date().isoformat()
             if low <= day <= high:
-                attribute(cursor, engine, row, day, skills)
+                attribute(cursor, engine, row, day, skills, home, cwd)
         stream.seek(max(0, offset - 512))
         cursor.update(mtime_ns=info.st_mtime_ns, ctime_ns=info.st_ctime_ns, inode=info.st_ino,
                       device=info.st_dev, size=info.st_size, offset=offset, first=signature, pruned_on=high,
@@ -450,7 +551,7 @@ def scan(home, names, data, timestamp):
     skills = {name: digest(name) for name in names}
     managed = digest('\0'.join(sorted(skills)))
     old_managed = data.get('managed')
-    old_files = data['files']
+    old_files = data['files'] if data.get('paths_version') == PATH_ATTRIBUTION_VERSION else {}
     prior_locations = {(cursor.get('device'), cursor['inode']): key for key, cursor in old_files.items()
                        if cursor.get('inode')}
     cutoff = timestamp.timestamp() - LOCAL_DAYS * 86400
@@ -466,7 +567,7 @@ def scan(home, names, data, timestamp):
             previous = old_files.get(key, old_files.get(prior, {}))
             if previous.get('managed', old_managed) != managed:
                 previous = {}
-            cursor = scan_file(path, engine, previous, info, skills, timestamp.date())
+            cursor = scan_file(path, engine, previous, info, skills, timestamp.date(), home)
             cursor['managed'] = managed
         except (OSError, ValueError, KeyError, TypeError):
             continue
@@ -493,7 +594,7 @@ def scan(home, names, data, timestamp):
                 bucket = totals.setdefault(skill, {}).setdefault(day, dict.fromkeys(COUNTS, 0))
                 for field in COUNTS:
                     bucket[field] = min(100000, bucket[field] + counts[field])
-    data.update(files=files, managed=managed)
+    data.update(files=files, managed=managed, paths_version=PATH_ATTRIBUTION_VERSION)
     return totals
 
 

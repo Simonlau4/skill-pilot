@@ -14,7 +14,8 @@ from types import SimpleNamespace
 from pathlib import Path
 from unittest.mock import patch
 
-from skill_pilot import cli, skill_health as health, store, team
+from skill_pilot import cli, operations, skill_health as health, store, team, updates
+from skill_pilot.platform_support import rmtree
 from skill_pilot.web.server import Dashboard
 from tests.test_skill_health_hub import HealthHubFixture
 from tests.test_skill_health_local import codex, write_log
@@ -47,7 +48,7 @@ class HealthPrivacyTests(HealthHubFixture, unittest.TestCase):
         (root / 'store/weekly/secret_script.py').write_text('print(42)\n', encoding='utf-8')
         write_log(self.home, '.codex/sessions/2026/12/21/PRIVATE_UNLISTED_SKILL.jsonl', [
             codex('function_call', name='read_file', arguments={'path': str(root / 'store/weekly/SKILL.md')}),
-            codex('function_call', name='read_file', arguments={'path': '/PRIVATE_UNLISTED_SKILL/SKILL.md'}),
+            codex('function_call', name='read_file', arguments={'path': '.skill-pilot/store/PRIVATE_UNLISTED_SKILL/SKILL.md'}),
             codex('custom_tool_call_output', output='Script failed ' + sensitive),
             codex('message', role='user', content=sensitive)])
         write_log(self.home, '.claude/projects/PRIVATE_UNLISTED_SKILL/session.jsonl', [
@@ -57,7 +58,7 @@ class HealthPrivacyTests(HealthHubFixture, unittest.TestCase):
             {'type': 'user', 'message': {'content': sensitive}}])
         write_log(self.home, '.gemini/antigravity/brain/session/.system_generated/logs/transcript.jsonl', [
             {'type': 'PLANNER_RESPONSE', 'tool_calls': [
-                {'name': 'read_file', 'args': {'path': '/weekly/SKILL.md', 'extra': sensitive}}]},
+                {'name': 'read_file', 'args': {'path': '.skill-pilot/store/weekly/SKILL.md', 'extra': sensitive}}]},
             {'type': 'GENERIC', 'content': 'Command exited with code 9 ' + sensitive}])
         requests = []
         make_request = team.urllib.request.Request
@@ -86,13 +87,58 @@ class HealthPrivacyTests(HealthHubFixture, unittest.TestCase):
         (root / 'bases/weekly/SKILL.md').write_bytes(b'private start')
         (root / 'store/weekly/SKILL.md').write_bytes(b'private draft')
         write_log(self.home, '.codex/sessions/session.jsonl', [
-            codex('function_call', name='read_file', arguments={'path': '/weekly/SKILL.md'})])
+            codex('function_call', name='read_file', arguments={'path': '.skill-pilot/store/weekly/SKILL.md'})])
         with patch.object(team, '_request', wraps=team._request) as network:
             self.assertTrue(team.sync_skill_health(self.home)['sent'])
         uploads = [args[3] for args, _ in network.call_args_list if len(args) == 4 and args[2] == 'PUT']
         self.assertEqual([report['records'] for report in uploads], [[]])
         row = self.get()['items'][0]
         self.assertEqual((row['invocations'], row['drifted_members']), (0, 0))
+
+    def test_project_private_copy_is_filtered_with_team_install_present(self):
+        root = self.local_setup()
+        project = self.home / 'Project A'
+        private = project / '.agents/skills/weekly/SKILL.md'
+        private.parent.mkdir(parents=True)
+        private.write_bytes(b'unrelated private copy')
+        log = '.codex/sessions/project.jsonl'
+        write_log(self.home, log, [
+            {'type': 'session_meta', 'payload': {'cwd': str(project)}},
+            codex('function_call', name='exec_command', arguments={'cmd': f'cat "{private}"'}),
+        ])
+        self.assertTrue(team.sync_skill_health(self.home)['sent'])
+        self.assertEqual(self.get()['items'][0]['invocations'], 0)
+        write_log(self.home, log, [
+            {'type': 'event_msg', 'payload': {'type': 'turn_started'}},
+            codex('function_call', name='read_file', arguments={'path': '.agents/skills/weekly/SKILL.md'}),
+        ], 'a')
+        write_log(self.home, '.claude/projects/private.jsonl', [
+            {'type': 'assistant', 'cwd': str(project), 'message': {'content': [
+                {'type': 'tool_use', 'name': 'Read', 'input': {'file_path': str(private)}}]}},
+        ])
+        write_log(self.home, '.gemini/antigravity/brain/project/.system_generated/logs/transcript.jsonl', [
+            {'type': 'PLANNER_RESPONSE', 'tool_calls': [
+                {'name': 'view_file', 'args': {'AbsolutePath': str(private)}}]},
+        ])
+        self.assertTrue(team.sync_skill_health(self.home, force=True)['sent'])
+        self.assertEqual(self.get()['items'][0]['invocations'], 0)
+        self.assertNotIn(str(project), (root / 'skill-health.json').read_text(encoding='utf-8'))
+
+        write_log(self.home, log, [
+            {'type': 'event_msg', 'payload': {'type': 'turn_started'}},
+            codex('function_call', name='read_file', arguments={'path': str(root / 'store/weekly/SKILL.md')}),
+        ], 'a')
+        if os.name != 'nt':
+            link = private.parent.with_name('linked')
+            link.mkdir()
+            (link / 'weekly').symlink_to(root / 'store/weekly', target_is_directory=True)
+            write_log(self.home, log, [
+                {'type': 'event_msg', 'payload': {'type': 'turn_started'}},
+                codex('function_call', name='read_file', arguments={'path': 'linked/weekly/SKILL.md',
+                                                                 'workdir': str(link.parent)}),
+            ], 'a')
+        self.assertTrue(team.sync_skill_health(self.home, force=True)['sent'])
+        self.assertEqual(self.get()['items'][0]['invocations'], 1 if os.name == 'nt' else 2)
 
     def test_author_draft_requires_matching_published_copy_or_baseline(self):
         root = self.local_setup()
@@ -102,7 +148,7 @@ class HealthPrivacyTests(HealthHubFixture, unittest.TestCase):
         (root / 'bases/weekly/SKILL.md').write_bytes(b'different private skill')
         (root / 'store/weekly/SKILL.md').write_bytes(b'unrelated draft')
         write_log(self.home, '.codex/sessions/session.jsonl', [
-            codex('function_call', name='read_file', arguments={'path': '/weekly/SKILL.md'})])
+            codex('function_call', name='read_file', arguments={'path': '.skill-pilot/store/weekly/SKILL.md'})])
         self.assertTrue(team.sync_skill_health(self.home, config)['sent'])
         row = self.get()['items'][0]
         self.assertEqual(row['invocations'], 0)
@@ -147,6 +193,52 @@ class HealthPrivacyTests(HealthHubFixture, unittest.TestCase):
             self.assertTrue(team.sync_skill_health(self.home, force=True)['sent'])
             self.assertEqual(self.get()['items'][0]['drift_summary']['scripts_members'], 1)
 
+    def test_windows_team_update_refreshes_executable_manifest(self):
+        root = self.home / '.skill-pilot'
+        seed = self.home / '.codex/skills/fixture'
+        seed.mkdir(parents=True)
+        (seed / 'SKILL.md').write_bytes(b'---\nname: fixture\ndescription: fixture\n---\n')
+        plan = store.preview(self.home, ['codex'])
+        store.apply(plan['plan_id'], home=self.home, agent_ids=['codex'])
+        (root / 'team.json').write_text(json.dumps(self.config), encoding='utf-8')
+        config = {**self.config, 'key': self.author['token']}
+        rows = [
+            {'path': 'SKILL.md', 'content': base64.b64encode(
+                b'---\nname: weekly\ndescription: team fixture\n---\n').decode(), 'executable': False},
+            {'path': 'run.sh', 'content': 'ZWNobyB0ZWFtCg==', 'executable': False},
+        ]
+
+        def publish():
+            team._request(config, '/api/listings/me', 'PUT', {'listings': [
+                {'name': 'weekly', 'requires': [], 'source': {'kind': 'files', 'files': rows}}]})
+            return self.get('/api/catalog')['cards'][0]['listings'][0]['source']['version']
+
+        def installed():
+            return json.loads((root / 'registry.json').read_text(encoding='utf-8'))['skills']['weekly']['source']['team']
+
+        chmod = Path.chmod
+
+        def without_posix_executable(path, mode, **kwargs):
+            return chmod(path, mode & ~0o111 if path.name == 'run.sh' else mode, **kwargs)
+
+        with patch.object(team, 'os', SimpleNamespace(name='nt')), patch.object(Path, 'chmod', without_posix_executable):
+            old = publish()
+            self.assertEqual(team.install(self.home, self.key)['installed'], ['weekly'])
+            operations.apply_assign([{'skill': 'weekly', 'agent': 'codex', 'enabled': True}], home=self.home)
+            self.assertEqual(installed()['executable_paths'], [])
+            self.assertEqual(installed()['version'], old)
+            rows[1]['executable'] = True
+            new = publish()
+            self.assertNotEqual(old, new)
+            review = updates.check(self.home)
+            self.addCleanup(rmtree, review['temporary'], ignore_errors=True)
+            self.assertTrue(updates.apply(review, ['weekly'], confirmed=True)['complete'])
+            self.assertEqual(installed()['version'], new)
+            self.assertEqual(installed()['executable_paths'], ['run.sh'])
+            self.assertFalse((root / 'store/weekly/run.sh').stat().st_mode & 0o111)
+            self.assertTrue(team.sync_skill_health(self.home)['sent'])
+            self.assertEqual(self.get()['items'][0]['drifted_members'], 0)
+
     def test_large_snapshot_uploads_all_cards_and_removes_unlisted_records(self):
         root = self.home / '.skill-pilot'
         names = [f'weekly-{i:02}' for i in range(32)]
@@ -173,7 +265,7 @@ class HealthPrivacyTests(HealthHubFixture, unittest.TestCase):
         for day in range(14):
             stamp = (self.timestamp - timedelta(days=day)).isoformat()
             rows.append({'type': 'event_msg', 'payload': {'type': 'turn_started'}, 'timestamp': stamp})
-            rows.extend({**codex('function_call', name='read_file', arguments={'path': f'/{name}/SKILL.md'}),
+            rows.extend({**codex('function_call', name='read_file', arguments={'path': f'.skill-pilot/store/{name}/SKILL.md'}),
                          'timestamp': stamp} for name in names)
         write_log(self.home, '.codex/sessions/large.jsonl', rows)
         with patch.object(team, '_request', wraps=team._request) as network:
@@ -242,7 +334,7 @@ class HealthPrivacyTests(HealthHubFixture, unittest.TestCase):
         for suffix in ('', '-wal', '-shm'):
             (root / ('usage.sqlite' + suffix)).write_bytes(b'sentinel')
         before = store.physical_state(root, include_times=True)
-        log = codex('function_call', name='read_file', arguments={'path': '/weekly/SKILL.md'})
+        log = codex('function_call', name='read_file', arguments={'path': '.skill-pilot/store/weekly/SKILL.md'})
         write_log(self.home, '.codex/sessions/session.jsonl', [log])
         original = team._request
 
@@ -276,7 +368,7 @@ class HealthPrivacyTests(HealthHubFixture, unittest.TestCase):
 
     def test_dashboard_background_and_manual_refresh(self):
         root = self.local_setup()
-        log = codex('function_call', name='read_file', arguments={'path': 'weekly/SKILL.md'})
+        log = codex('function_call', name='read_file', arguments={'path': '.skill-pilot/store/weekly/SKILL.md'})
         write_log(self.home, '.codex/sessions/session.jsonl', [log])
         with Dashboard({'home': str(self.home)}) as dashboard:
             thread = threading.Thread(target=dashboard.serve_forever, kwargs={'poll_interval': .01})
