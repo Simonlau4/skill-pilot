@@ -1400,7 +1400,7 @@ class Dashboard(ThreadingHTTPServer):
             if result.get('conflicts'):
                 return {'status': 'attention', 'attention': 'conflict', 'review_id': parameters['review_id'],
                         'conflicts': [
-                            {'skill': c['skill'], 'agent': None,
+                            {'skill': c['skill'], 'name': c['skill'], 'agent': None,
                              **{k: c[k] for k in ('project', 'entry', 'message') if k in c}}
                             if 'project' in c else
                             {'skill': c['name'], 'agent': None,
@@ -2786,14 +2786,29 @@ class Handler(BaseHTTPRequestHandler):
                 self.reply(200, preview_absorb(self.server.home, body.get('selected')))
                 return
             if path == '/api/incoming/compare':
-                existing = self.server.home / '.skill-pilot/store' / body['name']
+                name = body.get('name') or body.get('skill')
+                if not isinstance(name, str) or not name:
+                    raise ValueError('请指定要对比的技能名称。')
+                if body.get('project') is not None:
+                    home = operations.load(self.server.home)[0]
+                    row = projects.find(projects.load(home), body['project'])
+                    root = projects.validate_project_root(row['path'], home, stored=True)
+                    entry = body.get('entry')
+                    if not isinstance(entry, str) or Path(entry).is_absolute() or '..' in Path(entry).parts:
+                        raise ValueError('请选择项目里的独立技能入口。')
+                    existing = projects._slot(root / entry, root)
+                    if existing.name != name:
+                        raise ValueError('项目副本与对比的技能名称不一致。')
+                    projects._validate_copy(existing)
+                else:
+                    existing = self.server.home / '.skill-pilot/store' / name
                 if body.get('review_id'):
                     review = self.server.install_reviews[body['review_id']]
-                    incoming = Path(next(s['path'] for s in review['skills'] if s['name'] == body['name']))
+                    incoming = Path(next(s['path'] for s in review['skills'] if s['name'] == name))
                 else:
                     home, registry, agents = operations.load(self.server.home)
                     incoming = Path(next(s['path'] for s in operations.external_skills(home, agents, registry)
-                                         if s['relative'] == body['relative'] and s['name'] == body['name']))
+                                         if s['relative'] == body['relative'] and s['name'] == name))
                 github.safe_skill(incoming)
                 self.reply(200, {'comparison': compare_files(existing, incoming)})
                 return

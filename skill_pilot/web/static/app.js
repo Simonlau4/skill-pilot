@@ -12044,15 +12044,21 @@ async function showIncomingConflicts(result, reviewId) {
   const conflicts = result.conflicts || [];
   let shown = 0;
   for (const conflict of conflicts) {
+    const skillName = conflict.name || conflict.skill;
     const incoming = [...(state.table?.new_skills || []), ...(state.table?.changed_skills || [])]
-      .find(s => s.name === conflict.name && (!conflict.incoming || s.path === conflict.incoming));
+      .find(s => s.name === skillName && (!conflict.incoming || s.path === conflict.incoming));
     try {
-      const comparison = await api('/api/incoming/compare', {name: conflict.name, review_id: reviewId, relative: incoming?.relative});
+      const comparison = await api('/api/incoming/compare', {
+        name: skillName,
+        review_id: reviewId,
+        relative: incoming?.relative,
+        ...(conflict.project ? {project: conflict.project, entry: conflict.entry} : {}),
+      });
       const item = document.createElement('details');
       item.className = 'fold fold-inner';
       item.open = true;
       const summary = document.createElement('summary');
-      summary.textContent = conflict.name;
+      summary.textContent = conflict.project ? `${skillName}（项目：${projectNameOf(conflict.project)}）` : skillName;
       const pre = document.createElement('pre');
       pre.textContent = comparison.comparison;
       item.append(summary, pre);

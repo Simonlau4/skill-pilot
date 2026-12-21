@@ -182,8 +182,24 @@ class ProjectsWebTests(unittest.TestCase):
         self.assertEqual(len(job['conflicts']), 1, job)
         conflict = job['conflicts'][0]
         self.assertEqual(conflict['skill'], 'qa-conflict')
+        self.assertEqual(conflict['name'], 'qa-conflict')
         self.assertEqual(conflict['project'], project['id'])
         self.assertEqual(conflict['entry'], '.agents/skills/qa-conflict')
         self.assertIn('独立入口', conflict['message'])
         self.assertFalse(own.is_symlink())
         self.assertIn('项目原件内容', (own / 'SKILL.md').read_text(encoding='utf-8'))
+
+        compared = self.call('/api/incoming/compare', {
+            'name': conflict['name'],
+            'review_id': job['review_id'],
+            'project': conflict['project'],
+            'entry': conflict['entry'],
+        })
+        self.assertIn('项目原件内容', compared['comparison'])
+        self.assertIn('仓库新版内容', compared['comparison'])
+        self.call('/api/incoming/compare', {
+            'name': conflict['name'],
+            'review_id': job['review_id'],
+            'project': conflict['project'],
+            'entry': '../escape',
+        }, code=409)
