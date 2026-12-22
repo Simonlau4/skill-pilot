@@ -955,7 +955,9 @@ if (!recipe.includes(escape(command))) fail('页面上要显示完整的开工�
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         page = extract_function(source, 'function showPage(')
         self.assertIn("if (page === 'tools') enterTools();", page)
-        self.assertIn('只检查常用命令入口，不替你安装', (STATIC / 'index.html').read_text())
+        page = (STATIC / 'index.html').read_text()
+        self.assertIn('不会替你安装', page)
+        self.assertIn('没检测到不一定是没装', page)
 
     def test_tool_status_and_install_instructions_do_not_claim_unchecked_tools_are_missing(self):
         from tests.test_nav_static import STATIC, extract_function
