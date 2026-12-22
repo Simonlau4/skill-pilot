@@ -7,7 +7,6 @@
   <link rel="icon" type="image/svg+xml" href="/favicon.svg?token=__SESSION_TOKEN__">
   <link rel="stylesheet" href="/app.css?token=__SESSION_TOKEN__">
   <script defer src="/vendor/gsap.min.js?token=__SESSION_TOKEN__"></script>
-  <script defer src="/vendor/ScrollTrigger.min.js?token=__SESSION_TOKEN__"></script>
   <script defer src="/diagnostics.js?token=__SESSION_TOKEN__"></script>
   <script defer src="/app.js?token=__SESSION_TOKEN__"></script>
 </head>
@@ -165,8 +164,6 @@
   </section>
   <p id="jobs-live" class="sr-only" role="status" aria-live="polite"></p>
 
-  <div id="task-bar" class="task-bar" role="status" aria-live="polite" hidden></div>
-
   <div id="jobs-blocked" class="banner banner-danger banner-topbar jobs-blocked" role="alert" hidden>
     <div class="banner-row">
       <p id="jobs-blocked-text"></p>
@@ -175,7 +172,7 @@
   </div>
 
   <div id="connection" class="banner banner-danger banner-topbar" role="alert" hidden>
-    看板已关闭或连接中断。重新双击 Skill Pilot 即可继续。
+    Skill Pilot 已关闭或连接中断。重新打开 Skill Pilot 即可继续。
   </div>
 </header>
 
@@ -199,32 +196,35 @@
         <div class="home-hero-copy">
           <p class="home-eyebrow" id="home-hero-title">技能库总览</p>
           <div class="home-big"><span id="home-total" class="home-big-n">0</span><span class="home-big-unit">个技能</span></div>
-          <p id="home-who" class="home-who">悬停或点击下方 Agent，查看其启用的技能</p>
+          <p id="home-who" class="home-who">点下方的 Agent，看它启用了哪些技能</p>
           <div class="home-stats">
-            <div class="home-stat"><b id="home-in-use">0</b><span>已分配使用</span></div>
-            <div class="home-stat"><b id="home-idle">0</b><span>暂未分配</span></div>
+            <div class="home-stat"><b id="home-in-use">0</b><span>已启用</span></div>
+            <div class="home-stat"><b id="home-idle">0</b><span>未启用</span></div>
             <div class="home-stat"><b id="home-agents-n">0</b><span>个 Agent</span></div>
           </div>
           <p id="home-note" class="home-note"></p>
-          <button id="home-manage" class="home-cta" type="button">管理技能分配 <span aria-hidden="true">→</span></button>
+          <div id="home-actions" class="home-actions">
+            <button id="home-manage" class="home-cta" type="button">管理技能分配 <span class="home-arrow" aria-hidden="true">→</span></button>
+            <button id="home-todo-jump" class="home-jump" type="button" hidden></button>
+          </div>
         </div>
         <div id="home-map-wrap" class="home-map-wrap">
           <div class="home-map-head">
             <h2>技能分布星图 <span>· 按用途分组展示</span></h2>
-            <div class="home-legend" aria-hidden="true"><span><i class="is-on"></i>已分配</span><span><i class="is-off"></i>暂未分配</span></div>
+            <div class="home-legend" aria-hidden="true"><span><i class="is-on"></i>已启用（越亮，用到的地方越多）</span><span><i class="is-off"></i>未启用</span></div>
           </div>
           <div id="home-map" class="home-map" role="group" aria-label="技能分布星图"></div>
         </div>
       </section>
 
       <section id="home-agents-sec" aria-labelledby="home-agents-title">
-        <div class="home-section-head"><h2 id="home-agents-title">各 Agent 状态</h2><p>点击卡片可直接调整该 Agent 的技能分配</p></div>
+        <div class="home-section-head"><h2 id="home-agents-title">各 Agent 状态</h2></div>
         <div id="home-agents" class="home-agents"></div>
       </section>
 
       <div class="home-lower">
-        <section aria-labelledby="home-todo-title">
-          <div class="home-section-head"><h2 id="home-todo-title">待处理事项</h2></div>
+        <section id="home-todo-sec" aria-labelledby="home-todo-title">
+          <div class="home-section-head"><h2 id="home-todo-title" tabindex="-1">待处理事项</h2></div>
           <div id="home-todos" class="home-panel"></div>
         </section>
         <section aria-labelledby="home-log-title">
@@ -245,7 +245,7 @@
         <svg class="ico" aria-hidden="true" focusable="false"><use href="#sp-inbox"/></svg>
         <span id="new-text" class="note-line"></span>
         <span class="banner-actions">
-          <button id="new-absorb" class="btn btn-small">一键收编</button>
+          <button id="new-absorb" class="btn btn-small">统一管理</button>
           <button id="new-toggle" class="btn btn-small btn-quiet" aria-expanded="false">查看明细</button>
         </span>
       </div>
@@ -470,7 +470,7 @@
             <th class="col-check"><label class="check-hit" title="全选当前列表"><input id="cleanup-select-all" type="checkbox" aria-label="全选当前列表的技能"></label></th>
             <th>技能</th>
             <th>Agent</th>
-            <th id="cleanup-token-head" class="col-num" aria-sort="descending" title="在用栏按 Token 占用从高到低排列">占用 Token <span id="cleanup-token-sort"><svg class="ico" aria-hidden="true" focusable="false"><use href="#sp-sort"/></svg></span></th>
+            <th id="cleanup-token-head" class="col-num" aria-sort="descending" title="按 Token 占用从高到低排列">占用 Token <span id="cleanup-token-sort"><svg class="ico" aria-hidden="true" focusable="false"><use href="#sp-sort"/></svg></span></th>
           </tr>
         </thead>
         <tbody id="cleanup-rows"></tbody>
@@ -484,7 +484,7 @@
     <div class="tools-head">
       <div>
         <h1 class="tools-title">工具</h1>
-        <p class="muted">技能和成品要用到的命令行工具和服务。这里只检查常用命令入口，不替你安装；未检测到时，可先让 Agent 核对已有安装。具体版本和运行环境在使用时确认。</p>
+        <p class="muted">团队成品要用到的命令行工具，这里看这台电脑装了没有。没检测到不一定是没装，可以先让 Agent 帮你核对。</p>
       </div>
       <button id="tools-recheck" class="btn" type="button">重新检查</button>
     </div>
@@ -538,7 +538,7 @@
             </select>
             <label for="llm-base-url">服务地址</label><input id="llm-base-url" type="url" class="input" required>
             <label for="llm-model">模型</label><input id="llm-model" class="input" required>
-            <label for="llm-key">API 密钥</label><input id="llm-key" type="password" class="input" autocomplete="off" aria-describedby="llm-note">
+            <label for="llm-key">AI 服务的密钥</label><input id="llm-key" type="password" class="input" autocomplete="off" aria-describedby="llm-note">
             <p id="llm-note" class="note-line">
               <svg class="ico" aria-hidden="true" focusable="false"><use href="#sp-lock"/></svg>
               <span>仅向所选 AI 服务发送技能名称与说明；其他文件不上传，密钥仅保存在本机。</span>
@@ -547,7 +547,7 @@
             <p class="row-wrap"><button id="llm-save" class="btn btn-primary">保存并测试连接</button>
               <button id="llm-clear" type="button" class="link-btn" hidden>删除密钥</button></p>
             <p id="llm-message" class="muted" role="status"></p>
-            <p class="note-line">填好 key 后，也会在团队页把 GitHub 最近热门整理成中文介绍，会产生少量费用。</p>
+            <p class="note-line">填好密钥后，也会在团队页把 GitHub 最近热门整理成中文介绍，会产生少量费用。</p>
           </form>
           </details>
 
@@ -578,8 +578,8 @@
           <div id="agents-managed" class="list"></div>
           <h3 class="sub-title">按文件夹接入</h3>
           <p class="row-wrap">
-            <input id="agent-add-name" class="input" aria-label="Agent 名称" placeholder="名字">
-            <input id="agent-add-folder" class="input" aria-label="技能文件夹" placeholder="技能文件夹">
+            <input id="agent-add-name" class="input" aria-label="Agent 名称" placeholder="名称，例如 Cursor">
+            <input id="agent-add-folder" class="input" aria-label="技能文件夹" placeholder="例如 ~/.cursor/skills">
             <button id="agent-add-submit" class="btn" type="button">接入</button>
           </p>
           <div id="agents-suggested-box" hidden>
@@ -642,7 +642,7 @@
             </div>
             <p id="team-note" class="note-line">
               <svg class="ico" aria-hidden="true" focusable="false"><use href="#sp-lock"/></svg>
-              <span>连接信息仅保存在本机；技能仅在点击“上架”后上传。</span>
+              <span>连接信息仅保存在本机；技能只在点「上架」后才上传。</span>
               <button type="button" class="hint" data-hint="分享站仅接收所选技能的名称、说明与推荐语；自制或修改过的技能将包含文件，疑似含密钥或密码的文件会被拦截。健康排行仅汇总已上架团队技能的调用次数、返工与报错次数及本地改动规模，不上传任何对话内容、文件路径或个人未上架技能。AI 服务密钥与本机目录不上传。显示名称供同事识别；连接口令由管理员提供。"></button>
             </p>
             <p class="row-wrap"><button id="team-save" class="btn btn-primary">保存并连接</button>
@@ -658,17 +658,13 @@
           <div class="set-head">
             <div class="set-head-text">
               <h2 id="set-log-title">操作记录</h2>
-              <p class="set-lead">查看本地操作历史，支持撤销近期操作或导出全部记录。</p>
+              <p class="set-lead">最近 10 次操作，可以撤销；更早的可以导出查看。</p>
             </div>
             <button id="log-export" class="btn btn-small btn-quiet"><svg class="btn-icon" aria-hidden="true" focusable="false"><use href="#sp-file-kept"/></svg><span>导出全部记录</span></button>
           </div>
-          <details class="fold" id="log-box">
-            <summary>最近 10 次操作</summary>
-            <p class="row-wrap">
-              <button id="log-refresh" class="btn btn-small btn-quiet"><svg class="btn-icon" aria-hidden="true" focusable="false"><use href="#sp-refresh"/></svg><span>刷新</span></button>
-            </p>
-            <ol id="log-list" class="timeline"></ol>
-          </details>
+          <div id="log-box">
+            <ol id="log-list" class="timeline" aria-label="最近 10 次操作"></ol>
+          </div>
         </section>
 
         <!-- ========== 记录与维护：诊断与备份（原来单独一页，四个折叠块默认收起） ========== -->
@@ -752,9 +748,8 @@
               <p class="row-wrap"><button id="migration-restore" class="btn" hidden>还原到整理前</button></p>
             </div>
 
-            <details class="fold fold-inner">
+            <details id="migration-backups" class="fold fold-inner">
               <summary>已有备份</summary>
-              <p><button id="migration-backups" class="btn btn-small">查看备份</button></p>
               <div id="migration-backup-list" class="list"></div>
             </details>
           </details>
@@ -879,8 +874,8 @@
 
 <footer class="footer">
   <p id="footer-note" class="note-line">
-    <span>关闭全部看板页面后，Skill Pilot 将自动退出</span>
-    <button type="button" class="hint" data-hint="关闭全部看板页面后，Skill Pilot 将在 30 秒内退出；后台任务会先完成。"></button>
+    <span>关闭全部页面后，Skill Pilot 会自动退出</span>
+    <button type="button" class="hint" data-hint="关闭全部页面后 30 秒内退出；后台任务会先做完。"></button>
     <span id="footer-time"></span>
   </p>
 </footer>
@@ -920,7 +915,11 @@
   </div>
 </aside>
 
-<div id="toasts" class="toasts" role="status" aria-live="polite"></div>
+<!-- 正在做什么、做完的结果，都在窗口下方同一个位置说 -->
+<div class="notices">
+  <div id="toasts" class="toasts" role="status" aria-live="polite"></div>
+  <div id="task-bar" class="task-bar" role="status" aria-live="polite" hidden></div>
+</div>
 
 <!-- 图标旁的长说明：所有带 data-hint 的元素共用这一个浮层（app.js 里的“提示”一节） -->
 <div id="tip" role="tooltip" popover="manual"></div>
@@ -931,7 +930,7 @@
 <!-- 用户自己打过的标签，给详情和批量窗口的输入框提示用 -->
 <datalist id="used-tags"></datalist>
 
-<dialog id="confirm-dialog" class="dialog">
+<dialog id="confirm-dialog" class="dialog" aria-labelledby="confirm-title">
   <form method="dialog" class="dialog-form">
     <h2 id="confirm-title">确认操作</h2>
     <div id="confirm-body" class="dialog-body"></div>
@@ -964,7 +963,7 @@
     <p id="project-dialog-lead" class="muted">专属技能只在这个项目文件夹内生效，不会占其他对话的上下文。</p>
     <div class="dialog-body project-dialog-body">
       <label class="project-field" for="project-path">
-        <span>文件夹位置</span>
+        <span class="hint-line">文件夹位置<button type="button" class="hint" data-hint="Mac：在访达里选中文件夹，按 Option + Command + C 复制位置。Windows：按住 Shift 右键点文件夹，选「复制文件地址」。"></button></span>
         <input id="project-path" type="text" class="input" placeholder="例如：~/Work/my-project 或粘贴完整路径" autocomplete="off" spellcheck="false" required>
       </label>
       <label class="project-field" for="project-name">
@@ -976,7 +975,7 @@
     </div>
     <div class="dialog-actions">
       <button id="project-dialog-cancel" type="button" class="btn">取消</button>
-      <button id="project-dialog-submit" type="submit" class="btn btn-primary">下一步：核对</button>
+      <button id="project-dialog-submit" type="submit" class="btn btn-primary">添加</button>
     </div>
   </form>
 </dialog>
@@ -994,9 +993,9 @@
   </form>
 </dialog>
 
-<dialog id="agents-join-dialog" class="dialog dialog-wide">
+<dialog id="agents-join-dialog" class="dialog dialog-wide" aria-labelledby="agents-join-title">
   <form method="dialog" class="dialog-form">
-    <h2>接入新 Agent</h2>
+    <h2 id="agents-join-title">接入新 Agent</h2>
     <p id="join-summary" class="muted"></p>
     <div id="join-counts" class="list"></div>
     <div id="join-choices"></div>
@@ -1048,7 +1047,7 @@
     <div id="store-review" class="dialog-body store-review" hidden></div>
     <p id="store-publish-message" class="store-publish-message" role="status"></p>
     <div class="dialog-actions">
-      <button id="store-publish-back" type="button" class="btn" hidden>上一步</button>
+      <button id="store-publish-back" type="button" class="btn is-apart" hidden>上一步</button>
       <button id="store-publish-close" type="button" class="btn">取消</button>
       <button id="store-publish-next" type="button" class="btn btn-primary" disabled>下一步：核对</button>
       <button id="store-publish-apply" type="button" class="btn btn-primary" hidden disabled>上架</button>
@@ -1203,9 +1202,9 @@
   </div>
 </dialog>
 
-<dialog id="install-dialog" class="dialog dialog-wide">
+<dialog id="install-dialog" class="dialog dialog-wide" aria-labelledby="install-dialog-title">
   <form method="dialog" class="dialog-form">
-    <h2>安装技能</h2>
+    <h2 id="install-dialog-title">安装技能</h2>
     <p class="note-line"><svg class="ico" aria-hidden="true" focusable="false"><use href="#sp-lock"/></svg>仅解析技能文件，不执行外部脚本</p>
     <p id="install-message" role="status"></p>
     <div id="install-skills" class="list"></div>
@@ -1242,6 +1241,7 @@
       <input id="tag-dialog-input" class="input input-grow" list="used-tags" autocomplete="off" placeholder="添加自定义标签（如项目、领域）" aria-label="标签">
       <button type="button" class="hint" data-hint="添加标签后可快速筛选技能，留空则不设标签。"></button>
     </div>
+    <div id="tag-dialog-used" class="chips tag-dialog-used" role="group" aria-label="用过的标签"></div>
     <p id="tag-dialog-count" class="muted" role="status" aria-live="polite">已选 0 个</p>
     <div id="tag-dialog-skills" class="tag-skill-list" role="group" aria-label="要打标签的技能"></div>
     <p id="tag-dialog-error" class="row-note is-error" role="alert" hidden></p>
@@ -1258,7 +1258,7 @@
     <h2 id="feedback-title">反馈问题</h2>
     <p id="feedback-identity" class="muted"></p>
     <div id="feedback-summary" class="feedback-summary"></div>
-    <label for="feedback-note">当时你在做什么？（可选，写一两句即可）</label>
+    <label for="feedback-note">当时你在做什么？（选填，写一两句即可）</label>
     <textarea id="feedback-note" class="input" rows="2" maxlength="1500"></textarea>
     <div id="feedback-shots-section" class="feedback-shots">
       <div class="feedback-shots-head">

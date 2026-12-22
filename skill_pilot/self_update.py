@@ -72,7 +72,7 @@ def git(project, *arguments, **options):
             else:
                 reason = '当前操作失败，请查看本机更新日志中的详细原因'
             retry = '，自动重试一次后仍未完成' if attempt else ''
-            failure = ValueError(f'SP {step}没有完成：{reason}{retry}。')
+            failure = ValueError(f'Skill Pilot {step}没有完成：{reason}{retry}。')
             failure.diagnostic_detail = f'程序升级现场\n失败步骤：{step}\n原因：{reason}\n尝试次数：{attempt + 1}'
             raise failure from error
 
@@ -132,7 +132,7 @@ def is_checkout(project):
     if not (project / '.git').exists():
         return False
     if Path(git(project, 'rev-parse', '--show-toplevel')).resolve() != project.resolve():
-        raise ValueError('这个文件夹不是独立的 SP 安装，请重新下载安装。')
+        raise ValueError('这个文件夹不是独立的 Skill Pilot 安装，请重新下载安装。')
     return True
 
 
@@ -194,7 +194,7 @@ def record_installation(project=PROJECT, revision='', date='', files=None):
 def installed(project):
     if is_checkout(project):
         if git(project, 'status', '--porcelain', '--untracked-files=normal'):
-            raise ValueError('SP 程序文件有本地改动，已保留当前版本。请先另存或恢复这些改动，再检查更新。')
+            raise ValueError('Skill Pilot 程序文件有本地改动，已保留当前版本。请先另存或恢复这些改动，再检查更新。')
         return {'files': bundle_files(project), 'revision': git(project, 'rev-parse', 'HEAD'),
                 'date': git(project, 'show', '-s', '--format=%cI', 'HEAD'), 'checkout': True}
     data = read_record(project)
@@ -202,7 +202,7 @@ def installed(project):
     for name, expected in official_files.items():
         path = safe_path(project, name)
         if not path.is_file() or stamp(path) != expected:
-            raise ValueError('SP 程序文件有本地改动，已保留当前版本。请先另存或恢复这些改动，再检查更新。')
+            raise ValueError('Skill Pilot 程序文件有本地改动，已保留当前版本。请先另存或恢复这些改动，再检查更新。')
     return {**data, 'files': official_files, 'checkout': False}
 
 
@@ -254,7 +254,7 @@ def check(home, project=PROJECT):
         if (git(project, 'status', '--porcelain', '--untracked-files=normal')
                 or git(project, 'rev-parse', 'HEAD') != before['revision']
                 or end_build['version'] != start_build['version']):
-            raise ValueError('SP 程序文件在检查期间发生了改动，已保留当前版本。请先确认本地文件后再重新检查更新。')
+            raise ValueError('Skill Pilot 程序文件在检查期间发生了改动，已保留当前版本。请先确认本地文件后再重新检查更新。')
     elif not before['checkout']:
         # A ZIP installed for the first time has no recorded revision. Compare
         # the official file list and blob identities without downloading content.
@@ -513,7 +513,7 @@ def apply(review, home, project=PROJECT):
         raise ValueError('请先下载或导入更新包。')
     before = installed(project)
     if before != review['before']:
-        raise ValueError('SP 程序文件已经变了，请重新检查更新。')
+        raise ValueError('Skill Pilot 程序文件已经变了，请重新检查更新。')
     candidate = Path(review['candidate'])
     if bundle_files(candidate) != review['files']:
         raise ValueError('下载的文件已经变了，请重新下载或导入更新包。')
@@ -522,7 +522,7 @@ def apply(review, home, project=PROJECT):
     for name in names:
         path = safe_path(project, name)
         if name not in before['files'] and path.exists():
-            raise ValueError('新版与这个文件夹里的其他文件重名，已保留原文件。请换一个文件夹重新安装 SP。')
+            raise ValueError('新版与这个文件夹里的其他文件重名，已保留原文件。请换一个文件夹重新安装 Skill Pilot。')
     backup = Path(tempfile.mkdtemp(prefix='skill-pilot-self-backup-')).resolve()
     retain_backup = False
     try:
@@ -537,20 +537,20 @@ def apply(review, home, project=PROJECT):
             entries = windows_entries(home)
         for index, entry in enumerate(entries):
             if entry.is_symlink() or any(p.is_symlink() for p in entry.parents if p.is_relative_to(home)):
-                raise ValueError('SP 启动入口指向了其他位置，请重新安装后再升级。')
+                raise ValueError('Skill Pilot 启动入口指向了其他位置，请重新安装后再升级。')
             if entry.is_dir():
                 copytree(entry, backup / str(index), symlinks=True)
             elif entry.exists():
                 shutil.copy2(entry, backup / str(index))
         # Recheck after staging/backup: edits made while downloading remain intact.
         if installed(project) != before:
-            raise ValueError('SP 程序文件已经变了，请重新检查更新。')
+            raise ValueError('Skill Pilot 程序文件已经变了，请重新检查更新。')
         changed = False
         try:
             if before['checkout']:
                 git(project, 'fetch', '--no-tags', str(candidate), review['target'])
                 if installed(project) != before:
-                    raise ValueError('SP 程序文件已经变了，请重新检查更新。')
+                    raise ValueError('Skill Pilot 程序文件已经变了，请重新检查更新。')
                 git(project, 'merge', '--ff-only', '--no-edit', review['target'])
                 changed = True
             else:

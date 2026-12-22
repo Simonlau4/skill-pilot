@@ -40,8 +40,11 @@ def git(directory, *args, timeout=120, input=None):
 
 def parse_url(url):
     parsed = urllib.parse.urlsplit(url)
-    if parsed.username or parsed.password or parsed.query or parsed.fragment:
+    if parsed.username or parsed.password:
         raise ValueError('请使用不带登录信息的仓库链接。')
+    # Copied from the address bar: "?tab=readme-ov-file" and "#readme" only say what was on screen.
+    if parsed.scheme == 'https' and parsed.netloc == 'www.github.com':
+        parsed = parsed._replace(netloc='github.com')
     if parsed.scheme == 'file' and not parsed.netloc:
         return url, None, ''
     parts = urllib.parse.unquote(parsed.path).strip('/').split('/')
@@ -54,9 +57,19 @@ def parse_url(url):
     if len(parts) == 2:
         return clone_url, repo, ''
     if len(parts) < 4 or parts[2] != 'tree':
-        raise ValueError('请使用仓库链接或 tree 文件夹链接。')
+        raise ValueError('请粘贴 GitHub 仓库主页，或技能文件夹页面的链接。')
     return clone_url, repo, '/'.join(parts[3:])
 
+
+
+def folder_link(url):
+    """The link to a skill's folder: a link to its SKILL.md page means the folder it sits in."""
+    url = url.strip().rstrip('/')
+    parsed = urllib.parse.urlsplit(url)
+    parts = parsed.path.strip('/').split('/')
+    if len(parts) >= 5 and parts[2] == 'blob' and parts[-1] == 'SKILL.md':
+        return urllib.parse.urlunsplit(parsed._replace(path='/' + '/'.join([*parts[:2], 'tree', *parts[3:-1]])))
+    return url
 
 
 def link_identifier(url):
@@ -67,11 +80,7 @@ def link_identifier(url):
     """
     if not isinstance(url, str) or len(url) > 500:
         raise ValueError('请粘贴 GitHub 仓库链接或技能文件夹链接。')
-    url = url.strip().rstrip('/')
-    parts = urllib.parse.urlsplit(url).path.strip('/').split('/')
-    if len(parts) >= 5 and parts[2] == 'blob' and parts[-1] == 'SKILL.md':
-        url = url[:url.rindex('/blob/')] + '/tree/' + '/'.join(parts[3:-1])
-    _, repository, suffix = parse_url(url)
+    _, repository, suffix = parse_url(folder_link(url))
     if not repository or not re.fullmatch(r'[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+', repository):
         raise ValueError('请粘贴 GitHub 仓库链接或技能文件夹链接。')
     if suffix and not re.fullmatch(r'[^\s?#%\\]+', suffix):
@@ -95,7 +104,7 @@ def safe_skill(path):
 
 
 def inspect(url):
-    clone_url, repository, suffix = parse_url(url)
+    clone_url, repository, suffix = parse_url(folder_link(url))
     temporary = Path(tempfile.mkdtemp(prefix='skill-pilot-install-')).resolve()
     checkout = temporary / 'repo'
     try:
@@ -210,7 +219,7 @@ def search_code(name):
         lock.seek(0)
         recent = [t for t in json.loads(lock.read() or '[]') if time.time() - t < 60]
         if len(recent) >= 10:
-            raise ValueError('来源搜索次数已到本分钟上限，请稍后重新收编。')
+            raise ValueError('来源搜索次数已到本分钟上限，请稍后重新统一管理。')
         recent.append(time.time())
         lock.seek(0); lock.truncate(); json.dump(recent, lock); lock.flush()
         query = urllib.parse.urlencode({'q': f'"name: {name}" filename:SKILL.md', 'per_page': 30})
@@ -339,7 +348,7 @@ def verify_source(
                 for component in (() if folder == '.' else manifest_path.parent.parts):
                     tree = api(f'repos/{repo}/git/trees/{upstream}')
                     if tree.get('truncated'):
-                        raise ValueError('上游文件清单没有读完整，请稍后重新收编。')
+                        raise ValueError('上游文件清单没有读完整，请稍后重新统一管理。')
                     upstream = next((e['sha'] for e in tree['tree'] if e['path'] == component and e['type'] == 'tree'), None)
                     if upstream is None:
                         break

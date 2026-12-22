@@ -16,7 +16,7 @@ def normalize(source):
                 not re.fullmatch(r'[0-9a-f]{64}', str(team.get('version', ''))) or
                 not isinstance(team.get('member_name'), str) or
                 team.get('key') != 'team:' + team['member'] + ':' + team['name']):
-            raise ValueError('团队商店的来源记录不完整，请重新装上这个技能。')
+            raise ValueError('团队商店的来源记录不完整，请重新安装这个技能。')
         return {'kind': 'team', 'label': '团队商店 · ' + team['member_name'],
                 **{k: team[k] for k in ('member', 'member_name', 'name', 'version', 'key')}}
     if text == '自制':

@@ -100,6 +100,26 @@ class AdoptionTests(HomeCase):
         self.assertIn('上限', skills['missing']['source']['evidence'])
         self.assertTrue((self.home / '.codex/skills/missing').is_symlink())
 
+    def test_sources_found_beforehand_are_used_only_for_the_same_content(self):
+        for name in ('same', 'edited'):
+            write_skill(self.home / '.codex/skills' / name, name, name)
+        asked = []
+
+        def verify(path, name):
+            asked.append(name)
+            return {'source': f'https://github.com/test/{name}-{asked.count(name)}'}
+        with patch.object(github, 'verify_source', side_effect=verify):
+            sources = operations.absorb_sources(self.home)
+            self.assertEqual(sorted(asked), ['edited', 'same'])
+            self.assertFalse((self.home / '.codex/skills/same').is_symlink(), '查来源不能改文件')
+            self.assertEqual(operations.load(self.home)[1]['skills'].keys() & {'same', 'edited'}, set())
+            write_skill(self.home / '.codex/skills/edited', 'edited', 'changed while looking')
+            operations.absorb(all_skills=True, home=self.home, sources=sources)
+        self.assertEqual(sorted(asked), ['edited', 'edited', 'same'], '内容没变的不再查第二次，变了的要重新查')
+        skills = operations.load(self.home)[1]['skills']
+        self.assertEqual(skills['same']['source']['source'], 'https://github.com/test/same-1')
+        self.assertEqual(skills['edited']['source']['source'], 'https://github.com/test/edited-2')
+
     def test_commits_leave_no_housekeeping_running_during_the_next_backup(self):
         write_skill(self.home / '.codex/skills/later', 'later')
         with patch.object(github, 'verify_source', return_value={'source': '自制'}), \

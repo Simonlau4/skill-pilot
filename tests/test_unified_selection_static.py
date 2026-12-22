@@ -53,7 +53,7 @@ context.renderCleanupActionBar();
 assert.strictEqual(last().text, '已选 3 个技能，其中 2 个不在当前列表');
 assert.ok(last().note.startsWith('下面的操作也会包括这 2 个。'));
 const labels = JSON.parse(JSON.stringify(last().buttons.map(b => b.label)));
-assert.deepStrictEqual(labels, ['全部取消', '只留当前列表的 1 个', '删除 (3)', '确认撤下 (3)']);
+assert.deepStrictEqual(labels, ['全部取消', '只留当前列表的 1 个', '删除 (3)', '撤下 (3)']);
 // 确认框文字和名单标注
 assert.strictEqual(api.cleanupHiddenLine(api.cleanupHidden(['a', 'b', 'c']), '删除'), '其中 2 个不在当前列表（被搜索或筛选隐藏），也会一并删除。');
 assert.deepStrictEqual(JSON.parse(JSON.stringify(api.cleanupConfirmItems(['a', 'b'], ['a']))), [{name: 'a', note: '不在当前列表'}, {name: 'b', note: ''}]);
@@ -142,24 +142,24 @@ const label = text => bar.buttons.find(b => b.label.startsWith(text));
 changes = [{skill: 'a', agent: 'codex', enabled: true}];
 context.state.pending = {conflicts: [{skill: 'a', agent: 'codex', message: 'x'}, {skill: 'a', agent: 'codex', message: 'y'}]};
 context.renderSkillsActionBar();
-assert.strictEqual(bar.note, '有 1 处走不通，原因已在下方标出；放弃这几处即可。');
-assert.ok(label('放弃走不通的 1 处'));
+assert.strictEqual(bar.note, '有 1 处无法应用，原因已在下方标出；去掉这几处即可。');
+assert.ok(label('去掉这 1 处'));
 assert.strictEqual(label('应用更改').disabled, true);
 // 三处里一处走不通：其余 2 处。
 changes = [{skill: 'a', agent: 'codex', enabled: true}, {skill: 'b', agent: 'codex', enabled: true}, {skill: 'c', agent: 'codex', enabled: false}];
 context.renderSkillsActionBar();
-assert.strictEqual(bar.note, '有 1 处走不通，原因已在下方标出；放弃这几处后会重新核对其余 2 处。');
-assert.strictEqual(label('放弃走不通的').disabled, false);
+assert.strictEqual(bar.note, '有 1 处无法应用，原因已在下方标出；去掉这几处后会重新核对其余 2 处。');
+assert.strictEqual(label('去掉这').disabled, false);
 // 忙碌时放弃按钮也置灰。
 context.writeBusy = {kind: 'job'};
 context.renderSkillsActionBar();
-assert.strictEqual(label('放弃走不通的').disabled, true);
+assert.strictEqual(label('去掉这').disabled, true);
 context.writeBusy = null;
 // 没有冲突：照常可应用。
 context.state.pending = {conflicts: []};
 context.renderSkillsActionBar();
 assert.strictEqual(label('应用更改 (3)').disabled, false);
-assert.ok(!label('放弃走不通的'));
+assert.ok(!label('去掉这'));
 
 // 推荐选择：已选里有不在搜索结果的，写明数量。
 context.storeCandidates = [{name: 'x'}, {name: 'y'}, {name: 'z'}];
@@ -224,7 +224,7 @@ class UnifiedSelectionStaticTests(unittest.TestCase):
         self.assertIn('blocked.size > 0 || assignmentSubmitting', source)
         self.assertIn("cleanupHiddenLine(hidden, '撤下')", source)
         self.assertIn("cleanupHiddenLine(hidden, '删除')", source)
-        self.assertIn("cleanupHiddenLine(cleanupHidden(skills), '恢复')", source)
+        self.assertIn("cleanupHiddenLine(hidden, '恢复')", source)
         self.assertIn('仍会一起推荐', source)
         # 批量选择相关的按钮在保存期间立刻变灰，不用等页面重画。
         locks = source[source.index('const WRITE_LOCK_SELECTORS = ['):source.index('];', source.index('const WRITE_LOCK_SELECTORS = ['))]

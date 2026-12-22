@@ -375,7 +375,7 @@ class LabelsTests(unittest.TestCase):
 
     def test_plain_errors_and_no_redirected_key(self):
         self.configure()
-        messages = {401: 'API key 不对', 403: 'API key 不对', 404: '服务地址或模型名不对',
+        messages = {401: 'AI 服务的密钥不对', 403: 'AI 服务的密钥不对', 404: '服务地址或模型名不对',
                     402: '余额不足', 429: '余额不足', 500: '错误码 500', 302: '错误码 302'}
         for code, message in messages.items():
             with self.subTest(code=code):
@@ -424,7 +424,7 @@ class BatchTests(unittest.TestCase):
         progress = {'running': True}
         labels.run(self.home, 'missing', progress)
         self.assertEqual((progress['done'], progress['total']), (5, 12))
-        self.assertIn('API key 不对', progress['error'])
+        self.assertIn('AI 服务的密钥不对', progress['error'])
         self.assertNotIn(KEY, json.dumps(progress))
         self.assertEqual(len(labels.read(self.home)[0]['skills']), 5)
         first = json.loads(self.ai.calls[0]['body']['messages'][1]['content'])

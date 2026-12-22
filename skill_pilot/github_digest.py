@@ -21,7 +21,7 @@ CACHE_LIMIT = 40
 CACHE_FILE = 'github-digests.json'
 DOWNLOAD_ERROR = '暂时没能下载 GitHub 原文，请稍后重试。'
 SAVE_ERROR = '中文介绍没能保存，请检查文件夹权限后重试。'
-BATCH_ERRORS = {'API key 不对或没有权限，请到服务商后台核对。',
+BATCH_ERRORS = {'AI 服务的密钥不对或没有权限，请到服务商后台核对。',
                 '服务地址或模型名不对，请核对。', '余额不足或请求太频繁，请稍后再试。'}
 SERVICE_ERRORS = BATCH_ERRORS | {labels.PARSE_ERROR, labels.BUSY, labels.SLOW,
                                labels.CERTIFICATE_ERROR, labels.CERTIFICATE_CONFIG_ERROR,

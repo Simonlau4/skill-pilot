@@ -11,9 +11,14 @@ class ExternalSkillsStaticTests(unittest.TestCase):
         script = extract_function(source, 'function renderNewSkills(') + r'''
 const elements = new Map();
 const $ = id => {
-  if (!elements.has(id)) elements.set(id, {});
+  if (!elements.has(id)) elements.set(id, {
+    attributes: new Map(),
+    setAttribute(name, value) { this.attributes.set(name, value); },
+    removeAttribute(name) { this.attributes.delete(name); },
+  });
   return elements.get(id);
 };
+let absorbing = false;
 const hint = () => '';
 const escape = value => value;
 const pathLabel = value => value;
@@ -25,8 +30,8 @@ if (!$('new-banner').hidden) fail('没有独立副本时不应显示提醒');
 const fresh = {name: 'new', relative: '.codex/skills/new', registered: false};
 state.table.new_skills = [fresh, {...fresh, relative: '.claude/skills/new'}];
 renderNewSkills();
-if ($('new-text').innerHTML !== '发现 1 个未纳入管理的新技能') fail('多份新技能应只算一个');
-if ($('new-absorb').textContent !== '一键收编') fail('新技能收编入口不应改变');
+if ($('new-text').innerHTML !== '发现 1 个还没统一管理的新技能') fail('多份新技能应只算一个');
+if ($('new-absorb').textContent !== '统一管理') fail('新技能和已有技能用同一个说法');
 const existing = {name: 'existing', relative: '.codex/skills/existing', registered: true, same_content: true};
 state.table.new_skills = [];
 state.table.changed_skills = [existing, {...existing, relative: '.claude/skills/existing', same_content: false}];
@@ -40,6 +45,13 @@ if (!$('new-absorb').disabled) fail('正在写入时应保持禁用');
 writeBusy = null;
 renderNewSkills();
 if ($('new-absorb').disabled) fail('写入结束后应重新启用按钮');
+absorbing = true;
+renderNewSkills();
+if (!$('new-absorb').disabled || $('new-absorb').attributes.get('aria-busy') !== 'true') fail('正在查来源时不能重复点');
+if (!$('new-text').innerHTML.includes('可以先忙别的')) fail('查来源要等一会儿，应说明不用等在这里');
+absorbing = false;
+renderNewSkills();
+if ($('new-absorb').disabled || $('new-absorb').attributes.has('aria-busy')) fail('查完应恢复');
 state.table.write_allowed = false;
 renderNewSkills();
 if (!$('new-absorb').disabled) fail('只读时不能统一管理');
@@ -47,7 +59,7 @@ state.table.write_allowed = true;
 if (!$('new-list').innerHTML.includes('内容相同') || !$('new-list').innerHTML.includes('内容有变化')) fail('应显示各副本的内容状态');
 state.table.new_skills = [fresh];
 renderNewSkills();
-if ($('new-text').innerHTML !== '发现 1 个未纳入管理的新技能；1 个已有技能出现外部副本') fail('混合出现时应分别计数');
+if ($('new-text').innerHTML !== '发现 1 个还没统一管理的新技能；1 个已有技能出现外部副本') fail('混合出现时应分别计数');
 for (const path of ['.codex/skills/new', '.codex/skills/existing', '.claude/skills/existing']) {
   if (!$('new-list').innerHTML.includes(path)) fail('明细不能遗漏副本位置');
 }
@@ -70,7 +82,7 @@ const $ = id => {
 const inputs = [{value: ''}, {value: 'store'}];
 const document = {querySelectorAll: () => inputs};
 let absorbReview = {revision: 'reviewed', skills: ['one', 'two']};
-let writeBusy = null;
+let writeBusy = null, absorbSources = Promise.resolve();
 const state = {table: {write_allowed: true, revision: 'changed-after-review'}};
 const assert = (value, message) => {if (!value) throw Error(message);};
 renderAbsorbApply();

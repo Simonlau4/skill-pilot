@@ -3,6 +3,7 @@ import subprocess
 import unittest
 
 from tests.test_detail_focus_static import STATIC, extract_function
+from tests.test_team_static import block
 
 
 class MotionStaticTests(unittest.TestCase):
@@ -12,10 +13,13 @@ class MotionStaticTests(unittest.TestCase):
 
     def test_selection_interruption_resize_and_reduced_motion(self):
         source = (STATIC / 'app.js').read_text()
-        function = extract_function(source, 'function glideSelection(')
+        function = '\n'.join(block(source, name) for name in (
+            'function motionToken(', 'function play(', 'function glideSelection('))
         self.run_script(r"""
 const assert = require('node:assert/strict');
-const selectionMotions = new WeakMap();
+const selectionMotions = new WeakMap(), motionTokens = new Map();
+const motionMs = name => parseFloat(motionToken(`--motion-${name}`)) || 0;
+const getComputedStyle = () => ({getPropertyValue: name => ({'--motion-move': '320ms', '--ease-spring': 'ease-out'}[name] || '')});
 let reduced = false, painted = null, observer;
 const prefersReducedMotion = () => reduced;
 const animations = [];
@@ -82,12 +86,13 @@ assert.equal(observer.disconnected, true, '移除目录后应停止观察尺寸'
 
     def test_render_keeps_switch_and_selection_plate_without_duplicate_update_buttons(self):
         source = (STATIC / 'app.js').read_text()
-        function = extract_function(source, 'function renderButtons(')
+        function = '\n'.join(block(source, name) for name in ('function updateNode(', 'function renderButtons('))
         self.run_script(r"""
 const assert = require('node:assert/strict');
 function button(attributes = {}, html = '') {
   return {
-    values: {...attributes}, innerHTML: html,
+    values: {...attributes}, innerHTML: html, nodeType: 1, nodeName: 'BUTTON', children: [], childNodes: [],
+    isEqualNode(other) {return JSON.stringify(this.values) === JSON.stringify(other.values);},
     classList: {contains(name) {return attributes.class === name;}},
     get attributes() {return Object.entries(this.values).map(([name, value]) => ({name, value}));},
     getAttribute(name) {return this.values[name] ?? null;},

@@ -629,7 +629,7 @@ class GitHubQueueTests(unittest.TestCase):
         download.assert_not_called()
         self.assertEqual(self.ok('/api/jobs')['items'], [])
         status, result = self.request('/api/team/queue', {'links': ['https://github.com/other/one', 'https://github.com/other/one/pulls']})
-        self.assertEqual(result['error'], '有链接无法识别：第 2 个：请使用仓库链接或 tree 文件夹链接。')
+        self.assertEqual(result['error'], '有链接无法识别：第 2 个：请粘贴 GitHub 仓库主页，或技能文件夹页面的链接。')
 
     def test_pasted_link_and_trending_install_of_the_same_repository_share_one_job(self):
         with patch.object(github, 'inspect', return_value=self.review('acme-new')):
@@ -659,7 +659,11 @@ class GitHubLinkIdentifierTests(unittest.TestCase):
     def test_short_forms(self):
         for url, expected in [('https://github.com/a/b', 'a/b'), ('https://github.com/a/b.git', 'a/b'),
                               ('https://github.com/a/b/', 'a/b'), ('https://github.com/a/b/tree/main/s/x', 'a/b/tree/main/s/x'),
-                              ('https://github.com/a/b/blob/main/s/x/SKILL.md', 'a/b/tree/main/s/x')]:
+                              ('https://github.com/a/b/blob/main/s/x/SKILL.md', 'a/b/tree/main/s/x'),
+                              # 从地址栏复制来的：后面带着「停在哪一段、哪个页签」。
+                              ('https://github.com/a/b#readme', 'a/b'), ('https://github.com/a/b?tab=readme-ov-file', 'a/b'),
+                              ('https://www.github.com/a/b', 'a/b'),
+                              ('https://github.com/a/b/blob/main/s/x/SKILL.md?plain=1#L3', 'a/b/tree/main/s/x')]:
             self.assertEqual(github.link_identifier(url), expected)
         for url in ('https://github.com/a/b/issues/3', 'https://github.com/a/b/blob/main/README.md', 'https://gitlab.com/a/b',
                     'file:///tmp/x', 'http://github.com/a/b', 'https://github.com/a/b/tree/main/x%20y',

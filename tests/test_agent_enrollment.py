@@ -201,7 +201,7 @@ vm.runInContext('let joinPlan = null;\n' +
   source.slice(source.indexOf("$('join-apply').addEventListener"), source.indexOf('/* ==================== 技能详情')), context);
 (async () => {
   await vm.runInContext("showJoinPreview([{name:'手动工具', skill_root:'.joint/skills'}])", context);
-  assert.strictEqual(elements['join-message'].textContent, '0 个技能会登记给 手动工具、关联工具。');
+  assert.strictEqual(elements['join-message'].textContent, '0 个技能会分配给 手动工具、关联工具。');
   await listeners['join-apply']({currentTarget:{}});
   assert.strictEqual(sent[1].path, '/api/agents/join/apply');
   assert.strictEqual(JSON.stringify(sent[1].body.agents), JSON.stringify(sent[0].body.agents));

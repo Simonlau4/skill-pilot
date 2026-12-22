@@ -27,6 +27,23 @@
       window.dispatchEvent(new CustomEvent('diagnostic-error', {detail: result}));
     } catch { /* Recording a browser error must never cause another one. */ }
   };
-  window.addEventListener('error', event => capture(event.error || event.message, event));
+  // The page is useless without app.js: reload once by itself, then say what to do.
+  const reloadForScript = script => {
+    if (script.tagName !== 'SCRIPT' || !/\/app\.js\?/.test(script.src)) return;
+    let again = false;
+    try {
+      again = !sessionStorage.getItem('reloaded-for-script');
+      sessionStorage.setItem('reloaded-for-script', '1');
+    } catch { /* Without storage a reload could loop, so only show the message. */ }
+    if (again) { location.reload(); return; }
+    const box = document.getElementById('home-loading') || document.body;
+    box.hidden = false;
+    box.textContent = '页面没有加载完整，请刷新重试。';
+  };
+  // Listening in the capture phase also sees files that failed to load; those carry the element as target.
+  window.addEventListener('error', event => {
+    if (event.target?.tagName) reloadForScript(event.target);
+    else return capture(event.error || event.message, event);
+  }, true);
   window.addEventListener('unhandledrejection', event => capture(event.reason));
 })();

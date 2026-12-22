@@ -179,7 +179,7 @@ def guard_project(path, project_root, home, *, recorded_root=False):
         raise ValueError('当前处于只读模式，文件没有改动。')
     root = validate_project_root(str(project_root), home, stored=True)
     if not recorded_root and not any(root_for(r['path'], home) == root for r in load(home)):
-        raise ValueError('请先登记项目文件夹。')
+        raise ValueError('请先添加项目文件夹。')
     return _slot(Path(path), root)
 
 
@@ -518,7 +518,7 @@ def manage(action, home, *, project=None, path=None, name=None, confirmed=False,
             other = root_for(row['path'], home)
             other_key, root_key = _path_key(other), _path_key(root)
             if other_key == root_key or row['name'].casefold() == title.strip().casefold():
-                raise ValueError('这个项目位置或名称已经登记。')
+                raise ValueError('这个文件夹或名称已经添加过了。')
             if other_key.is_relative_to(root_key) or root_key.is_relative_to(other_key):
                 warnings.append(f'与「{row["name"]}」是父子目录，有些 Agent 会同时读取上级项目的技能。')
         entries = _entry_rows(home, root, registry['skills'])
@@ -537,7 +537,7 @@ def manage(action, home, *, project=None, path=None, name=None, confirmed=False,
         warnings.extend(_git_warning(root))
     if old and not root_for(old['path'], home).is_dir():
         warnings.append('原项目文件夹未找到，无法清理原位置的入口。')
-    message = {'add': '登记项目', 'move': '更改项目位置', 'remove': '移除项目登记'}[action]
+    message = {'add': '添加项目', 'move': '更改项目位置', 'remove': '移除项目'}[action] + f"「{candidate['name']}」"
     evidence = hashlib.sha256(json.dumps([revision, action, str(root), candidate['name'], entries],
                                           ensure_ascii=False).encode()).hexdigest()
     view = {'project': candidate, 'copies': entries, 'warnings': warnings, 'revision': evidence, 'message': message}

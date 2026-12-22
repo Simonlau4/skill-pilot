@@ -144,7 +144,10 @@ if (cleanupJobFor('acme-b')) fail('任务结束后不应再覆盖清理行');
     def test_submit_job_adds_confirmed_body_and_handles_duplicate_and_blocked(self):
         app = source()
         parts = [
+            line(app, 'const JOB_ACTIVE = '),
+            line(app, 'const jobActive = '),
             block(app, 'function adoptJob('),
+            block(app, 'function announceQueued('),
             block(app, 'async function submitJob('),
         ]
         script = r'''
@@ -166,6 +169,7 @@ async function api(path, body) {
   };
 }
 const withBusy = (button, label, work) => work();
+const number = value => String(value);
 const toast = item => toasts.push(item);
 const renderJobs = () => {};
 const renderJobState = () => {};
@@ -185,12 +189,17 @@ function fail(message) { console.error(message); process.exit(1); }
   if (body.confirmed !== true) fail('提交必须带 confirmed: true');
   if (body.kind !== 'install' || body.review_id !== 'one') fail('提交参数没有原样带上');
   if (JSON.stringify(body.skills) !== '["acme-example"]') fail('技能列表没有带上');
-  if (toasts.at(-1).text !== '已加入队列') fail('提交成功应提示已加入队列');
+  if (toasts.length) fail('前面没有别的任务时马上就做，不用再弹一条「已加入队列」：' + JSON.stringify(toasts));
   if (state.jobs.length !== 1 || state.jobs[0].id !== 'job-1') fail('提交成功后应立刻显示这项任务');
 
   await submitJob({kind: 'install', review_id: 'duplicate', skills: ['acme-example'], agents: []}, {});
   if (toasts.at(-1).text !== '这项已在队列中') fail('重复提交应提示这项已在队列中');
   if (state.jobs.length !== 1) fail('重复提交不应再加一条');
+
+  state.jobs = [{id: 'busy', kind: 'update', status: 'running'}, {id: 'old', kind: 'update', status: 'done'}];
+  await submitJob({kind: 'install', review_id: 'queued', skills: ['acme-example'], agents: []}, {});
+  if (toasts.at(-1).text !== '已加入队列，前面还有 1 项') fail('前面有任务时应说清要等几项：' + toasts.at(-1).text);
+  if (state.jobs.length !== 3) fail('排队的任务也应立刻显示');
 
   const blocked = await submitJob({kind: 'install', review_id: 'blocked', skills: ['acme-example'], agents: []}, {});
   if (blocked !== null) fail('提交失败应返回 null');
@@ -293,7 +302,7 @@ if (pendingCalls !== 1 || skillBarCalls !== 1) fail('回到技能页后应照常
         self.assertIn("document.body.classList.remove('jobs-open')", close_panel)
 
         css = (STATIC / 'app.css').read_text()
-        rule = re.search(r'body\.jobs-open \.toasts\s*\{([^}]*)\}', css)
+        rule = re.search(r'body\.jobs-open \.notices\s*\{([^}]*)\}', css)
         self.assertIsNotNone(rule, '任务列表打开时提示条的层级没有单独处理')
         self.assertIn('z-index: calc(var(--z-header) - 1)', rule.group(1))
         # 任务入口所在的页头比这个临时层级高，任务列表的标题和关闭按钮才不会被提示条挡住。
@@ -311,6 +320,8 @@ if (pendingCalls !== 1 || skillBarCalls !== 1) fail('回到技能页后应照常
             block(app, 'function buildToastSkillChips('),
             block(app, 'function renderToastReport('),
             block(app, 'function setToastReminder('),
+            line(app, 'const TOAST_MAX = '),
+            block(app, 'function showToast('),
             block(app, 'function toast('),
             block(app, 'function jobStatusLine('),
             block(app, 'function jobCardStatusLine('),
@@ -370,6 +381,8 @@ const toasts = makeEl('div');
 const document = {createElement: makeEl};
 const $ = id => id === 'toasts' ? toasts : makeEl('div');
 function autoDismiss() {}
+const rearrange = (box, keyOf, change) => change();
+const takeAway = item => item.remove();
 function appendFeedback(el, id) { if (id) el.insertAdjacentHTML('beforeend', `<button data-feedback="${id}">反馈问题</button>`); }
 
 // 1. Partial update with 4 succeeded and 5 failed for the same reason -> grouped into 1 reason block.

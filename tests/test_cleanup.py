@@ -45,7 +45,7 @@ class CleanupTests(unittest.TestCase):
         view = cleanup.preview(['unknown', 'dsh-only', 'candidate', 'candidate'], self.home)
         self.assertEqual(set(view), {'skills', 'message', 'dependency_warnings', 'path_warnings', 'revision'})
         self.assertEqual(view['skills'], ['candidate', 'dsh-only', 'unknown'])
-        self.assertEqual(view['message'], '从所有 agent 撤下 3 个技能')
+        self.assertEqual(view['message'], '从所有 Agent 撤下 3 个技能')
         self.assertEqual(view['dependency_warnings'], [])
         self.assertEqual(cleanup.list_withdrawn(self.home)['withdrawn'], [])
         self.assertEqual(self.fingerprint(), before)

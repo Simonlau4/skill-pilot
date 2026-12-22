@@ -147,7 +147,7 @@ def preview(home=None, agent_ids=None):
                 if agent_ids is None else sorted(set(agent_ids)))
     known = {p["id"] for p in catalog}
     if not selected or not set(selected) <= known:
-        raise ValueError("请至少选择一个有接入档案的 agent。")
+        raise ValueError("请至少选择一个有接入档案的 Agent。")
     profiles.require_shared(selected, catalog, home=home)
     before = visibility(home)
     lock_path = home / ".agents/.skill-lock.json"
@@ -229,7 +229,7 @@ def preview(home=None, agent_ids=None):
             if (home / relative).exists():
                 skipped.append({"path": str(home / relative), "reason": "内置、插件或桌面同步目录，只查看"})
         if p["id"] not in selected:
-            skipped.extend({"path": str(home / r), "reason": "未选中的 agent，保留原样"} for r in p["skill_roots"])
+            skipped.extend({"path": str(home / r), "reason": "未选中的 Agent，保留原样"} for r in p["skill_roots"])
     for relative in profiles.readonly_roots(home) | {r for r, _ in profiles.CATALOG['classified_roots']}:
         if (home / relative).exists() and str(home / relative) not in {s['path'] for s in skipped}:
             skipped.append({"path": str(home / relative), "reason": "未接入或只读的目录，保留原样"})
@@ -491,20 +491,20 @@ def apply(plan_id, home=None, agent_ids=None, choices=None, sources=None):
             env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
             env.update(HOME=str(home), GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull)
             for arguments in (["init", "-q"], ["add", "."],
-                              ["-c", "user.name=Skill Pilot", "-c", "user.email=local@skill-pilot.invalid", "-c", "commit.gpgsign=false", "commit", "--allow-empty", "-qm", "首次收进统一仓库"]):
+                              ["-c", "user.name=Skill Pilot", "-c", "user.email=local@skill-pilot.invalid", "-c", "commit.gpgsign=false", "commit", "--allow-empty", "-qm", "首次收进技能库"]):
                 # Detached git housekeeping would still be changing files while the next operation backs them up.
                 subprocess.run(["git", "-c", "maintenance.autoDetach=false", "-c", "gc.autoDetach=false",
                                 "-C", str(store), *arguments], env=env, check=True, capture_output=True)
             after = visibility(home)
             for agent, original in plan["before"].items():
                 if any(after[agent][k] != original[k] for k in ("available", "automatic")):
-                    raise ValueError("整理后有 agent 能看到的技能名单变了")
+                    raise ValueError("整理后有 Agent 能看到的技能名单变了")
                 for name in original["available"]:
                     expected = ([registry['skills'][name]['base_digest']] if name in chosen and agent in plan["agents"]
                                 else original["versions"][name])
                     if after[agent]["versions"][name] != expected:
                         raise ValueError("整理后的内容与核对页选择不一致")
-            return {"backup_id": snapshot["backup_id"], "message": "整理完成，各 agent 的技能名单已核对一致。",
+            return {"backup_id": snapshot["backup_id"], "message": "整理完成，各 Agent 的技能名单已核对一致。",
                     "changed_entries": len(changed), "after": after,
                     "normalization": {n: s['normalization'] for n, s in registry['skills'].items()}}
         except Exception as error:

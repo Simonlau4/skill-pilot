@@ -213,7 +213,7 @@ class ProjectsTests(unittest.TestCase):
         from shutil import rmtree
         self.addCleanup(rmtree, review['temporary'])
         self.assertEqual(review['total'], 1)
-        with self.assertRaisesRegex(ValueError, '仍有项目入口'):
+        with self.assertRaisesRegex(ValueError, '仍有项目在用'):
             external.preview('example', self.home)
         registry = operations.load(self.home)[1]
         rows = team._candidates(self.home, registry, {'id': 'fixture'}, [])

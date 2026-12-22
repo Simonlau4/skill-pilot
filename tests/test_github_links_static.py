@@ -110,7 +110,7 @@ const plain = value => JSON.parse(JSON.stringify(value));
   ];
   html = linkBatchCard(linkBatch, true);
   assert.ok(html.includes('正在安装，还剩 2 个链接'), html);
-  assert.ok(html.includes('装好 2 个，1 个已装过，1 个同名保留本机'), html);
+  assert.ok(html.includes('装好 2 个，1 个本来就有，1 个同名保留本机'), html);
   assert.ok(!html.includes('data-link-batch-assign') && !html.includes('data-link-batch-retry'), html);
   // 都结束、有一个失败：装好的和已装过的合在一起去启用，失败的只重试它。
   context.queue[1] = {key: 'github:other/two/tree/main/skills/x', status: 'failed', installed: ['b'], message: '示例下载失败'};
@@ -127,7 +127,7 @@ const plain = value => JSON.parse(JSON.stringify(value));
   // 一个技能也没装上：不给「去启用」。
   context.queue = context.queue.map(item => ({...item, status: 'failed', installed: [], reuse: []}));
   html = linkBatchCard(linkBatch, true);
-  assert.ok(html.includes('这批没有装上技能') && !html.includes('data-link-batch-assign'), html);
+  assert.ok(html.includes('这批没有装成技能') && !html.includes('data-link-batch-assign'), html);
 
   // 去启用：刚装好的不在技能表就先补读，再直接打开「启用到…」。
   context.queue = [{key: 'github:acme/skills', status: 'done', installed: ['a', 'b'], reuse: ['c']}];

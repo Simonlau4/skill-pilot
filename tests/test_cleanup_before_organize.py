@@ -114,6 +114,8 @@ const state = {
 };
 let writeBusy = null;
 let homeVisible = false;
+let cleanupScope = '';
+let cleanupMarkup = "";
 const calls = [];
 const toasts = [];
 function toast(item) { toasts.push(item.text); }
@@ -129,6 +131,7 @@ function escape(value) { return String(value); }
 function nameHtml(value) { return String(value); }
 function tokenText() { return ''; }
 function swatch() { return ''; }
+const swapContent = () => {}, rearrange = (box, keyOf, change) => change();
 function nameOf(id) { return id; }
 function emptyInner(_icon, text) { return text; }
 function icon() { return ''; }
@@ -261,7 +264,7 @@ class ClassList {
   contains(name) { return this.values.has(name); }
 }
 function element(extra = {}) {
-  return {hidden: false, innerHTML: '', textContent: '', classList: new ClassList(), append() {}, querySelector() { return null; }, ...extra};
+  return {hidden: false, innerHTML: '', textContent: '', scrollTop: 0, offsetHeight: 0, children: [], classList: new ClassList(), append() {}, querySelector() { return null; }, ...extra};
 }
 const bar = element({hidden: true});
 const byId = {

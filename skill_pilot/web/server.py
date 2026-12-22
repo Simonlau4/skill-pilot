@@ -200,7 +200,7 @@ def job_parameters(body):
             for c in value)
     if kind == 'team_install':
         if not text(body.get('key')):
-            raise JobInputError('请选择要装上的团队技能。')
+            raise JobInputError('请选择要安装的团队技能。')
         result['key'] = body['key']
         return result
     if kind == 'github_install':
@@ -294,6 +294,7 @@ class Dashboard(ThreadingHTTPServer):
         self.home = Path(inventory.get("home", target_home()))
         extra_sources.ensure(self.home)
         self.install_reviews = session.get('install_reviews', {})
+        self.absorb_sources = {}
         self.team_upload_reviews = session.get('team_upload_reviews', {})
         self.team_suggestion_reviews = session.get('team_suggestion_reviews', {})
         self.replace_reviews = session.get('replace_reviews', {})
@@ -365,7 +366,7 @@ class Dashboard(ThreadingHTTPServer):
             expected_pending = self.program_progress.get('pending_version', '')
             if self.running_version and expected_pending and self.running_version == expected_pending:
                 self._set_program_progress({
-                    'phase': 'latest', 'message': 'SP 已升级到最新版',
+                    'phase': 'latest', 'message': 'Skill Pilot 已升级到最新版',
                     'current_version': self.running_version,
                     'latest_version': self.running_version,
                     'pending_version': '', 'failed_action': '',
@@ -819,7 +820,7 @@ class Dashboard(ThreadingHTTPServer):
 
     def queue_team(self, key, pack_info=None):
         if not isinstance(key, str) or not key.strip():
-            raise ValueError('请选择要装上的技能。')
+            raise ValueError('请选择要安装的技能。')
         with self.jobs_lock:
             self._accept_jobs()
             previous = next((item for item in self.team_queue if item['key'] == key), None)
@@ -1628,7 +1629,7 @@ class Dashboard(ThreadingHTTPServer):
                 'current_version': self.running_version, 'downloaded': downloaded,
                 'phase': 'available' if review['available'] else 'latest',
                 'message': '更新包已校验，可以安装' if downloaded else
-                           '有新版，可以下载更新包' if review['available'] else 'SP 已是最新版本'}
+                           '有新版，可以下载更新包' if review['available'] else 'Skill Pilot 已是最新版本'}
 
     def start_program(self, action, target=None, automatic=False, package=None):
         with self.program_lock:
@@ -1738,7 +1739,7 @@ class Dashboard(ThreadingHTTPServer):
                         phase = 'idle' if automatic else 'error'
                         message = '本地程序文件与官方版本有差异'
                         pending_version = ''
-                        error_text = '' if automatic else 'SP 程序文件与官方版本有差异，已保留当前版本。请先另存或清理本地改动后再检查更新。'
+                        error_text = '' if automatic else 'Skill Pilot 程序文件与官方版本有差异，已保留当前版本。请先另存或清理本地改动后再检查更新。'
                         failed_action = '' if automatic else 'check'
                     elif self.running_version and self.running_version != latest_version:
                         phase = 'ready'
@@ -1748,7 +1749,7 @@ class Dashboard(ThreadingHTTPServer):
                         failed_action = ''
                     elif self.running_version == latest_version:
                         phase = 'latest'
-                        message = 'SP 已是最新版本'
+                        message = 'Skill Pilot 已是最新版本'
                         pending_version = ''
                         error_text = ''
                         failed_action = ''
@@ -1791,7 +1792,7 @@ class Dashboard(ThreadingHTTPServer):
                         return
                     with self.program_lock:
                         if self.program_run_id == run_id:
-                            self._set_program_progress({'message': '正在安装 SP 新版…'})
+                            self._set_program_progress({'message': '正在安装 Skill Pilot 新版…'})
                     result = self_update.apply(apply_review, self.home)
                     applied_review = True
                     pending_version = (result.get('pending_version')
@@ -1804,7 +1805,7 @@ class Dashboard(ThreadingHTTPServer):
                     if result.get('version_verified') is False:
                         if result.get('has_unmanaged_files'):
                             verify_message = '新版已写入，但程序目录存在额外本地文件'
-                            verify_error = 'SP 新版文件已写入，但程序目录里存在未托管的额外文件，版本未能核对一致。请移出额外文件后刷新或重新打开看板。'
+                            verify_error = 'Skill Pilot 新版文件已写入，但程序目录里存在未托管的额外文件，版本未能核对一致。请移出额外文件后刷新或重新打开看板。'
                         else:
                             verify_message = '新版已写入，但未能核实安装后的版本'
                             verify_error = '新版文件已写入，但未能核实安装后的版本，请刷新页面或重新检查。'
@@ -1940,7 +1941,7 @@ class Dashboard(ThreadingHTTPServer):
                                 app_version.set_running_version(applied, date=self.program_progress.get('latest', ''))
                                 diagnostics.sync_running_build()
                                 self._set_program_progress({
-                                    'phase': 'latest', 'message': 'SP 已升级到最新版',
+                                    'phase': 'latest', 'message': 'Skill Pilot 已升级到最新版',
                                     'current_version': applied,
                                     'latest_version': applied,
                                     'pending_version': '', 'failed_action': '',
@@ -2041,7 +2042,7 @@ class Dashboard(ThreadingHTTPServer):
             if self.agents_progress['running']:
                 return self.agents_progress.copy()
             self.agents_progress.update(running=True, error='', error_id='',
-                message='正在扫描 agent…' if full else '正在检查新安装的 agent…')
+                message='正在扫描 Agent…' if full else '正在检查新安装的 Agent…')
             self.agents_thread = threading.Thread(target=self.scan_agents, args=(full,), daemon=True)
             self.agents_thread.start()
             return self.agents_progress.copy()
@@ -2058,11 +2059,11 @@ class Dashboard(ThreadingHTTPServer):
             added = current - {p['id'] for p in previous} - unavailable
             pending = current - unavailable
             if added:
-                message = f'发现 {len(added)} 个新 agent'
+                message = f'发现 {len(added)} 个新 Agent'
             elif pending:
-                message = '没有更多新的 agent'
+                message = '没有更多新的 Agent'
             else:
-                message = '检查完成，没有发现新的 agent'
+                message = '检查完成，没有发现新的 Agent'
             with self.agents_lock:
                 self.agent_findings = findings
                 self.agents_generation += 1
@@ -2072,7 +2073,7 @@ class Dashboard(ThreadingHTTPServer):
             self.agents_progress.update(diagnostics.failure(self.home, 'backend', '扫描 Agent', error))
             with self.agents_lock:
                 self.agents_progress.update(error=str(error) if isinstance(error, ValueError)
-                    else 'agent 扫描没有完成，已保留上次名单，请重试。')
+                    else 'Agent 扫描没有完成，已保留上次名单，请重试。')
         finally:
             with self.agents_lock:
                 self.agents_progress['running'] = False
@@ -2459,7 +2460,7 @@ class Handler(BaseHTTPRequestHandler):
             except (ValueError, OSError, StopIteration) as error:
                 self.reply(409, {"error": str(error) or "这个技能已不在预览里，请重新预览。"})
         elif path in ("/", "/app.js", "/diagnostics.js", "/app.css", "/favicon.svg",
-                      "/vendor/gsap.min.js", "/vendor/ScrollTrigger.min.js"):
+                      "/vendor/gsap.min.js"):
             file = STATIC / ("index.html" if path == "/" else path.removeprefix("/"))
             body = file.read_bytes().replace(b"__SESSION_TOKEN__", self.server.token.encode())
             kind = {"html": "text/html", "js": "text/javascript", "css": "text/css", "svg": "image/svg+xml"}[file.suffix.removeprefix(".")]
@@ -2655,9 +2656,9 @@ class Handler(BaseHTTPRequestHandler):
             return
         progress = self.server.program_progress_snapshot()
         if path != '/api/program/auto-check' and progress['running'] and progress['phase'] == 'apply':
-            self.reply(503, {'error': '正在升级 SP，请完成后刷新页面再操作。'})
+            self.reply(503, {'error': '正在升级 Skill Pilot，请完成后刷新页面再操作。'})
             return
-        read_routes = {'/api/assignment/preview', '/api/absorb/preview', '/api/cleanup/preview', '/api/cleanup/delete/preview', '/api/install/inspect', '/api/incoming/compare',
+        read_routes = {'/api/assignment/preview', '/api/absorb/preview', '/api/absorb/sources', '/api/cleanup/preview', '/api/cleanup/delete/preview', '/api/install/inspect', '/api/incoming/compare',
                        '/api/updates/check', '/api/updates/explain', '/api/updates/merge', '/api/updates/calibrate',
                        '/api/updates/prepare',
                        '/api/agents/join/preview', '/api/agents/leave/preview', '/api/agents/ignore/preview', '/api/config/preview',
@@ -2727,7 +2728,7 @@ class Handler(BaseHTTPRequestHandler):
                 return
             if path in program_routes:
                 if path.endswith('apply') and body.get('confirmed') is not True:
-                    self.reply(400, {'error': '请点击“一键升级”确认这次升级。'})
+                    self.reply(400, {'error': '请点击「安装新版」确认这次升级。'})
                     return
                 if not preview_allowed(self.server.home):
                     self.reply(403, {'error': '当前处于只读模式，程序没有改动。' if path.endswith('apply')
@@ -2873,6 +2874,10 @@ class Handler(BaseHTTPRequestHandler):
             if path == '/api/absorb/preview':
                 self.reply(200, preview_absorb(self.server.home, body.get('selected')))
                 return
+            if path == '/api/absorb/sources':
+                self.server.absorb_sources = operations.absorb_sources(self.server.home)
+                self.reply(200, {'checked': len(self.server.absorb_sources)})
+                return
             if path == '/api/incoming/compare':
                 name = body.get('name') or body.get('skill')
                 if not isinstance(name, str) or not name:
@@ -2953,7 +2958,7 @@ class Handler(BaseHTTPRequestHandler):
                                                 project=body.get('project'))
                 elif path == '/api/absorb':
                     result = operations.absorb(body.get('all', True), body.get('selected'), body['revision'], self.server.home,
-                                               body.get('choices'))
+                                               body.get('choices'), sources=self.server.absorb_sources)
                 elif path == '/api/updates/watch':
                     result = updates.set_watch(body.get('name'), body.get('mode'), body.get('revision'), self.server.home, True)
                 elif path == '/api/updates/apply':
@@ -2963,7 +2968,7 @@ class Handler(BaseHTTPRequestHandler):
                 elif path == '/api/external/release':
                     from .. import external
                     if not body.get('revision') or not body.get('plan_id'):
-                        raise ValueError('请先核对这次退出托管。')
+                        raise ValueError('请先核对这次停止管理。')
                     result = external.release(body.get('name'), True, self.server.home, body['revision'], body['plan_id'])
                 elif path == '/api/cleanup/apply':
                     result = cleanup.apply(body.get('skills'), True, self.server.home, body['revision'])

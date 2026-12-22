@@ -193,7 +193,7 @@ print(json.dumps({'before': before, 'row': row, 'current': report['environment']
         cases = [(urllib.error.URLError(socket.gaierror(-2, 'not found')), '网络地址'),
                  (urllib.error.URLError(ConnectionRefusedError('refused')), '拒绝了连接'),
                  (urllib.error.URLError(TimeoutError('expired')), '太久没回应'),
-                 (urllib.error.HTTPError('https://api.deepseek.com', 401, 'unauthorized', {}, None), 'API key 不对')]
+                 (urllib.error.HTTPError('https://api.deepseek.com', 401, 'unauthorized', {}, None), 'AI 服务的密钥不对')]
         for error, message in cases:
             with self.subTest(message=message):
                 row = self.connection_failure(error)

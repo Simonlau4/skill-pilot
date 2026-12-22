@@ -51,12 +51,12 @@ def _root(value, home):
         raise ValueError('技能目录必须在你的主目录内。')
     relative = path.relative_to(home).as_posix()
     if relative == '.' or path.is_relative_to(home / '.skill-pilot'):
-        raise ValueError('不能把统一仓库或主目录当作 agent 的技能目录。')
+        raise ValueError('不能把技能库或主目录当作 Agent 的技能目录。')
     if any(path.is_relative_to(home / r) for r in profiles.readonly_roots(home)):
         raise ValueError('这个目录由软件自己管理，只能查看，不能接入。')
     known = {r for p in profiles.all_profiles(home) for r in p['skill_roots']}
     if any((Path(relative).is_relative_to(r) or Path(r).is_relative_to(relative)) and relative != r for r in known):
-        raise ValueError('这个目录和已有 agent 的技能目录重叠，请填写完整的共用目录。')
+        raise ValueError('这个目录和已有 Agent 的技能目录重叠，请填写完整的共用目录。')
     if path.exists() and not path.is_dir():
         raise ValueError('技能目录必须是文件夹。')
     check_links(path, home)
@@ -65,7 +65,7 @@ def _root(value, home):
 
 def _selection(requests, home):
     if not isinstance(requests, list) or not requests:
-        raise ValueError('请至少选择一个要接入的 agent。')
+        raise ValueError('请至少选择一个要接入的 Agent。')
     local = profiles.state(home)
     catalog = profiles.all_profiles(home)
     known = {p['id']: p for p in catalog}
@@ -80,15 +80,15 @@ def _selection(requests, home):
                 s = suggested[identifier]
                 p = profiles.custom(identifier, s['name'], _root(s['skill_roots'][0], home))
             else:
-                raise ValueError('这个 agent 不在建议里，请填写名字和技能目录。')
+                raise ValueError('这个 Agent 不在建议里，请填写名字和技能目录。')
         elif isinstance(request, dict):
             root = _root(request.get('skill_root', ''), home)
             identifier = request.get('id') or re.sub(r'[^a-z0-9_-]', '-', Path(root).parts[0].lstrip('.').lower())
             p = known.get(identifier) or profiles.custom(identifier, request.get('name', ''), root)
             if root not in p['skill_roots'] or request.get('name', p['name']) != p['name']:
-                raise ValueError('这个 agent 已保存为 ' + p['name'] + '，请用原来的名字和技能文件夹重新接入。')
+                raise ValueError('这个 Agent 已保存为 ' + p['name'] + '，请用原来的名字和技能文件夹重新接入。')
         else:
-            raise ValueError('请选择要接入的 agent，或填写名字和技能文件夹。')
+            raise ValueError('请选择要接入的 Agent，或填写名字和技能文件夹。')
         for root in p['skill_roots']:
             _root(root, home)
         if p['id'] in local['onboarded']:
@@ -119,10 +119,10 @@ def preview_join(requests, home=None):
     for root in roots:
         inventory = scan_root(home / root, profiles.root_nested(root, selected), excluded=profiles.exclusions(home / root, home))
         if inventory['errors']:
-            raise ValueError('新 agent 的技能目录没有完整读出，请先核对。')
+            raise ValueError('新 Agent 的技能目录没有完整读出，请先核对。')
         for skill in inventory['skills']:
             if skill['name'] in registry.get('external_skills', {}):
-                skipped.append({'path': skill['path'], 'reason': '由外部工具维护，保留入口，不收进统一仓库'})
+                skipped.append({'path': skill['path'], 'reason': '由外部工具维护，保留入口，不收进技能库'})
                 continue
             if not skill['valid']:
                 skipped.append({'path': skill['path'], 'reason': skill.get('warning') or '技能不可用，原样留着'})
@@ -143,11 +143,11 @@ def preview_join(requests, home=None):
                                 'origin': 'incoming', 'digest': item['digest']})
         linked = all(Path(c['path']).is_symlink() and Path(c['path']).resolve() == existing for c in copies)
         action = 'choose' if len(options) > 1 else 'linked' if linked else 'link' if existing.exists() else 'import'
-        reason = {'choose': '内容不同，默认保留仓库里的版本；选择新 agent 的版本，会更新所有 agent 共用的这份技能。',
-                  'linked': '已经使用仓库里的版本，直接登记分配。', 'link': '内容相同，改为使用仓库里的版本。',
-                  'import': '仓库里还没有，收进仓库。'}[action]
+        reason = {'choose': '内容不同，默认保留技能库里的版本；选择新 Agent 的版本，会更新所有 Agent 共用的这份技能。',
+                  'linked': '已经使用技能库里的版本，直接记下分配。', 'link': '内容相同，改为使用技能库里的版本。',
+                  'import': '技能库里还没有，收进技能库。'}[action]
         if linked and any(readlink(c['path']) != str(existing) for c in copies):
-            reason = '已经使用仓库里的版本，接入时会改为直接指向统一仓库并登记分配。'
+            reason = '已经使用技能库里的版本，接入时会改为直接指向技能库。'
         skills.append({'name': name, 'entries': sorted({Path(c['path']).relative_to(home).as_posix() for c in copies}),
                        'assigned_agents': [p['id'] for p in selected if name in before[p['id']]['available']],
                        'action': action, 'default': options[0]['id'], 'options': options, 'reason': reason,
@@ -223,7 +223,7 @@ def join(requests, plan_id, expected=None, choices=None, home=None, *, preserve_
         after = visibility(home)
         for agent, original in plan['before'].items():
             if after[agent]['available'] != original['available'] or after[agent]['automatic'] != original['automatic']:
-                raise ValueError('接入后 agent 能看到的技能名单变了，已经恢复原样。')
+                raise ValueError('接入后 Agent 能看到的技能名单变了，已经恢复原样。')
             for name, versions in original['versions'].items():
                 expected_versions = ([content_digest(home / '.skill-pilot/store' / name)]
                     if not preserve_existing and name in chosen and (agent in plan['agents'] or chosen[name]['id'] != 'store') else versions)
@@ -238,7 +238,7 @@ def join(requests, plan_id, expected=None, choices=None, home=None, *, preserve_
 def preview_leave(agent, home=None):
     home, registry, managed = operations.load(home)
     if agent not in managed or len(managed) <= 1:
-        raise ValueError('至少要保留一个已接入 agent。')
+        raise ValueError('至少要保留一个已接入 Agent。')
     remaining = [p for p in profiles.managed(home) if p['id'] != agent]
     leaving = profiles.by_id(home)[agent]
     before = visibility(home)
@@ -291,7 +291,7 @@ def leave(agent, plan_id, expected=None, home=None):
         reconcile_disabled(current, home, checked)
         after = visibility(home)
         if any(after[a] != plan['before'][a] for a in plan['remaining']):
-            raise ValueError('其他 agent 的技能名单或内容变了，已经恢复原样。')
+            raise ValueError('其他 Agent 的技能名单或内容变了，已经恢复原样。')
         return plan['changed'], [], {'agent': agent, 'lost_skills': plan['lost_skills'], '_agents_changed': True}
     return operations._run(home, registry, managed, expected or plan['revision'], plan['message'], mutate)
 
@@ -300,7 +300,7 @@ def preview_ignore(agent, home=None):
     home, _, managed = operations.load(home)
     suggestion = next((p for p in suggestions(home) if p['id'] == agent), None)
     if suggestion is None:
-        raise ValueError('这个 agent 已不在建议里，请刷新。')
+        raise ValueError('这个 Agent 已不在建议里，请刷新。')
     profile = profiles.by_id(home).get(agent) or profiles.custom(agent, suggestion['name'], _root(suggestion['skill_roots'][0], home))
     rev = operations.revision(home, managed)
     return {'agent': agent, 'revision': rev, 'message': '忽略 ' + suggestion['name'] + ' 的接入建议。',

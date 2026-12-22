@@ -69,7 +69,7 @@ def cached_file_digest(path, st=None, algo='sha256'):
 CATEGORIES = {
     "user": "用户技能", "builtin": "软件内置", "plugin": "插件技能",
     "plugin_cache": "插件或市场缓存", "vendor": "下载的候选库",
-    "unknown_agent": "疑似新 agent", "ignored": "已忽略",
+    "unknown_agent": "疑似新 Agent", "ignored": "已忽略",
     "backup_temp": "备份或临时目录", "reference": "技能附带的参考资料",
 }
 SKIP_CONTENT = {".git", "__pycache__", ".DS_Store", "node_modules"}
@@ -521,7 +521,7 @@ def scan(home=None, applications=None):
             "candidates": candidates, "conflicts": conflict_groups(all_user_skills + source_copies),
             'discovered_skill_roots': [str(p) for p in sorted(linked_roots) if classify(p, home) == 'unknown_agent'],
             "source_copies": source_copies, "disabled": disabled, "errors": errors,
-            "count_basis": "按名称去重的全局自动可用技能，扣除断链、无效说明、agent 停用项和仅限手动调用的条目；内置和插件另列。",
+            "count_basis": "按名称去重的全局自动可用技能，扣除断链、无效说明、Agent 停用项和仅限手动调用的条目；内置和插件另列。",
             "discovery_note": "只查用户主目录下的隐藏目录和应用数据，最多七层；跳过缓存、依赖、参考资料、备份与临时目录，不查项目技能。"}
 
 
@@ -538,7 +538,7 @@ def suggestions(home, inventory=None):
                 and all(not (home / r).exists() or (home / r).is_dir() for r in p['skill_roots'])):
             found.append({'id': p['id'], 'name': p['name'], 'skill_roots': p['skill_roots'],
                           'skill_count': sum(scan_root(home / r, p['nested'], excluded=profiles.exclusions(home / r, home))['valid_count'] for r in p['skill_roots']),
-                          'reason': '已识别到这个 agent，可以接入；还没有用户技能也能使用。'})
+                          'reason': '已识别到这个 Agent，可以接入；还没有用户技能也能使用。'})
     known = {r for p in catalog for r in p['skill_roots']}
     candidates = list(inventory['candidates'])
     for path in inventory.get('discovered_skill_roots', []):
@@ -557,5 +557,5 @@ def suggestions(home, inventory=None):
         if count:
             found.append({'id': identifier, 'name': profiles.CATALOG['discovery_names'].get(relative.parts[0], relative.parts[0].lstrip('.').capitalize()),
                           'skill_roots': [str(relative)], 'skill_count': count,
-                          'reason': '这个目录直属放着技能文件夹，可能属于一个新 agent。'})
+                          'reason': '这个目录直属放着技能文件夹，可能属于一个新 Agent。'})
     return found
