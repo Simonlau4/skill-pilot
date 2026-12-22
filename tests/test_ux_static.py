@@ -365,6 +365,42 @@ const run = async (replies, yes, options) => { answers = replies; agree = yes; a
 })().catch(error => { console.error(error); process.exit(1); });
 """)
 
+    def test_first_run_list_grows_without_interrupting_the_person(self):
+        self.run_script(r"""
+const assert = require('node:assert/strict');
+const nodes = new Map(), steps = [];
+const $ = id => { if (!nodes.has(id)) nodes.set(id, {hidden: false, innerHTML: '', textContent: ''}); return nodes.get(id); };
+let unticked = [];
+const document = {querySelectorAll: () => unticked.map(id => ({dataset: {migrationAgent: id}}))};
+const state = {agentsView: {managed: [], suggested: [], discovery: {running: true}}};
+let migrationPlan = null, backupId = null;
+const escape = value => value, nameOf = value => value, icon = () => '', hint = () => '';
+const clearMigrationError = () => steps.push('clear');
+""" + functions('function migrationChoices(', 'function renderMigrationChoices(', 'function migrationStep(',
+                'function awaitingFirstOrganization(', 'function renderFirstRun(', 'function renderMigrationStatus(') + r"""
+$('migration-review').hidden = true;
+renderMigrationStatus();
+assert.ok($('migration-agents').innerHTML.includes('正在找这台电脑上的 Agent…'));
+assert.equal($('migration-preview').hidden, true, '还没得选时不给按钮');
+state.agentsView.suggested = [{id: 'codex', name: 'Codex', profile_available: true}, {id: 'claude', name: 'Claude', profile_available: true}];
+renderMigrationStatus();
+assert.equal($('migration-preview').hidden, false);
+assert.equal($('migration-agents').innerHTML.match(/ checked>/g).length, 2);
+unticked = ['claude'];
+renderMigrationStatus();
+assert.ok(/"codex" checked>/.test($('migration-agents').innerHTML) && /"claude" >/.test($('migration-agents').innerHTML), '取消过的勾选要留着');
+assert.deepEqual(steps, [], '正在选的时候，报错和步骤都不动');
+migrationStep('review');
+renderMigrationStatus();
+assert.equal($('migration-review').hidden, false, '正在核对时不踢回第一步');
+migrationStep('complete');
+renderMigrationStatus();
+assert.equal($('migration-select').hidden, false, '还原以后回到第一步');
+state.agentsView = {managed: [], suggested: [], discovery: {running: false}}; unticked = [];
+renderMigrationStatus();
+assert.ok($('migration-agents').innerHTML.includes('还没找到 Agent'));
+""")
+
     def test_a_write_does_not_wait_for_the_full_inventory(self):
         self.run_script(r"""
 const assert = require('node:assert/strict');

@@ -14163,9 +14163,14 @@ function migrationChoices() {
   return (migrationPlan?.agent_catalog || []).map(item => ({id: item.id, name: item.name}));
 }
 
+/* 打开时后台还在找 Agent，名单会边找边长：取消过的勾选要留着，一个都没有时说清楚在等什么。 */
 function renderMigrationChoices() {
-  $('migration-agents').innerHTML = migrationChoices()
-    .map(item => `<label class="check"><input type="checkbox" data-migration-agent="${escape(item.id)}" checked> ${escape(item.name)}</label>`).join('');
+  const choices = migrationChoices();
+  const skipped = new Set([...document.querySelectorAll('[data-migration-agent]:not(:checked)')].map(input => input.dataset.migrationAgent));
+  $('migration-agents').innerHTML = choices
+    .map(item => `<label class="check"><input type="checkbox" data-migration-agent="${escape(item.id)}" ${skipped.has(item.id) ? '' : 'checked'}> ${escape(item.name)}</label>`).join('')
+    || `<p class="item-note" role="status">${state.agentsView?.discovery?.running ? '正在找这台电脑上的 Agent…' : '这台电脑上还没找到 Agent。装好以后重新打开 Skill Pilot，就会列在这里。'}</p>`;
+  $('migration-preview').hidden = !choices.length;
   const groups = state.agentsView?.must_select_together || [];
   $('migration-groups').textContent = groups.map(group => {
     const names = group.map(nameOf);
@@ -14228,7 +14233,7 @@ function renderMigrationStatus() {
     $('migration-done-text').innerHTML = `${icon('check-circle')}<span>整理完成</span>${hint('可在设置的 Agent 页面接入新 Agent。')}`;
   } else {
     renderMigrationChoices();
-    migrationStep('select');
+    if ($('migration-review').hidden && $('migration-select').hidden) migrationStep('select');   // 名单更新不打断正在选、正在核对的
   }
   return migrated;
 }
