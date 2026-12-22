@@ -2,6 +2,7 @@ from .platform_support import copytree
 from .platform_support import rmtree
 """M3 assignment, installation, absorption and reversible local operations."""
 import copy
+from concurrent.futures import ThreadPoolExecutor
 from contextvars import ContextVar
 from .platform_support import fcntl, is_junction, readlink
 import hashlib
@@ -787,7 +788,9 @@ def _commit(home, registry, names, content_names, message):
         paths += github.git(store, 'ls-files', '-z', '--', *deleted).split('\0')[:-1]
     if paths:
         github.git(store, 'add', '--', *paths)
-    github.git(store, '-c', 'user.name=Skill Pilot', '-c', 'user.email=local@skill-pilot.invalid',
+    # Detached git housekeeping would still be changing files while the next operation backs them up.
+    github.git(store, '-c', 'maintenance.autoDetach=false', '-c', 'gc.autoDetach=false',
+               '-c', 'user.name=Skill Pilot', '-c', 'user.email=local@skill-pilot.invalid',
                '-c', 'commit.gpgsign=false', 'commit', '--allow-empty', '-qm', message,
                *(['--only', '--', *paths] if paths else []))
     return github.git(store, 'rev-parse', 'HEAD')
@@ -1255,6 +1258,18 @@ def update_local(name, folder, expected=None, home=None, confirmed=False, _bundl
     return _run(home, registry, agents, expected or revision(home, agents), message, mutate)
 
 
+def _find_source(home, path, name):
+    """One failed lookup must not stop the others from being adopted: the skill works the same
+    without a recorded source, and the reason stays in the record and the log."""
+    try:
+        return github.verify_source(path, name), True
+    except (ValueError, KeyError, OSError) as error:
+        from . import diagnostics
+        diagnostics.record(home, 'backend', '查询技能来源', error)
+        return {'source': '来源不明', 'source_path': '', 'confidence': '低',
+                'evidence': '收编时没能查到上游来源：' + (str(error) if isinstance(error, ValueError) else '查询没有完成。')}, False
+
+
 def absorb(all_skills=False, selected=None, expected=None, home=None, choices=None, preview=False):
     home, registry, agents = load(home)
     if not preview:
@@ -1303,14 +1318,23 @@ def absorb(all_skills=False, selected=None, expected=None, home=None, choices=No
                 'needs_confirmation': True, 'message': '请核对副本差异和保留版本，文件没有改动。'}
     lock_path = home / '.agents/.skill-lock.json'
     records = json.loads(lock_path.read_text()).get('skills', {}) if lock_path.exists() else {}
+    missing = {}
     for name, item in grouped.items():
         if name in registry['skills']:
             continue
         record = records.get(name)
-        item['source'] = ({'source': record.get('sourceUrl', record.get('source', '安装来源记录')),
-                           'source_path': record.get('skillPath', '.'), 'record': record,
-                           'confidence': '高', 'evidence': '继承现有安装来源记录'} if record else
-                          github.verify_source(Path(item['path']), name))
+        if record:
+            item['source'] = {'source': record.get('sourceUrl', record.get('source', '安装来源记录')),
+                              'source_path': record.get('skillPath', '.'), 'record': record,
+                              'confidence': '高', 'evidence': '继承现有安装来源记录'}
+        else:
+            missing[name] = Path(item['path'])
+    unknown = []
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        for name, (source, found) in zip(missing, pool.map(lambda name: _find_source(home, missing[name], name), missing)):
+            grouped[name]['source'] = source
+            if not found:
+                unknown.append(name)
     def mutate(current, checked):
         names = sorted(grouped)
         content = [n for n in names if n not in current['skills']]
@@ -1348,7 +1372,8 @@ def absorb(all_skills=False, selected=None, expected=None, home=None, choices=No
         reconcile_assignments(current, home, checked, names)
         return names, content, {'choices': choices, 'normalization': {n: current['skills'][n].get('normalization', {}) for n in names},
                                 **({'_assignment_before': before} if had_drift else {})}
-    return _run(home, registry, agents, start, f'收编了 {len(grouped)} 个技能的独立副本', mutate)
+    result = _run(home, registry, agents, start, f'收编了 {len(grouped)} 个技能的独立副本', mutate)
+    return {**result, 'unknown_sources': unknown} if unknown else result
 
 
 def set_source(name, repository, folder, confirmed=False, home=None, branch=None):

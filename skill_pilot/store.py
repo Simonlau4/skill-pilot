@@ -492,7 +492,9 @@ def apply(plan_id, home=None, agent_ids=None, choices=None, sources=None):
             env.update(HOME=str(home), GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull)
             for arguments in (["init", "-q"], ["add", "."],
                               ["-c", "user.name=Skill Pilot", "-c", "user.email=local@skill-pilot.invalid", "-c", "commit.gpgsign=false", "commit", "--allow-empty", "-qm", "首次收进统一仓库"]):
-                subprocess.run(["git", "-C", str(store), *arguments], env=env, check=True, capture_output=True)
+                # Detached git housekeeping would still be changing files while the next operation backs them up.
+                subprocess.run(["git", "-c", "maintenance.autoDetach=false", "-c", "gc.autoDetach=false",
+                                "-C", str(store), *arguments], env=env, check=True, capture_output=True)
             after = visibility(home)
             for agent, original in plan["before"].items():
                 if any(after[agent][k] != original[k] for k in ("available", "automatic")):

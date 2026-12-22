@@ -80,6 +80,8 @@ SKIP_DISCOVERY = SKIP_CONTENT | {
     "site-packages", "browser-profiles", "private-env", "backups", ".tmp", "scratch",
     "share", "lib", "bin", ".npm", ".cache", ".Trash", ".local",
     ".skill-pilot",
+    # Per-conversation run records of an agent: one folder per step, never skills.
+    ".system_generated",
 }
 
 

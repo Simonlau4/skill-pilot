@@ -144,7 +144,7 @@ class ExtraSourceWebTests(unittest.TestCase):
         self.assertEqual(status, 200)
         self.assertIn('已记下', body['message'])
         self.assertEqual(body['extra_sources'], ['My Sources/sample skill'])
-        self.assertEqual(sorted(skill['name'] for skill in self.server.inventory['source_copies']), ['sample-skill'])
+        self.assertEqual(sorted(skill['name'] for skill in self.server.read_inventory()['source_copies']), ['sample-skill'])
         status, body = self.request('/api/settings/extra-sources', {'path': 'My Sources/sample skill', 'remove': True})
         self.assertEqual(status, 200)
         self.assertEqual(body['extra_sources'], [])

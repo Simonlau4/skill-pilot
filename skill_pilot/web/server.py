@@ -66,6 +66,8 @@ class DemoFiles(ThreadingHTTPServer):
     """Serves demo files on a loopback listener with one *.localhost origin per deliverable,
     isolating every demo's cookies and storage from the 127.0.0.1 dashboard and from other demos."""
     daemon_threads = True
+    # A page opens many connections at once; the default of 5 waiting ones drops some of its files.
+    request_queue_size = 128
 
     def server_bind(self):
         TCPServer.server_bind(self)
@@ -277,6 +279,8 @@ def job_parameters(body):
 
 class Dashboard(ThreadingHTTPServer):
     daemon_threads = True
+    # A page opens many connections at once; the default of 5 waiting ones drops some of its files.
+    request_queue_size = 128
 
     def server_bind(self):
         # The dashboard only listens on loopback; reverse DNS must not delay startup.
@@ -405,6 +409,7 @@ class Dashboard(ThreadingHTTPServer):
                                 'message': '', 'error': ''}
         self.agents_thread = None
         self.inventory_lock = threading.Lock()
+        self.inventory_changes = 0
         self.preview_generation = 0
         self.preview_generation_lock = threading.Lock()
         self.preview_work_lock = threading.Lock()
@@ -1168,10 +1173,7 @@ class Dashboard(ThreadingHTTPServer):
                         result['operation_new_session_agents'] = copy.deepcopy(error.operation_new_session_agents)
                 finally:
                     self.invalidate_agents()
-                    try:
-                        self.inventory = scan(self.home)
-                    except (OSError, ValueError) as error:
-                        diagnostics.record(self.home, 'backend', '刷新技能名单', error)  # Preserve the task result.
+                    self.invalidate_inventory()
                 records, catalog, order = self._history_and_catalog()
                 if rollback_error is not None:
                     failure_info = diagnostics.failure(self.home, 'job', item['kind'], rollback_error)
@@ -2017,6 +2019,23 @@ class Dashboard(ThreadingHTTPServer):
             self.agents_generation += 1
             self.agents_cache = None
 
+    def invalidate_inventory(self):
+        """Mark the full inventory as out of date. Reading a whole home can take many seconds,
+        so a write never waits for it; the next request that needs the inventory reads it."""
+        self.inventory_changes += 1
+        self.inventory = {'home': str(self.home), 'deferred': True}
+
+    def read_inventory(self):
+        with self.inventory_lock:
+            inventory = self.inventory
+            if inventory.get('deferred'):
+                changes = self.inventory_changes
+                inventory = scan(self.home)
+                # A write that finished during the scan keeps the inventory out of date.
+                if changes == self.inventory_changes:
+                    self.inventory = inventory
+            return inventory
+
     def start_agents_scan(self, full=False):
         with self.agents_lock:
             if self.agents_progress['running']:
@@ -2273,10 +2292,7 @@ class Handler(BaseHTTPRequestHandler):
             rows = diagnostics.recent(self.server.home)
             self.reply(200, [{k: v for k, v in row.items() if k != 'detail'} for row in rows])
         elif path == "/api/scan":
-            with self.server.inventory_lock:
-                if self.server.inventory.get('deferred'):
-                    self.server.inventory = scan(self.server.home)
-            self.reply(200, self.server.inventory)
+            self.reply(200, self.server.read_inventory())
         elif path == '/api/settings':
             self.reply(200, {**labels.public_settings(self.server.home),
                              'extra_sources': extra_sources.paths(self.server.home)})
@@ -2748,7 +2764,7 @@ class Handler(BaseHTTPRequestHandler):
                     with self.server.local_write():
                         message = (extra_sources.remove(self.server.home, folder) if body.get('remove') is True
                                    else extra_sources.add(self.server.home, folder))
-                        self.server.inventory = scan(self.server.home)
+                        self.server.invalidate_inventory()
                     self.reply(200, {'message': message, 'extra_sources': extra_sources.paths(self.server.home)})
                 else:
                     mode = body.get('mode')
@@ -2963,7 +2979,7 @@ class Handler(BaseHTTPRequestHandler):
                             for review in self.server.update_reviews.values():
                                 updates.restore_arrows(review, record.get('skills'), body['id'])
                 self.server.invalidate_agents()
-                self.server.inventory = scan(self.server.home)
+                self.server.invalidate_inventory()
                 self.reply(200, result)
         except (ValueError, OSError, KeyError, TypeError, StopIteration) as error:
             if isinstance(error, operations.RollbackError):
@@ -3073,7 +3089,7 @@ class Handler(BaseHTTPRequestHandler):
                     return result
                 finally:
                     self.server.invalidate_agents()
-                    self.server.inventory = scan(home)
+                    self.server.invalidate_inventory()
         if path == '/api/team/suggestions/preview':
             card_key = body.get('card_key', '')
             if not isinstance(card_key, str) or not card_key.strip():
@@ -3168,7 +3184,7 @@ class Handler(BaseHTTPRequestHandler):
         result = team.listings_apply(home, review, allow_omissions=body.get('allow_omissions') is True)
         reviews.pop(identifier, None)
         self.server.invalidate_agents()
-        self.server.inventory = scan(home)
+        self.server.invalidate_inventory()
         return result
 
 

@@ -7,9 +7,12 @@ import shutil
 import subprocess
 import tempfile
 import time
+import urllib.error
 import urllib.parse
+import urllib.request
 from pathlib import Path, PurePosixPath
 
+from ..environment import tool_environment
 from ..scan import content_digest, scan_root
 from ..store import attribution, git_tree
 from . import valid_branch
@@ -161,13 +164,41 @@ def inspect(url):
 
 
 def api(endpoint, timeout=45):
+    """Ask GitHub through the signed-in gh tool. Public data needs no sign-in, so a computer
+    without gh, or with gh signed out, still gets its answer from the public API."""
+    path = tool_environment(user_home())['PATH']
     try:
-        result = subprocess.run(['gh', 'api', '--method', 'GET', endpoint], capture_output=True, text=True, timeout=timeout)
+        result = subprocess.run([shutil.which('gh', path=path) or 'gh', 'api', '--method', 'GET', endpoint],
+                                capture_output=True, text=True, encoding='utf-8', timeout=timeout,
+                                env={**os.environ, 'PATH': path},
+                                creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
+    except FileNotFoundError:
+        return public_api(endpoint, timeout)
     except (OSError, subprocess.TimeoutExpired) as error:
         raise ValueError('GitHub 来源查询超时或工具暂时不可用，请稍后重试。') from error
+    if result.returncode == GH_SIGNED_OUT:
+        return public_api(endpoint, timeout)
     if result.returncode:
         raise ValueError('GitHub 来源查询暂时没能完成。') from subprocess.CalledProcessError(result.returncode, result.args)
     return json.loads(result.stdout)
+
+
+GH_SIGNED_OUT = 4
+
+
+def public_api(endpoint, timeout=45):
+    request = urllib.request.Request('https://api.github.com/' + endpoint, headers={
+        'User-Agent': 'Skill-Pilot', 'Accept': 'application/vnd.github+json'})
+    try:
+        with urllib.request.urlopen(request, timeout=timeout) as response:
+            return json.loads(response.read(PUBLIC_API_BYTES))
+    except (OSError, ValueError) as error:
+        limited = isinstance(error, urllib.error.HTTPError) and error.code in (403, 429)
+        raise ValueError('GitHub 暂时限制了查询次数，请过一小时左右再试。' if limited else
+                         'GitHub 来源查询暂时没能完成，请检查网络后重试。') from error
+
+
+PUBLIC_API_BYTES = 16 * 1024 * 1024
 
 
 def search_code(name):
