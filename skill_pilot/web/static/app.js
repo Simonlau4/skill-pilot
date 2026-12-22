@@ -14337,34 +14337,26 @@ $('migration-apply').addEventListener('click', async event => {
       return finishMigration('整理好了', result);
     },
     // 完成提示里带“撤销”：撤销就是回到整理前，用的还是同一份备份。
-    success: result => ({text: '整理好了', undo: button => restoreBackup(result.backup_id, button, {revision: result.revision})}),
+    success: result => ({text: '整理好了', undo: button => restoreBackup(result.backup_id, button)}),
   });
 });
 
-/* 还原会把整理之后新装、改过的技能一起退掉。带着刚整理完的版本号来（revision）时，后台先核对：
-   之后什么都没动过就直接退回，动过就先问。返回是否真的还原了，没还原成时提示里的「撤销」要留着。 */
-async function restoreBackup(id, button = null, {revision = ''} = {}) {
-  const restore = check => runWrite({
+/* 还原是整库退回：整理之后新装、改过的技能会一起退掉，所以不管从哪儿点，都先说清楚再问。
+   返回是否真的还原了，没还原成时提示里的「撤销」要留着。 */
+async function restoreBackup(id, button = null) {
+  const ok = await confirmDialog({
+    title: '还原到整理前？',
+    lines: ['将各 Agent 的技能恢复至整理前的状态，整理之后装过、改过的技能会一起退掉。'],
+    note: '还原本身也会记在操作记录里。', okText: '还原', danger: true,
+  });
+  if (!ok) return false;
+  return Boolean(await runWrite({
     button,
     busyText: '正在还原…',
     onError: migrationError,
-    work: async () => {
-      const result = await api('/api/restore', {confirmed: true, backup_id: id, ...(check ? {revision: check} : {})});
-      return result.restored === false ? result : finishMigration('已还原到整理前', result);
-    },
-    success: result => result.restored === false ? null : {text: '已经还原到整理前的样子'},
-  });
-  if (revision) {
-    const result = await restore(revision);
-    if (!result) return false;
-    if (result.restored !== false) return true;
-  }
-  const ok = await confirmDialog({
-    title: '还原到整理前？',
-    lines: [revision ? '整理之后又装过或改过技能，还原会把这些改动一起退掉。' : '将各 Agent 的技能恢复至整理前的状态，整理之后装过、改过的技能会一起退掉。'],
-    note: '还原本身也会记在操作记录里。', okText: '还原', danger: true,
-  });
-  return ok ? Boolean(await restore('')) : false;
+    work: async () => finishMigration('已还原到整理前', await api('/api/restore', {confirmed: true, backup_id: id})),
+    success: () => ({text: '已经还原到整理前的样子'}),
+  }));
 }
 
 $('migration-restore').addEventListener('click', event => restoreBackup(backupId, event.currentTarget));

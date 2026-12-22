@@ -2020,6 +2020,16 @@ class Dashboard(ThreadingHTTPServer):
             progress = self.agents_progress.copy()
         return self.agents_view() if changed else {**result, 'discovery': progress}
 
+    def find_absorb_sources(self, selected):
+        """Look up sources before a write. Windows share the answers and never remove each other's;
+        a lookup that failed is tried again next time."""
+        found = {key: answer for key, answer in self.absorb_sources.copy().items() if answer[1]}
+        answers = operations.absorb_sources(self.home, selected, found)
+        for key, answer in answers.items():
+            if answer[1] or key not in self.absorb_sources:
+                self.absorb_sources[key] = answer
+        return len(answers)
+
     def invalidate_agents(self):
         with self.agents_lock:
             self.agents_generation += 1
@@ -2880,8 +2890,7 @@ class Handler(BaseHTTPRequestHandler):
                 self.reply(200, preview_absorb(self.server.home, body.get('selected')))
                 return
             if path == '/api/absorb/sources':
-                self.server.absorb_sources = operations.absorb_sources(self.server.home, body.get('selected'))
-                self.reply(200, {'checked': len(self.server.absorb_sources)})
+                self.reply(200, {'checked': self.server.find_absorb_sources(body.get('selected'))})
                 return
             if path == '/api/incoming/compare':
                 name = body.get('name') or body.get('skill')
@@ -2925,10 +2934,6 @@ class Handler(BaseHTTPRequestHandler):
             if not preview_allowed(self.server.home):
                 self.reply(403, {"error": "当前处于只读模式，文件没有改动。"})
                 return
-            if path == '/api/absorb':
-                # 页面会先查好来源；还缺的在拿写入锁之前补查，别让其他操作跟着等 GitHub。
-                self.server.absorb_sources.update(operations.absorb_sources(
-                    self.server.home, body.get('selected'), self.server.absorb_sources))
             with self.server.local_write(restoring=path == '/api/restore'):
                 if path in {'/api/cleanup/apply', '/api/cleanup/delete/apply'}:
                     try:
@@ -2942,14 +2947,11 @@ class Handler(BaseHTTPRequestHandler):
                 if path == "/api/migration/apply":
                     result = apply(body["plan_id"], self.server.home, body["agents"], body.get("choices"), body.get("sources"))
                     operations.bootstrap(self.server.home)
-                    # 撤销整理时用来核对：之后又装过、改过技能，就不能不声不响地一起退掉。
-                    result = {**result, 'revision': operations.revision(self.server.home, operations.load(self.server.home)[2])}
                 elif path == '/api/restore':
-                    result = restore(body["backup_id"], self.server.home, body.get('revision'))
-                    if result['restored']:
-                        with self.server.jobs_lock:
-                            self.server.jobs_blocked = ''
-                            self.server.jobs_version += 1
+                    result = restore(body["backup_id"], self.server.home)
+                    with self.server.jobs_lock:
+                        self.server.jobs_blocked = ''
+                        self.server.jobs_version += 1
                 elif path == '/api/assignment/apply':
                     result = operations.apply_assign(body['changes'], body['revision'], True, self.server.home,
                                                      body.get('recheck') is True,
@@ -2969,6 +2971,7 @@ class Handler(BaseHTTPRequestHandler):
                                                 body.get('agents'), body['revision'], self.server.home,
                                                 project=body.get('project'))
                 elif path == '/api/absorb':
+                    # 来源由页面先查好（/api/absorb/sources），写入时不上网；没查到的记为来源不明。
                     result = operations.absorb(body.get('all', True), body.get('selected'), body['revision'], self.server.home,
                                                body.get('choices'), sources=self.server.absorb_sources)
                 elif path == '/api/updates/watch':

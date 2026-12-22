@@ -339,29 +339,25 @@ assert.equal(jobQuiet(state.jobs[0]), false);
 assert.equal(quietJobs.size, 0, '不留着用过的记录');
 """)
 
-    def test_undo_of_organizing_asks_only_when_it_would_take_later_changes(self):
+    def test_undo_of_organizing_always_says_what_goes_and_asks_first(self):
+        # 还原是整库退回，后来装的也会没：提示条上的「撤销」和备份里的「还原」一样，先问再做。
+        self.assertIn("undo: button => restoreBackup(result.backup_id, button)}", SOURCE)
         self.run_script(r"""
 const assert = require('node:assert/strict');
-let answers, asked, agree, sent;
-const api = async (path, body) => { sent.push(body.revision || ''); const next = answers.shift(); if (next instanceof Error) throw next; return next; };
+let reply, agree, asked, sent;
+const api = async (path, body) => { sent.push([path, body]); if (reply instanceof Error) throw reply; return reply; };
 const confirmDialog = async options => { asked.push(options); return agree; };
 const finishMigration = async (title, result) => result, migrationError = () => {};
 const runWrite = async ({work}) => { try { return await work(); } catch { return null; } };
 """ + functions('async function restoreBackup(') + r"""
-const run = async (replies, yes, options) => { answers = replies; agree = yes; asked = []; sent = []; return restoreBackup('b', null, options); };
+const run = async (answer, yes) => { reply = answer; agree = yes; asked = []; sent = []; return restoreBackup('b'); };
 (async () => {
-  assert.equal(await run([{restored: true}], false, {revision: 'r'}), true);
-  assert.equal(asked.length, 0, '什么都没动过，直接退回');
-  assert.equal(await run([{restored: false}, {restored: true}], true, {revision: 'r'}), true);
-  assert.ok(asked[0].lines[0].includes('一起退掉') && asked[0].danger);
-  assert.deepEqual(sent, ['r', '']);
-  assert.equal(await run([{restored: false}], false, {revision: 'r'}), false, '不同意就不动，提示里的「撤销」留着');
-  assert.deepEqual(sent, ['r']);
-  assert.equal(await run([new Error('失败')], true, {revision: 'r'}), false, '没做成也要留着「撤销」');
-  assert.equal(asked.length, 0);
-  assert.equal(await run([{restored: true}], true), true);
-  assert.equal(asked.length, 1, '从备份里还原照旧先问');
-  assert.equal(await run([new Error('失败')], true), false);
+  assert.equal(await run({restored: true}, false), false, '不同意就不动，提示里的「撤销」留着');
+  assert.ok(asked[0].danger && asked[0].lines[0].includes('整理之后装过、改过的技能会一起退掉'));
+  assert.deepEqual(sent, []);
+  assert.equal(await run({restored: true}, true), true);
+  assert.deepEqual(sent, [['/api/restore', {confirmed: true, backup_id: 'b'}]]);
+  assert.equal(await run(new Error('失败'), true), false, '没做成也要留着「撤销」');
 })().catch(error => { console.error(error); process.exit(1); });
 """)
 

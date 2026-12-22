@@ -1025,7 +1025,8 @@ def decide_dependencies(decisions, expected=None, home=None):
     return _run(home, registry, agents, expected or revision(home, agents), f'修改了 {len(decisions)} 条需要的技能', mutate)
 
 
-def _put(home, registry, item, assigned, entries, checked, normalize_content=True):
+def _put(home, registry, item, assigned, entries, checked, normalize_content=True, source_for=None):
+    """source_for(tree) names the source of the content that really reached the library."""
     name = item['name']
     if name in registry.get('external_skills', {}):
         raise ValueError(f'「{name}」已交由外部工具维护，不能重复安装进 Skill Pilot。')
@@ -1037,11 +1038,12 @@ def _put(home, registry, item, assigned, entries, checked, normalize_content=Tru
     if destination.exists():
         raise ValueError('技能库里已有这个名字的文件，请先核对两份内容。')
     copytree(source, destination, symlinks=True, ignore=shutil.ignore_patterns(*SKIP_CONTENT))
+    origin = source_for(git_tree(destination)) if source_for else item['source']
     processing = normalization.apply(destination) if normalize_content else {}
     base = checked(home / '.skill-pilot/bases' / name)
     checked(base.parent).mkdir(parents=True, exist_ok=True)
     copytree(destination, base, symlinks=True)
-    registry['skills'][name] = {'source': item['source'], 'base_digest': content_digest(destination),
+    registry['skills'][name] = {'source': origin, 'base_digest': content_digest(destination),
                               'requires': [], 'assigned_agents': sorted(set(assigned)), 'entries': entries,
                               'installed_at': datetime.now(timezone.utc).isoformat(), 'installation_evidence': '本次安装或统一管理',
                               'normalization': processing}
@@ -1287,7 +1289,7 @@ def _look_up_sources(home, wanted, known=()):
                 copytree(path, copy, symlinks=True, ignore=shutil.ignore_patterns(*SKIP_CONTENT))
                 key = name, git_tree(copy)
             except (OSError, shutil.Error):
-                continue   # It is changing or gone; absorb() reports it as unknown or stops on the revision.
+                continue   # It is changing or gone; absorb() records it as unknown or stops on the revision.
             if key not in known:
                 copies.setdefault(key, copy)
         with ThreadPoolExecutor(max_workers=4) as pool:
@@ -1301,15 +1303,21 @@ def _recorded_sources(home):
 
 def absorb_sources(home=None, selected=None, known=()):
     """Look up where new copies came from. This only asks GitHub and changes nothing, so the dashboard
-    runs it before taking the write lock; absorb() then uses an answer only for the exact same content.
-    Copies whose answer is already in known are not asked again."""
+    runs it as a separate step before the write; absorb() then uses an answer only for the exact same
+    content. Copies whose answer is already in known are not asked again."""
     if selected is not None and not isinstance(selected, list):
         raise ValueError('请指定要统一管理的副本位置。')
-    home, registry, agents = load(home)
-    records = _recorded_sources(home)
-    return _look_up_sources(home, [(item['name'], Path(item['path'])) for item in external_skills(home, agents, registry)
-                                   if item['name'] not in registry['skills'] and item['name'] not in records
-                                   and (selected is None or item['relative'] in selected)], known)
+    answers = {}
+    for _ in range(3):   # A copy edited during the lookup is asked again, but not forever.
+        home, registry, agents = load(home)
+        records = _recorded_sources(home)
+        asked = _look_up_sources(home, [(item['name'], Path(item['path'])) for item in external_skills(home, agents, registry)
+                                        if item['name'] not in registry['skills'] and item['name'] not in records
+                                        and (selected is None or item['relative'] in selected)], {**dict(known), **answers})
+        if not asked:
+            break
+        answers.update(asked)
+    return answers
 
 
 def absorb(all_skills=False, selected=None, expected=None, home=None, choices=None, preview=False, sources=None):
@@ -1374,11 +1382,17 @@ def absorb(all_skills=False, selected=None, expected=None, home=None, choices=No
     if sources is None:
         sources = _look_up_sources(home, missing.items())
     unknown = []
-    for name, path in missing.items():
-        source, found = sources.get((name, git_tree(path))) or _unknown_source('查询时内容正在变化。')
-        grouped[name]['source'] = source
-        if not found:
-            unknown.append(name)
+
+    def source_of(name):
+        # Another program can still edit the copy after every check above. The answer is therefore chosen by
+        # the content that was copied into the library. Stopping instead would roll that edit back.
+        def choose(tree):
+            source, found = sources.get((name, tree)) or _unknown_source('没有查到这份内容的来源。')
+            if not found:
+                unknown.append(name)
+            return source
+        return choose if name in missing else None
+
     def mutate(current, checked):
         names = sorted(grouped)
         content = [n for n in names if n not in current['skills']]
@@ -1393,7 +1407,7 @@ def absorb(all_skills=False, selected=None, expected=None, home=None, choices=No
                               {a for a in agents if name in before[a]} |
                               set(current['skills'].get(name, {}).get('assigned_agents', [])))
             if name not in current['skills']:
-                _put(home, current, grouped[name], assigned, [], checked)
+                _put(home, current, grouped[name], assigned, [], checked, source_for=source_of(name))
             else:
                 current['skills'][name]['assigned_agents'] = assigned
                 if choices.get(name) not in (None, 'store'):

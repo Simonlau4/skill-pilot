@@ -57,7 +57,7 @@ class WriteWaitTests(HomeCase):
             self.request('/api/settings/extra-sources', {'path': str(folder)})
         self.assertEqual([s['name'] for s in self.request('/api/scan')['source_copies']], ['sample'])
 
-    def test_missing_sources_are_looked_up_before_the_write_lock(self):
+    def test_sources_are_looked_up_beside_other_writes_and_never_during_one(self):
         write_skill(self.home / '.codex/skills/late', 'late')
         review = self.request('/api/absorb/preview', {})
         self.assertEqual(review['selected'], ['.codex/skills/late'])
@@ -69,9 +69,35 @@ class WriteWaitTests(HomeCase):
                 self.server.write_lock.release()
             return {'source': 'https://github.com/test/late'}
         with patch.object(github, 'verify_source', side_effect=verify):
-            self.request('/api/absorb', {'selected': review['selected'], 'revision': review['revision'], 'confirmed': True})
+            self.request('/api/absorb/sources', {'selected': review['selected']})
         self.assertEqual(free, [True], '等 GitHub 的时候其他操作要能照常写入')
+        write_skill(self.home / '.codex/skills/missed', 'missed')
+        review = self.request('/api/absorb/preview', {})
+        with patch.object(github, 'verify_source', side_effect=AssertionError('写入时页面是锁着的，不能上网')):
+            result = self.request('/api/absorb', {'selected': review['selected'], 'revision': review['revision'], 'confirmed': True})
+        self.assertEqual(result['unknown_sources'], ['missed'])
         self.assertEqual(operations.load(self.home)[1]['skills']['late']['source']['source'], 'https://github.com/test/late')
+
+    def test_windows_share_source_answers_and_never_remove_each_others(self):
+        for name in ('first-window', 'second-window'):
+            write_skill(self.home / '.codex/skills' / name, name)
+        failing, asked = {'second-window'}, []
+
+        def verify(path, name):
+            asked.append(name)
+            if name in failing:
+                raise ValueError('查询暂时失败')
+            return {'source': 'https://github.com/test/' + name}
+        with patch.object(github, 'verify_source', side_effect=verify):
+            self.request('/api/absorb/sources', {'selected': ['.codex/skills/first-window']})
+            review = self.request('/api/absorb/preview', {'selected': ['.codex/skills/first-window']})
+            self.request('/api/absorb/sources', {'selected': ['.codex/skills/second-window']})
+            failing.clear()
+            self.request('/api/absorb/sources', {})
+        self.assertEqual(asked, ['first-window', 'second-window', 'second-window'], '查到的不再问，没查到的下次再问')
+        result = self.request('/api/absorb', {'selected': review['selected'], 'revision': review['revision'], 'confirmed': True})
+        self.assertNotIn('unknown_sources', result)
+        self.assertEqual(operations.load(self.home)[1]['skills']['first-window']['source']['source'], 'https://github.com/test/first-window')
 
     def test_only_the_reviewed_copies_are_adopted(self):
         write_skill(self.home / '.codex/skills/seen', 'seen')
@@ -165,6 +191,36 @@ class AdoptionTests(HomeCase):
             operations.absorb(all_skills=True, home=self.home, sources=sources)
         self.assertEqual(seen, [original])
         self.assertEqual([key for key in sources], [('moving', sources[('moving', store.git_tree(self.home / '.skill-pilot/bases/moving'))][0]['tree_sha'])])
+
+    def test_an_edit_between_the_checks_and_the_copy_keeps_the_edit_and_drops_the_old_source(self):
+        live = write_skill(self.home / '.codex/skills/racing', 'racing', 'first version')
+        with patch.object(github, 'verify_source', return_value={'source': 'https://github.com/test/first'}):
+            sources = operations.absorb_sources(self.home)
+        snapshot = operations._snapshot
+
+        def edited_after_the_backup(*args, **kwargs):
+            result = snapshot(*args, **kwargs)
+            write_skill(live, 'racing', 'second version')
+            return result
+        with patch.object(operations, '_snapshot', side_effect=edited_after_the_backup):
+            result = operations.absorb(all_skills=True, home=self.home, sources=sources)
+        self.assertEqual(result['unknown_sources'], ['racing'])
+        self.assertEqual(operations.load(self.home)[1]['skills']['racing']['source']['source'], '来源不明')
+        self.assertIn('second version', (live / 'SKILL.md').read_text(encoding='utf-8'), '外部刚改的内容不能被退回去')
+
+    def test_a_copy_edited_during_the_lookup_is_asked_again(self):
+        live, seen = write_skill(self.home / '.codex/skills/moving', 'moving', 'first version'), []
+
+        def verify(path, name):
+            text = (Path(path) / 'SKILL.md').read_text(encoding='utf-8')
+            seen.append('second' if 'second version' in text else 'first')
+            write_skill(live, 'moving', 'second version')
+            return {'source': 'https://github.com/test/' + seen[-1]}
+        with patch.object(github, 'verify_source', side_effect=verify):
+            sources = operations.absorb_sources(self.home)
+        operations.absorb(all_skills=True, home=self.home, sources=sources)
+        self.assertEqual(seen, ['first', 'second'])
+        self.assertEqual(operations.load(self.home)[1]['skills']['moving']['source']['source'], 'https://github.com/test/second')
 
     def test_copies_without_an_answer_are_adopted_as_unknown_instead_of_asking_during_the_write(self):
         write_skill(self.home / '.codex/skills/late', 'late')

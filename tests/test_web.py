@@ -206,30 +206,6 @@ class MigrationWebTests(unittest.TestCase):
         self.assertEqual(self.request('/api/restore',{"confirmed":True,"backup_id":result['backup_id']})[0],200)
         self.assertEqual(physical_state(self.home/'.codex/skills'),before)
 
-    def test_quick_undo_of_organizing_stops_when_something_was_installed_since(self):
-        before = physical_state(self.home/'.codex/skills')
-        def organize():
-            _, plan = self.request('/api/migration/plan')
-            status, result = self.request('/api/migration/apply', {"confirmed":True,"plan_id":plan['plan_id'],"agents":plan['agents']})
-            self.assertEqual(status, 200, result)
-            return {"confirmed":True, "backup_id":result['backup_id'], "revision":result['revision']}
-        undo = organize()
-        later = self.home/'.codex/skills/installed-later'
-        later.mkdir()
-        (later/'SKILL.md').write_text('---\nname: installed-later\ndescription: later\n---\n')
-        status, result = self.request('/api/restore', undo)
-        self.assertEqual((status, result['restored']), (200, False), result)
-        self.assertTrue((later/'SKILL.md').is_file(), '后来装的不能不声不响地没了')
-        self.assertTrue((self.home/'.skill-pilot/store/sample').is_dir())
-        # 看过说明、确认要一起退掉的，照常还原。
-        status, result = self.request('/api/restore', {k: undo[k] for k in ('confirmed', 'backup_id')})
-        self.assertEqual((status, result['restored']), (200, True), result)
-        self.assertEqual(physical_state(self.home/'.codex/skills'), before)
-        # 什么都没动过，直接退回。
-        status, result = self.request('/api/restore', organize())
-        self.assertEqual((status, result['restored']), (200, True), result)
-        self.assertEqual(physical_state(self.home/'.codex/skills'), before)
-
     def test_readonly_target_write_denied(self):
         _, plan=self.request('/api/migration/plan')
         with patch('skill_pilot.web.server.preview_allowed',return_value=False):
@@ -249,8 +225,6 @@ class M3WebTests(MigrationWebTests):
         store.apply(plan['plan_id'],self.home)
 
     # The inherited migration scenarios belong to the unmigrated fixture.
-    test_quick_undo_of_organizing_stops_when_something_was_installed_since = None
-
     def test_writes_require_confirmation_and_same_origin(self):
         _,table=self.request('/api/table')
         body={'changes':[{'skill':'sample','agent':'claude','enabled':True}], 'revision':table['revision']}
