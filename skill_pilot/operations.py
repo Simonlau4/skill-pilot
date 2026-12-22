@@ -11,6 +11,7 @@ import logging
 import os
 import re
 import shutil
+import tempfile
 import threading
 from datetime import datetime, timezone
 from pathlib import Path
@@ -1259,6 +1260,11 @@ def update_local(name, folder, expected=None, home=None, confirmed=False, _bundl
     return _run(home, registry, agents, expected or revision(home, agents), message, mutate)
 
 
+def _unknown_source(reason):
+    return {'source': '来源不明', 'source_path': '', 'confidence': '低',
+            'evidence': '统一管理时没能查到上游来源：' + reason}, False
+
+
 def _find_source(home, path, name):
     """One failed lookup must not stop the others from being adopted: the skill works the same
     without a recorded source, and the reason stays in the record and the log."""
@@ -1267,8 +1273,25 @@ def _find_source(home, path, name):
     except (ValueError, KeyError, OSError) as error:
         from . import diagnostics
         diagnostics.record(home, 'backend', '查询技能来源', error)
-        return {'source': '来源不明', 'source_path': '', 'confidence': '低',
-                'evidence': '统一管理时没能查到上游来源：' + (str(error) if isinstance(error, ValueError) else '查询没有完成。')}, False
+        return _unknown_source(str(error) if isinstance(error, ValueError) else '查询没有完成。')
+
+
+def _look_up_sources(home, wanted, known=()):
+    """Answers keyed by (name, tree). Each lookup reads a private copy, and the key is the tree of that
+    same copy: a skill edited meanwhile, even if the edit is taken back, never gets the wrong answer."""
+    with tempfile.TemporaryDirectory(prefix='skill-pilot-source-') as temporary:
+        copies = {}
+        for number, (name, path) in enumerate(wanted):
+            copy = Path(temporary) / str(number) / path.name
+            try:
+                copytree(path, copy, symlinks=True, ignore=shutil.ignore_patterns(*SKIP_CONTENT))
+                key = name, git_tree(copy)
+            except (OSError, shutil.Error):
+                continue   # It is changing or gone; absorb() reports it as unknown or stops on the revision.
+            if key not in known:
+                copies.setdefault(key, copy)
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            return dict(zip(copies, pool.map(lambda key: _find_source(home, copies[key], key[0]), copies)))
 
 
 def _recorded_sources(home):
@@ -1276,19 +1299,21 @@ def _recorded_sources(home):
     return json.loads(path.read_text()).get('skills', {}) if path.exists() else {}
 
 
-def absorb_sources(home=None):
+def absorb_sources(home=None, selected=None, known=()):
     """Look up where new copies came from. This only asks GitHub and changes nothing, so the dashboard
-    runs it before taking the write lock; absorb() then uses an answer only for the exact same content."""
+    runs it before taking the write lock; absorb() then uses an answer only for the exact same content.
+    Copies whose answer is already in known are not asked again."""
+    if selected is not None and not isinstance(selected, list):
+        raise ValueError('请指定要统一管理的副本位置。')
     home, registry, agents = load(home)
-    records, wanted = _recorded_sources(home), {}
-    for item in external_skills(home, agents, registry):
-        if item['name'] not in registry['skills'] and item['name'] not in records:
-            wanted.setdefault((item['name'], git_tree(Path(item['path']))), Path(item['path']))
-    with ThreadPoolExecutor(max_workers=4) as pool:
-        return dict(zip(wanted, pool.map(lambda key: _find_source(home, wanted[key], key[0]), wanted)))
+    records = _recorded_sources(home)
+    return _look_up_sources(home, [(item['name'], Path(item['path'])) for item in external_skills(home, agents, registry)
+                                   if item['name'] not in registry['skills'] and item['name'] not in records
+                                   and (selected is None or item['relative'] in selected)], known)
 
 
 def absorb(all_skills=False, selected=None, expected=None, home=None, choices=None, preview=False, sources=None):
+    """sources holds answers from absorb_sources(); when given, nothing is asked over the network here."""
     home, registry, agents = load(home)
     if not preview:
         guard(home / '.skill-pilot', home)
@@ -1333,7 +1358,7 @@ def absorb(all_skills=False, selected=None, expected=None, home=None, choices=No
         grouped[name] = next((s for s in copies if s['relative'] == choice), copies[0])
     if preview or collisions:
         return {'revision': start, 'skills': sorted(grouped), 'conflicts': collisions,
-                'needs_confirmation': True, 'message': '请核对副本差异和保留版本，文件没有改动。'}
+                'selected': [s['relative'] for s in candidates], 'needs_confirmation': True, 'message': '请核对副本差异和保留版本，文件没有改动。'}
     records = _recorded_sources(home)
     missing = {}
     for name, item in grouped.items():
@@ -1346,16 +1371,14 @@ def absorb(all_skills=False, selected=None, expected=None, home=None, choices=No
                               'confidence': '高', 'evidence': '继承现有安装来源记录'}
         else:
             missing[name] = Path(item['path'])
+    if sources is None:
+        sources = _look_up_sources(home, missing.items())
     unknown = []
-
-    def source_of(name):
-        known = sources and sources.get((name, git_tree(missing[name])))
-        return known or _find_source(home, missing[name], name)
-    with ThreadPoolExecutor(max_workers=4) as pool:
-        for name, (source, found) in zip(missing, pool.map(source_of, missing)):
-            grouped[name]['source'] = source
-            if not found:
-                unknown.append(name)
+    for name, path in missing.items():
+        source, found = sources.get((name, git_tree(path))) or _unknown_source('查询时内容正在变化。')
+        grouped[name]['source'] = source
+        if not found:
+            unknown.append(name)
     def mutate(current, checked):
         names = sorted(grouped)
         content = [n for n in names if n not in current['skills']]

@@ -17,6 +17,10 @@ def functions(*names):
 
 class UxStaticTests(unittest.TestCase):
     def run_script(self, source):
+        # 脚本里有等不到的结果时，node 会当成正常结束；跑到最后一行才算通过。
+        if '(async () => {' in source:
+            source = source.replace('})().catch(', "  finished = true;\n})().catch(")
+            source = "let finished = false;\nprocess.on('exit', code => { if (!code && !finished) { console.error('没有跑完'); process.exitCode = 1; } });\n" + source
         result = subprocess.run(['node', '-e', source], capture_output=True, text=True)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
@@ -42,7 +46,7 @@ const askConfirm = options => new Promise((resolve, reject) => open.push({option
   assert.equal(open.length, 3, '前一个出错不能堵住后面的');
   open[2].resolve(false);
   assert.equal(await third, false);
-})();
+})().catch(error => { console.error(error); process.exit(1); });
 """)
 
     def test_copied_shows_on_the_button_and_restores_after_repeat_clicks(self):
@@ -255,6 +259,164 @@ takeAway(b);
 assert.equal(b.isConnected, false, '减少动态效果时直接拿走');
 rearrange(box, item => item.key, () => { c.top = 0; });
 assert.equal(played.length, 0);
+""")
+
+    def test_messages_at_the_bottom_leave_where_they_are(self):
+        # 底部提示贴着窗口底边、从下往上排：收起一条，整组往下缩，离开的那条不能跟着掉下去。
+        self.run_script(r"""
+const assert = require('node:assert/strict');
+const innerHeight = 800, MOVE_MARGIN = 200, itemMoves = new WeakMap();
+const prefersReducedMotion = () => false;
+const played = [];
+const play = (item, frames) => { const motion = {item, frames, cancel() {}}; played.push(motion); return motion; };
+""" + functions('function rearrange(', 'function takeAway(') + r"""
+const HEIGHT = 50, BOTTOM = 780;
+const box = {children: [], offsetHeight: 1, get firstElementChild() { return this.children[0]; }, get lastElementChild() { return this.children.at(-1); },
+  flow() { return this.children.filter(item => item.style.position !== 'absolute'); },
+  getBoundingClientRect() { return {top: BOTTOM - this.flow().length * HEIGHT, left: 0}; }};
+const item = key => ({key, style: {}, isConnected: true, parentElement: box, getBoundingClientRect() {
+  const top = this.style.position === 'absolute' ? box.getBoundingClientRect().top + parseFloat(this.style.top)
+    : BOTTOM - (box.flow().indexOf(this) + 1) * HEIGHT;
+  return {top, bottom: top + HEIGHT, left: 0, width: 300, height: HEIGHT};
+}});
+const [newest, middle, oldest] = box.children = ['newest', 'middle', 'oldest'].map(item);
+const before = middle.getBoundingClientRect().top;
+takeAway(middle);
+assert.equal(middle.getBoundingClientRect().top, before, '在原地淡出');
+const moved = played.filter(motion => motion.item === oldest && motion.frames[0].transform);
+assert.equal(moved[0].frames[0].transform, 'translateY(-50px)', '上面那条滑下来补位');
+
+// 最新的在窗口外时，后面看得见的照样要量。
+played.length = 0;
+const at = (key, top) => ({key, top, getBoundingClientRect() { return {top: this.top, bottom: this.top + HEIGHT}; }});
+const low = at('low', 5000), high = at('high', 300);
+box.children = [low, high];
+rearrange(box, node => node.key, () => { high.top = 200; });
+assert.deepEqual(played.map(motion => motion.item.key), ['high']);
+""")
+
+    def test_switching_again_continues_from_what_is_on_screen(self):
+        self.run_script(r"""
+const assert = require('node:assert/strict');
+const shownContent = new WeakMap(), contentMoves = new WeakMap();
+const getComputedStyle = () => ({opacity: '0.82', transform: 'matrix(1, 0, 0, 1, 0, 1.5)'});
+const played = [];
+const play = (box, frames) => { const motion = {frames, playState: 'running', cancel() { this.playState = 'idle'; }}; played.push(motion); return motion; };
+""" + functions('function swapContent(') + r"""
+const box = {};
+swapContent(box, 'a');
+assert.equal(played.length, 0, '第一次显示不用动');
+swapContent(box, 'b');
+assert.deepEqual(played[0].frames[0], {opacity: 0.4, transform: 'translateY(6px)'});
+swapContent(box, 'c');
+assert.deepEqual(played[1].frames[0], {opacity: '0.82', transform: 'matrix(1, 0, 0, 1, 0, 1.5)'}, '不退回去重来');
+assert.equal(played[0].playState, 'idle');
+played[1].playState = 'finished';
+swapContent(box, 'd');
+assert.equal(played[2].frames[0].opacity, 0.4);
+""")
+
+    def test_a_slow_single_switch_speaks_up_on_its_own(self):
+        lines = [next(line for line in SOURCE.splitlines() if line.startswith(start))
+                 for start in ('const QUIET_MS', 'const quietJobs', 'const jobQuiet')]
+        self.run_script(r"""
+const assert = require('node:assert/strict');
+const jobActive = job => job.status === 'running';
+const timers = [], drawn = [];
+const setTimeout = (fn, ms) => timers.push([fn, ms]);
+const state = {jobs: [{id: 'slow', status: 'running'}, {id: 'quick', status: 'running'}]};
+const renderJobs = () => drawn.push('jobs'), renderJobState = () => drawn.push('rows');
+""" + '\n'.join(lines) + functions('function keepJobQuiet(') + r"""
+keepJobQuiet('slow'); keepJobQuiet('quick');
+assert.equal(jobQuiet(state.jobs[0]), true);
+state.jobs[1].status = 'done';
+assert.deepEqual(timers.map(([, ms]) => ms), [QUIET_MS, QUIET_MS]);
+timers[1][0]();
+assert.deepEqual(drawn, [], '已经做完的不用再画');
+timers[0][0]();
+assert.deepEqual(drawn, ['jobs', 'rows'], '任务没有变化时轮询不会重画，要自己说出来');
+assert.equal(jobQuiet(state.jobs[0]), false);
+assert.equal(quietJobs.size, 0, '不留着用过的记录');
+""")
+
+    def test_undo_of_organizing_asks_only_when_it_would_take_later_changes(self):
+        self.run_script(r"""
+const assert = require('node:assert/strict');
+let answers, asked, agree, sent;
+const api = async (path, body) => { sent.push(body.revision || ''); const next = answers.shift(); if (next instanceof Error) throw next; return next; };
+const confirmDialog = async options => { asked.push(options); return agree; };
+const finishMigration = async (title, result) => result, migrationError = () => {};
+const runWrite = async ({work}) => { try { return await work(); } catch { return null; } };
+""" + functions('async function restoreBackup(') + r"""
+const run = async (replies, yes, options) => { answers = replies; agree = yes; asked = []; sent = []; return restoreBackup('b', null, options); };
+(async () => {
+  assert.equal(await run([{restored: true}], false, {revision: 'r'}), true);
+  assert.equal(asked.length, 0, '什么都没动过，直接退回');
+  assert.equal(await run([{restored: false}, {restored: true}], true, {revision: 'r'}), true);
+  assert.ok(asked[0].lines[0].includes('一起退掉') && asked[0].danger);
+  assert.deepEqual(sent, ['r', '']);
+  assert.equal(await run([{restored: false}], false, {revision: 'r'}), false, '不同意就不动，提示里的「撤销」留着');
+  assert.deepEqual(sent, ['r']);
+  assert.equal(await run([new Error('失败')], true, {revision: 'r'}), false, '没做成也要留着「撤销」');
+  assert.equal(asked.length, 0);
+  assert.equal(await run([{restored: true}], true), true);
+  assert.equal(asked.length, 1, '从备份里还原照旧先问');
+  assert.equal(await run([new Error('失败')], true), false);
+})().catch(error => { console.error(error); process.exit(1); });
+""")
+
+    def test_a_write_does_not_wait_for_the_full_inventory(self):
+        self.run_script(r"""
+const assert = require('node:assert/strict');
+const state = {page: 'skills', detail: 'one', inventory: {n: 0}};
+let inventoryRequest = null, inventoryOutdated = false, scans = [];
+const api = path => new Promise(resolve => scans.push(() => resolve({n: scans.length})));
+const refreshTable = async () => {}, refreshLog = async () => {}, refreshAgents = async () => {}, loadCleanup = async () => {}, toast = () => {};
+const renderDiagnostics = () => {}, renderDetail = () => {}, renderFooter = () => {}, setTask = () => {}, clearTask = () => {};
+const tick = () => new Promise(setImmediate);
+""" + functions('async function refreshInventory(', 'async function refreshEverything(') + r"""
+(async () => {
+  await refreshEverything();
+  assert.equal(scans.length, 1, '盘点在后台读，写入不等它');
+  await refreshEverything();
+  assert.equal(scans.length, 1);
+  const reading = inventoryRequest;
+  scans[0](); await tick();
+  assert.equal(scans.length, 2, '读到一半又写过，要再读一次');
+  scans[1](); await reading;
+  assert.deepEqual(state.inventory, {n: 2});
+  assert.equal(inventoryRequest, null);
+})().catch(error => { console.error(error); process.exit(1); });
+""")
+
+    def test_choosing_versions_waits_for_sources_before_locking_the_page(self):
+        self.run_script(r"""
+const assert = require('node:assert/strict');
+const nodes = {'absorb-dialog': {open: true}, 'absorb-message': {}};
+const $ = id => nodes[id];
+let absorbSources = null, absorbReview = {selected: ['a'], conflicts: [{name: 'one'}], revision: 'old'}, latest, finish;
+const events = [];
+const api = async (path, body) => { events.push(body.selected.join()); return latest; };
+const withBusy = async (button, text, work) => work();
+const chooseAbsorb = review => { absorbReview = review; events.push('choose'); };
+const escape = value => value, feedbackButton = () => '';
+""" + functions('async function settleAbsorbReview(') + r"""
+const wait = () => { absorbSources = new Promise(resolve => { finish = resolve; }); };
+(async () => {
+  const review = absorbReview;
+  assert.equal(await settleAbsorbReview(review), review, '已经查完就直接用');
+  wait(); latest = {...review, revision: 'new'};
+  let waiting = settleAbsorbReview(review); finish();
+  assert.equal((await waiting).revision, 'new', '等的时候别处改过，用最新的编号');
+  wait(); waiting = settleAbsorbReview(review); nodes['absorb-dialog'].open = false; finish();
+  assert.equal(await waiting, null, '关掉窗口就是不继续了');
+  assert.deepEqual(events, ['a']);
+  nodes['absorb-dialog'].open = true;
+  wait(); latest = {...review, conflicts: [{name: 'one', changed: true}]};
+  waiting = settleAbsorbReview(review); finish();
+  assert.equal(await waiting, null);
+  assert.deepEqual(events, ['a', 'a', 'choose'], '副本变了，请人重新选');
+})().catch(error => { console.error(error); process.exit(1); });
 """)
 
     def test_single_switch_does_not_flash_in_between_states(self):

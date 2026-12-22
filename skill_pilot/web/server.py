@@ -181,6 +181,12 @@ class JobInputError(ValueError):
     """Malformed queue requests are reported as 400, before doing any work."""
 
 
+def github_link_key(identifier):
+    """Two links are the same when the repository matches in any case and the branch and folder match exactly."""
+    repository, _, folder = identifier.partition('/tree/')
+    return repository.casefold(), folder
+
+
 def job_parameters(body):
     kind = body.get('kind')
     if not isinstance(kind, str) or kind not in {
@@ -890,7 +896,8 @@ class Dashboard(ThreadingHTTPServer):
         with self.jobs_lock:
             self._accept_jobs()
             # 同一个仓库（不分大小写）已在队列里排着或正在装，就不再加；装完或失败的那条由这次替换。
-            same = [i for i in self.team_queue if i.get('key', '').casefold() == ('github:' + identifier).casefold()]
+            same = [i for i in self.team_queue if i.get('key', '').startswith('github:')
+                    and github_link_key(i['key'].removeprefix('github:')) == github_link_key(identifier)]
             active = next((i for i in same if i['status'] in ACTIVE_JOBS), None)
             if active:
                 return {'job': self.public_job(active), 'duplicate': True, 'version': self.jobs_version}
@@ -915,17 +922,15 @@ class Dashboard(ThreadingHTTPServer):
             raise JobInputError('有链接无法识别：' + '；'.join(problems) + '。')
         seen, unique = set(), []
         for identifier in identifiers:
-            repository, _, folder = identifier.partition('/tree/')
-            same = (repository.casefold(), folder)   # 仓库名不分大小写，文件夹分
+            same = github_link_key(identifier)
             if same not in seen:
                 seen.add(same)
                 unique.append(identifier)
         with self.jobs_lock:
             self._accept_jobs()
-        for identifier in unique:
-            self._queue_github_link(identifier)
-        status = self.team_queue_status()
-        return {**status, 'links': ['github:' + identifier for identifier in unique]}
+        # 已在排队的那条可能用的是另一种大小写，页面要按它实际的编号找进度。
+        keys = [self._queue_github_link(identifier)['job']['key'] for identifier in unique]
+        return {**self.team_queue_status(), 'links': keys}
 
     def queue_team_pack(self, key, keys):
         if (not isinstance(key, str) or not isinstance(keys, list) or not keys or
@@ -2875,7 +2880,7 @@ class Handler(BaseHTTPRequestHandler):
                 self.reply(200, preview_absorb(self.server.home, body.get('selected')))
                 return
             if path == '/api/absorb/sources':
-                self.server.absorb_sources = operations.absorb_sources(self.server.home)
+                self.server.absorb_sources = operations.absorb_sources(self.server.home, body.get('selected'))
                 self.reply(200, {'checked': len(self.server.absorb_sources)})
                 return
             if path == '/api/incoming/compare':
@@ -2920,6 +2925,10 @@ class Handler(BaseHTTPRequestHandler):
             if not preview_allowed(self.server.home):
                 self.reply(403, {"error": "当前处于只读模式，文件没有改动。"})
                 return
+            if path == '/api/absorb':
+                # 页面会先查好来源；还缺的在拿写入锁之前补查，别让其他操作跟着等 GitHub。
+                self.server.absorb_sources.update(operations.absorb_sources(
+                    self.server.home, body.get('selected'), self.server.absorb_sources))
             with self.server.local_write(restoring=path == '/api/restore'):
                 if path in {'/api/cleanup/apply', '/api/cleanup/delete/apply'}:
                     try:
@@ -2933,11 +2942,14 @@ class Handler(BaseHTTPRequestHandler):
                 if path == "/api/migration/apply":
                     result = apply(body["plan_id"], self.server.home, body["agents"], body.get("choices"), body.get("sources"))
                     operations.bootstrap(self.server.home)
+                    # 撤销整理时用来核对：之后又装过、改过技能，就不能不声不响地一起退掉。
+                    result = {**result, 'revision': operations.revision(self.server.home, operations.load(self.server.home)[2])}
                 elif path == '/api/restore':
-                    result = restore(body["backup_id"], self.server.home)
-                    with self.server.jobs_lock:
-                        self.server.jobs_blocked = ''
-                        self.server.jobs_version += 1
+                    result = restore(body["backup_id"], self.server.home, body.get('revision'))
+                    if result['restored']:
+                        with self.server.jobs_lock:
+                            self.server.jobs_blocked = ''
+                            self.server.jobs_version += 1
                 elif path == '/api/assignment/apply':
                     result = operations.apply_assign(body['changes'], body['revision'], True, self.server.home,
                                                      body.get('recheck') is True,

@@ -27,7 +27,7 @@ const context = {
   renderInstallRail() { calls.push(['render']); },
   jobsBlocked: () => context.blocked,
   async withBusy(button, text, work) { await work(); },
-  async addToStoreQueue(body) { calls.push(['queue', body]); if (context.failQueue) throw Object.assign(new Error('加不进'), {error_id: 'q1'}); return {items: []}; },
+  async addToStoreQueue(body) { calls.push(['queue', body]); if (context.failQueue) throw Object.assign(new Error('加不进'), {error_id: 'q1'}); return {items: [], links: context.keys}; },
   applyQueue() { calls.push(['apply']); },
   toast(t) { calls.push(['toast', t.text]); },
   currentAgent: () => context.agent,
@@ -129,6 +129,16 @@ const plain = value => JSON.parse(JSON.stringify(value));
   html = linkBatchCard(linkBatch, true);
   assert.ok(html.includes('这批没有装成技能') && !html.includes('data-link-batch-assign'), html);
 
+  // 同一个仓库早就在排队、大小写不同：按后台实际的那一条显示进度。
+  startLinkBatch('https://github.com/Acme/Kit https://github.com/other/kit');
+  context.keys = ['github:acme/kit', 'github:other/kit'];
+  context.queue = [{key: 'github:acme/kit', status: 'waiting'}, {key: 'github:other/kit', status: 'done', installed: ['z']}];
+  await installLinkBatch({});
+  assert.ok(linkBatchCard(linkBatch, true).includes('还剩 1 个链接') && linkBatchCard(linkBatch, true).includes('排队中'), linkBatchCard(linkBatch, true));
+  context.keys = undefined;
+  startLinkBatch(text);
+  linkBatch.queued = true;
+
   // 去启用：刚装好的不在技能表就先补读，再直接打开「启用到…」。
   context.queue = [{key: 'github:acme/skills', status: 'done', installed: ['a', 'b'], reuse: ['c']}];
   calls.length = 0;
@@ -166,6 +176,26 @@ SAME = ['https://github.com/a/b', 'https://github.com/a/b.git', 'https://github.
 class GitHubLinksStaticTests(unittest.TestCase):
     def test_paste_recognise_dedupe_queue_retry_and_enable(self):
         result = subprocess.run(['node', '-e', SCRIPT], cwd=STATIC.parents[2], capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_reading_one_link_replaces_the_batch_card(self):
+        script = PRELUDE + r"""
+const inspect = cut('async function inspectInstall(', '/* 「全部安装」');
+const context = {URL, assert, input: {value: 'https://github.com/acme/kit'}, shown: []};
+context.context = context;
+vm.createContext(context);
+vm.runInContext(`
+let linkBatch = {links: []}, installReadingUrl = '', installInspectedUrl = '', installInspectSequence = 0, railReview = null,
+  installReadError = '', installReadErrorId = '', installSummaryExpanded = false, installTargets = new Set();
+const INSTALL_URL_PATTERN = /github/;
+const $ = () => context.input, startLinkBatch = () => false, api = async () => ({id: 'one'});
+const renderInstallRail = () => context.shown.push(linkBatch ? 'batch' : installReadingUrl ? 'reading' : railReview ? 'review' : '');
+${inspect}
+this.run = inspectInstall;
+`, context);
+context.run().then(() => assert.deepStrictEqual([...context.shown], ['reading', 'review'])).catch(error => { console.error(error); process.exit(1); });
+"""
+        result = subprocess.run(['node', '-e', script], cwd=STATIC.parents[2], capture_output=True, text=True)
         self.assertEqual(result.returncode, 0, result.stderr)
 
     def test_page_and_server_read_links_the_same_way(self):

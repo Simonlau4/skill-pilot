@@ -64,9 +64,12 @@ function rearrange(container, keyOf, change) {
   if (prefersReducedMotion() || !container.offsetHeight) return change();
   const limit = innerHeight + MOVE_MARGIN;
   const before = new Map();
+  // 从上往下排的，过了窗口底边就不用再量；从下往上排的（底部提示）得逐个看。
+  const [first, last] = [container.firstElementChild, container.lastElementChild];
+  const upward = first !== last && first.getBoundingClientRect().top > last.getBoundingClientRect().top;
   for (const item of container.children) {
     const top = item.getBoundingClientRect().top;
-    if (top > limit) break;
+    if (top > limit) { if (upward) continue; break; }
     before.set(keyOf(item), top);
   }
   const result = change();
@@ -75,7 +78,7 @@ function rearrange(container, keyOf, change) {
   const moves = [];
   for (const item of container.children) {
     const box = item.getBoundingClientRect();
-    if (box.top > limit) break;
+    if (box.top > limit) { if (upward) continue; break; }
     if (box.bottom < -MOVE_MARGIN) continue;
     const from = before.get(keyOf(item));
     const distance = from === undefined ? 0 : from - box.top;
@@ -103,6 +106,10 @@ function takeAway(item) {
       left: `${rect.left - bounds.left}px`, top: `${rect.top - bounds.top}px`});
   });
   itemMoves.get(item)?.cancel();
+  // 贴着窗口底边的一组，少了一条整组会往下缩：按眼前的位置校回来，它才是在原地淡出。
+  const now = item.getBoundingClientRect();
+  item.style.left = `${parseFloat(item.style.left) + rect.left - now.left}px`;
+  item.style.top = `${parseFloat(item.style.top) + rect.top - now.top}px`;
   const leaving = play(item, [{opacity: 1, transform: 'none'}, {opacity: 0, transform: 'scale(0.97)'}],
     {time: 'quick', ease: '--ease-exit', fill: 'forwards'});
   if (!leaving) { item.remove(); return; }
@@ -133,11 +140,15 @@ function swapContent(container, scope) {
   if (last === scope) return;
   shownContent.set(container, scope);
   if (last === undefined) return;
-  // 上一次还没播完就又换：从眼前的深浅接着来。没在播就不用量，量一次整页要重算样式。
+  // 上一次还没播完就又换：从眼前的深浅和位置接着走，不退回去重来。没在播就不用量，量一次整页要重算样式。
   const moving = contentMoves.get(container);
-  const opacity = moving?.playState === 'running' ? Math.min(Number(getComputedStyle(container).opacity), 0.4) : 0.4;
+  let from = {opacity: 0.4, transform: 'translateY(6px)'};
+  if (moving?.playState === 'running') {
+    const {opacity, transform} = getComputedStyle(container);
+    from = {opacity, transform};
+  }
   moving?.cancel();
-  contentMoves.set(container, play(container, [{opacity, transform: 'translateY(6px)'}, {opacity: 1, transform: 'none'}]));
+  contentMoves.set(container, play(container, [from, {opacity: 1, transform: 'none'}]));
 }
 
 /* 数字变了：变大从下面顶上来，变小从上面落下来。 */
@@ -1353,6 +1364,14 @@ function jobItemHtml(job) {
 const QUIET_MS = 1000;
 const quietJobs = new Map();
 const jobQuiet = job => jobActive(job) && quietJobs.get(job.id) > Date.now();
+function keepJobQuiet(id) {
+  quietJobs.set(id, Date.now() + QUIET_MS);
+  setTimeout(() => {
+    quietJobs.delete(id);
+    // 到点还没做完：任务本身没有变化，轮询不会重画，得自己把进度说出来。
+    if ((state.jobs || []).some(job => job.id === id && jobActive(job))) { renderJobs(); renderJobState(); }
+  }, QUIET_MS);
+}
 
 /* 任务列表重画时保留滚动、焦点和正在操作的那个按钮。 */
 function renderJobs({force = false} = {}) {
@@ -1539,7 +1558,7 @@ async function submitJob(parameters, {button = null, busyText = '正在提交…
     try {
       const result = await api('/api/jobs', {kind: parameters.kind, confirmed: true, ...parameters});
       if (!result?.job) throw new Error('任务没有加入队列，请稍后再试。');
-      if (quiet) quietJobs.set(result.job.id, Date.now() + QUIET_MS);
+      if (quiet) keepJobQuiet(result.job.id);
       adoptJob(result.job, {replaces, duplicate: result.duplicate});
       if (!quiet) announceQueued(result);
       readJobs();
@@ -4801,9 +4820,12 @@ let absorbing = false;          // 正在查来源：只上网、不改文件，
 let absorbSources = null;
 
 /* 查来源要上网，可能几十秒：单独先做，不锁页面。查不到也不拦着，统一管理时会照样处理。 */
-function findAbsorbSources() {
-  absorbSources = api('/api/absorb/sources', {}).catch(() => null);
-  return absorbSources;
+function findAbsorbSources(selected) {
+  const looking = api('/api/absorb/sources', {selected}).catch(() => null).then(() => {
+    if (absorbSources === looking) absorbSources = null;
+  });
+  absorbSources = looking;
+  return looking;
 }
 
 function renderAbsorbApply() {
@@ -4816,8 +4838,7 @@ async function applyAbsorb(review, choices, button) {
     button,
     busyText: '正在统一管理…',
     work: async () => {
-      await absorbSources;
-      const written = await api('/api/absorb', {all: true, revision: review.revision, choices, confirmed: true});
+      const written = await api('/api/absorb', {selected: review.selected, revision: review.revision, choices, confirmed: true});
       if (written.conflicts?.length) throw new Error('副本需要重新核对，请关闭后重新打开。');
       $('absorb-dialog').close();
       absorbReview = null;
@@ -4854,7 +4875,27 @@ function chooseAbsorb(review) {
       </details>`).join('')}
     </section>`).join('');
   renderAbsorbApply();
-  $('absorb-dialog').showModal();
+  if (!$('absorb-dialog').open) $('absorb-dialog').showModal();
+}
+
+/* 选好版本时来源可能还没查完：只让这个按钮等着，不锁页面；关掉窗口就是不继续了。
+   等的时候别处可能又改过，按最新的状态核对一次；副本变了就请人重新选。 */
+async function settleAbsorbReview(review, button) {
+  if (!absorbSources) return review;
+  $('absorb-message').textContent = '正在查这些技能的来源，查完就统一管理。关掉这个窗口就不继续了。';
+  try {
+    const latest = await withBusy(button, '正在查来源…', async () => {
+      await absorbSources;
+      return $('absorb-dialog').open && absorbReview === review ? api('/api/absorb/preview', {selected: review.selected}) : null;
+    });
+    if (!latest || !$('absorb-dialog').open || absorbReview !== review) return null;
+    if (JSON.stringify(latest.conflicts) === JSON.stringify(review.conflicts)) return latest;
+    chooseAbsorb(latest);
+    $('absorb-message').textContent = '副本刚刚变过，请重新选择要用的版本。';
+  } catch (error) {
+    $('absorb-message').innerHTML = escape(error.message) + feedbackButton(error.error_id);
+  }
+  return null;
 }
 
 $('new-absorb').addEventListener('click', async event => {
@@ -4865,12 +4906,11 @@ $('new-absorb').addEventListener('click', async event => {
   try {
     let review = await api('/api/absorb/preview', {});
     if (!review.skills?.length) { await refreshEverything(); return; }
-    const sources = findAbsorbSources();
+    const sources = findAbsorbSources(review.selected);
     if (!review.conflicts.length) {
       await sources;
-      // 等的时候可能又改过别的，按最新的状态再核对一次。
-      review = await api('/api/absorb/preview', {});
-      if (!review.skills?.length) { await refreshEverything(); return; }
+      // 等的时候可能又改过别的，按最新的状态再核对一次；新冒出来的不算在内，留在列表里等下次。
+      review = await api('/api/absorb/preview', {selected: review.selected});
     }
     absorbing = false;
     renderNewSkills();
@@ -4887,21 +4927,33 @@ $('new-absorb').addEventListener('click', async event => {
 $('absorb-choices').addEventListener('change', renderAbsorbApply);
 $('absorb-close').addEventListener('click', () => $('absorb-dialog').close());
 $('absorb-apply').addEventListener('click', async event => {
-  if (!absorbReview || event.currentTarget.disabled) return;
+  const button = event.currentTarget;
+  if (!absorbReview || button.disabled) return;
+  const review = await settleAbsorbReview(absorbReview, button);
+  renderAbsorbApply();
+  if (!review || button.disabled) return;
   const choices = Object.fromEntries([...document.querySelectorAll('[data-absorb-choice]')]
     .map(input => [input.dataset.absorbChoice, input.value]));
-  await applyAbsorb(absorbReview, choices, event.currentTarget);
+  await applyAbsorb(review, choices, button);
 });
 
 /* 重新加载数据。 */
 let inventoryRequest = null;
+let inventoryOutdated = false;
 
-async function refreshInventory() {
-  if (inventoryRequest) return inventoryRequest;
+/* changed：刚写入过。正在读的那次可能是写入前的样子，读完再补读一次。 */
+async function refreshInventory({changed = false} = {}) {
+  if (inventoryRequest) {
+    if (changed) inventoryOutdated = true;
+    return inventoryRequest;
+  }
   inventoryRequest = (async () => {
     try {
       if (!state.inventory) setTask('inventory', {text: '正在读取技能盘点…'});
-      state.inventory = await api('/api/scan');
+      do {
+        inventoryOutdated = false;
+        state.inventory = await api('/api/scan');
+      } while (inventoryOutdated);
       renderDiagnostics();
       if (state.detail) renderDetail();
       renderFooter();
@@ -5338,7 +5390,7 @@ async function saveExtraSource(path, remove) {
   $('extra-source-message').textContent = result.message;
   extraSourcePaths = result.extra_sources || [];
   renderExtraSources();
-  await refreshInventory();
+  refreshInventory({changed: true});
 }
 
 async function refreshSettings() {
@@ -10308,11 +10360,15 @@ async function refreshLog() {
 }
 
 async function refreshEverything() {
-  // Agent 名单独立读取，不阻挡写操作的完成提示；盘点数据仅在诊断块或技能详情打开时即时重读，否则按需懒加载。
+  // Agent 名单和盘点独立读取，不阻挡写操作的完成提示：盘点要翻遍整个主目录，可能十几秒。
+  // 盘点只在诊断块或技能详情打开时才在后台重读，否则用到再读。
   const tasks = [refreshTable(), refreshLog()];
   const needInventory = (state.page === 'settings' && state.settingsBlock === 'diagnostics') || Boolean(state.detail);
-  if (needInventory) tasks.push(refreshInventory());
-  else state.inventory = null;
+  if (needInventory) refreshInventory({changed: true});
+  else {
+    state.inventory = null;
+    inventoryOutdated = true;   // 正在读的那次也可能是写入前的
+  }
   if (state.page === 'cleanup' || state.cleanup) tasks.push(loadCleanup());
   await Promise.all(tasks);
   refreshAgents().catch(error => toast({error_id: error.error_id, text: error.message, tone: 'error', sticky: true}));
@@ -12579,6 +12635,7 @@ async function inspectInstall(force = false) {
   if (!force && (url === installInspectedUrl || !INSTALL_URL_PATTERN.test(url))) return;
   installInspectedUrl = url;
   installReadingUrl = url;
+  linkBatch = null;   // 换成读这一个；上一批已经在装的，在后台任务里继续
   const sequence = ++installInspectSequence;
   railReview = null;
   installReadError = '';
@@ -12779,6 +12836,8 @@ async function queueLinkBatch(batch, links, button) {
     try {
       const result = await addToStoreQueue({links: links.map(link => `https://github.com/${link.id}`)});
       batch.queued = true;
+      // 同一个仓库可能早就在排队，用的是另一种大小写：按后台实际的那一条找进度。
+      links.forEach((link, index) => { link.key = result.links?.[index] || link.key; });
       applyQueue(result, {force: true});
     } catch (error) {
       toast({error_id: error.error_id, text: error.message, tone: 'error', sticky: true});
@@ -14240,7 +14299,7 @@ async function finishMigration(title, result) {
   $('migration-result').textContent = title;
   $('migration-result-detail').textContent = result.message;
   migrationStep('complete');
-  await refreshInventory();
+  refreshInventory({changed: true});
   await refreshAgents().catch(() => {});
   if (renderMigrationStatus()) {
     try {
@@ -14273,28 +14332,34 @@ $('migration-apply').addEventListener('click', async event => {
       return finishMigration('整理好了', result);
     },
     // 完成提示里带“撤销”：撤销就是回到整理前，用的还是同一份备份。
-    success: result => ({text: '整理好了', undo: button => restoreBackup(result.backup_id, button, {ask: false})}),
+    success: result => ({text: '整理好了', undo: button => restoreBackup(result.backup_id, button, {revision: result.revision})}),
   });
 });
 
-async function restoreBackup(id, button = null, {ask = true} = {}) {
-  const ok = !ask || await confirmDialog({
-    title: '还原到整理前？',
-    lines: ['将各 Agent 的技能恢复至整理前的状态。'],
-    note: '还原本身也会记在操作记录里。', okText: '还原',
-  });
-  if (!ok) return false;
-  await runWrite({
+/* 还原会把整理之后新装、改过的技能一起退掉。带着刚整理完的版本号来（revision）时，后台先核对：
+   之后什么都没动过就直接退回，动过就先问。返回是否真的还原了，没还原成时提示里的「撤销」要留着。 */
+async function restoreBackup(id, button = null, {revision = ''} = {}) {
+  const restore = check => runWrite({
     button,
     busyText: '正在还原…',
     onError: migrationError,
     work: async () => {
-      const result = await api('/api/restore', {confirmed: true, backup_id: id});
-      return finishMigration('已还原到整理前', result);
+      const result = await api('/api/restore', {confirmed: true, backup_id: id, ...(check ? {revision: check} : {})});
+      return result.restored === false ? result : finishMigration('已还原到整理前', result);
     },
-    success: () => ({text: '已经还原到整理前的样子'}),
+    success: result => result.restored === false ? null : {text: '已经还原到整理前的样子'},
   });
-  return true;
+  if (revision) {
+    const result = await restore(revision);
+    if (!result) return false;
+    if (result.restored !== false) return true;
+  }
+  const ok = await confirmDialog({
+    title: '还原到整理前？',
+    lines: [revision ? '整理之后又装过或改过技能，还原会把这些改动一起退掉。' : '将各 Agent 的技能恢复至整理前的状态，整理之后装过、改过的技能会一起退掉。'],
+    note: '还原本身也会记在操作记录里。', okText: '还原', danger: true,
+  });
+  return ok ? Boolean(await restore('')) : false;
 }
 
 $('migration-restore').addEventListener('click', event => restoreBackup(backupId, event.currentTarget));

@@ -81,8 +81,8 @@ const $ = id => {
 };
 const inputs = [{value: ''}, {value: 'store'}];
 const document = {querySelectorAll: () => inputs};
-let absorbReview = {revision: 'reviewed', skills: ['one', 'two']};
-let writeBusy = null, absorbSources = Promise.resolve();
+let absorbReview = {revision: 'reviewed', skills: ['one', 'two'], selected: ['.agents/skills/one', '.agents/skills/two']};
+let writeBusy = null;
 const state = {table: {write_allowed: true, revision: 'changed-after-review'}};
 const assert = (value, message) => {if (!value) throw Error(message);};
 renderAbsorbApply();
@@ -108,6 +108,7 @@ const refreshEverything = async () => {};
   assert(submitted.path === '/api/absorb', '必须使用收编接口');
   assert(submitted.body.revision === 'reviewed', '不能用刷新后的编号冒充已核对版本');
   assert(submitted.body.choices === choices && submitted.body.confirmed, '提交必须包含所选版本');
+  assert(submitted.body.selected.length === 2 && !submitted.body.all, '只统一管理核对过的那几份');
   assert(closed && absorbReview === null, '成功后结束核对');
 })().catch(error => {console.error(error); process.exit(1);});
 '''

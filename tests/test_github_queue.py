@@ -574,6 +574,19 @@ class GitHubQueueTests(unittest.TestCase):
             self.assertEqual(registry[name]['assigned_agents'], [])
         self.assertEqual(registry['two-x']['source']['repository'], 'other/two')
 
+    def test_folders_that_differ_only_in_case_are_separate_and_a_waiting_repository_keeps_its_own_key(self):
+        with patch.object(github, 'inspect', side_effect=ValueError('示例下载失败')):
+            with self.server.write_lock:
+                folders = [f'https://github.com/other/two/tree/main/skills/{name}' for name in ('Alpha', 'alpha')]
+                result = self.links(*folders)
+                self.assertEqual([i['key'] for i in result['items']], result['links'])
+                self.assertEqual(len(result['links']), 2)
+                self.links('https://github.com/other/one')
+                again = self.links('https://github.com/OTHER/One', 'https://github.com/Other/Two/tree/main/skills/alpha')
+                self.assertEqual(again['links'], ['github:other/one', 'github:other/two/tree/main/skills/alpha'])
+                self.assertEqual(len(again['items']), 3)
+            self.wait_jobs()
+
     def test_pasted_folder_link_with_several_skills_is_tagged_by_folder_name(self):
         review = self.review('x-a', 'x-b', repository='other/two')
         with patch.object(github, 'inspect', return_value=review):

@@ -421,12 +421,18 @@ def transaction(home):
     return os.fdopen(fd, "r+")
 
 
-def restore(backup_id, home=None):
+def restore(backup_id, home=None, expected=None):
+    """With expected, restore only while nothing has changed since that revision: putting the backup
+    back would also remove whatever was installed or changed afterwards."""
     home = target_home() if home is None else Path(home).resolve()
     checked = lambda p: guard(p, home)
     checked(home / ".skill-pilot")
     with transaction(home) as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
+        if expected is not None:
+            from .operations import load, revision
+            if revision(home, load(home)[2]) != expected:
+                return {'backup_id': backup_id, 'restored': False, 'message': '整理之后又有别的改动，文件没有动。'}
         return _restore(home, backup_id, checked)
 
 
