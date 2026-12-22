@@ -181,7 +181,7 @@ class UserTagsTests(unittest.TestCase):
         registry_path.write_text(json.dumps(registry))
         self.assertNotIn('alpha', {row['name'] for row in operations.table(self.home)['skills']})
         self.assertEqual(tags.read(self.home)['alpha'], ['Acme'])
-        with self.assertRaisesRegex(ValueError, '不在登记表'):
+        with self.assertRaisesRegex(ValueError, '技能库里没有'):
             tags.update(self.home, {'skills': ['alpha'], 'remove': 'Acme'})
         self.assertEqual(self.path.read_bytes(), before)
         tags.update(self.home, {'skills': ['beta'], 'add': 'acme'})

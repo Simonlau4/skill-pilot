@@ -200,7 +200,7 @@ class DeleteTests(DeleteFixture):
                     cleanup.delete_preview(names, self.home)
                 with self.assertRaises(ValueError):
                     cleanup.delete(names, True, self.home)
-        with self.assertRaisesRegex(ValueError, '「missing」不在登记表里，请刷新后再选择。'):
+        with self.assertRaisesRegex(ValueError, '技能库里没有「missing」，请刷新后再选择。'):
             cleanup.delete_preview(['missing'], self.home)
         with self.assertRaisesRegex(ValueError, 'Skill Pilot 自带的技能只能撤下，不能删除。请取消勾选后再删除。'):
             cleanup.delete(['alpha', 'skill-pilot'], True, self.home)

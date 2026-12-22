@@ -3,11 +3,17 @@ from .platform_support import readlink
 import os
 import re
 import stat
+import threading
 from pathlib import Path
 
 from .scan import SKIP_CONTENT, cached_file_digest, entry_lstat
 
 _SKILL_REF_RE = re.compile(r'(?:[A-Za-z0-9_.-]+/)+SKILL\.md|(?<![A-Za-z0-9_.-])SKILL\.md')
+
+
+_NORMALIZED = {}  # exact folder content (git tree) -> git tree after standard processing
+_NORMALIZED_LOCK = threading.Lock()
+_NORMALIZED_MAX = 1024
 
 
 class _NeedsNormalize(Exception):
@@ -93,13 +99,31 @@ def apply(root):
 
 def tree(root):
     """Git tree identity after standard processing, without writing source files."""
-    from .store import git_object
+    from .store import git_object, git_tree
     root_str = os.fspath(Path(root))
-    if os.path.isdir(root_str):
-        try:
-            return _fast_plain_tree(root_str, 0, git_object).hex()
-        except _NeedsNormalize:
-            pass
+    if not os.path.isdir(root_str):
+        return _processed_tree(root)
+    try:
+        return _fast_plain_tree(root_str, 0, git_object).hex()
+    except _NeedsNormalize:
+        pass
+    # The processed result depends on the folder's content alone, so unchanged content is processed once.
+    content = git_tree(root_str)
+    with _NORMALIZED_LOCK:
+        known = _NORMALIZED.get(content)
+    if known is None:
+        known = _processed_tree(root)
+        # Another program may have edited the folder in between; remember only a settled reading.
+        if git_tree(root_str) == content:
+            with _NORMALIZED_LOCK:
+                if len(_NORMALIZED) >= _NORMALIZED_MAX:
+                    _NORMALIZED.clear()
+                _NORMALIZED[content] = known
+    return known
+
+
+def _processed_tree(root):
+    from .store import git_object
     dirs = {}
     for name, (data, mode) in files(root).items():
         node = dirs

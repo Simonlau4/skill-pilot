@@ -222,7 +222,7 @@ def assignment_entries(name, agents, home=None, catalog=None):
     catalog = catalog if catalog is not None else (profiles.managed(home) if home is not None else profiles.PROFILES)
     assigned = set(agents)
     if not assigned <= {p['id'] for p in catalog}:
-        raise ValueError('请选择已接入的 agent。')
+        raise ValueError('请选择已接入的 Agent。')
     recipients = [p for p in catalog if p['id'] in assigned]
     roots = list(dict.fromkeys([p['link_root'] for p in recipients] +
                               [r for p in recipients for r in p['skill_roots']]))
@@ -358,7 +358,7 @@ def reconcile_assignments(registry, home, checked, changed_names, entries_overri
             path = checked(home / relative)
             if path.exists() or path.is_symlink():
                 if not path.is_symlink() or path.resolve() != target.resolve():
-                    raise ValueError('技能入口出现了外部改动，请先收编或刷新后再应用。')
+                    raise ValueError('技能入口出现了外部改动，请先统一管理或刷新后再应用。')
         # Kept aliases must point at the store before their intermediate links go.
         for relative in desired:
             path = checked(home / relative)

@@ -279,7 +279,7 @@ def record(home, source, action, error, user_message='操作没有完成，请�
         action = {'check': '检查程序更新', 'apply': '安装程序更新', 'assignment': '分配技能',
                   'install': '安装技能', 'update': '更新技能', 'cleanup_withdraw': '撤下技能',
                   'cleanup_delete': '删除技能', 'restore': '恢复技能',
-                  'team_install': '安装团队技能', 'github_install': '安装热门技能'}.get(action, action)
+                  'team_install': '安装团队技能', 'github_install': '安装 GitHub 技能'}.get(action, action)
         action = sanitize(action, home, 160)
         detail = '\n'.join(type(e).__name__ + ': ' + str(e) for e in chain)
         if source == 'frontend':

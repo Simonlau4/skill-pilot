@@ -351,11 +351,34 @@ const withdrawn = skill => !(state.draft[skill] || []).includes('codex');
   calls.at(-1).resolve(plan(['alpha', 'beta']));
   await delay(40);
   await ok;
-  if (confirms.length !== 1) fail('当前核对应确认一次，实际 ' + confirms.length);
-  const confirmed = names(confirms[0].groups.flatMap(group => group.items));
+  if (confirms.length) fail('待应用栏里已经逐项列过，不应再问一遍，实际问了 ' + confirms.length + ' 次');
   const sent = names(jobs[0] && jobs[0].changes);
-  if (confirmed !== 'alpha,beta' || sent !== 'alpha,beta') fail('确认和提交不一致：' + confirmed + ' / ' + sent);
+  if (jobs.length !== 1 || sent !== 'alpha,beta') fail('提交的和托盘里列的不一致：' + sent);
   if (state.assignmentIntents.size) fail('已经提交的选择不应留在托盘里');
+
+  // 按下应用时最新状态多出一处托盘里没列过的影响：停下来问一次，写清多了什么；取消就不提交。
+  const startSurprise = async () => {
+    vm.runInContext("changeAssignment('alpha', 'codex', false)", context);
+    await delay(60);
+    calls.at(-1).resolve(plan(['alpha']));
+    await delay(30);
+    const running = vm.runInContext('applyAssignment({})', context);
+    await delay(20);
+    calls.at(-1).resolve(plan(['alpha', 'beta']));
+    await delay(40);
+    await running;
+  };
+  reset();
+  confirmAnswer = false;
+  await startSurprise();
+  if (confirms.length !== 1) fail('出现没列过的影响时应确认一次，实际 ' + confirms.length);
+  if (names(confirms[0].groups.flatMap(group => group.items)) !== 'beta') fail('确认里应只写新多出来的：' + JSON.stringify(confirms[0].groups));
+  if (jobs.length || !withdrawn('alpha')) fail('取消后不应提交，原来的选择要留着');
+
+  reset();
+  await startSurprise();
+  if (confirms.length !== 1 || jobs.length !== 1) fail('确认后应提交一次');
+  if (names(jobs[0].seen.changes) !== 'alpha,beta') fail('提交时应带上刚确认过的影响：' + JSON.stringify(jobs[0].seen));
 })().catch(error => { console.error(error); process.exit(1); });
 """
         result = subprocess.run(['node', '-e', script], cwd=STATIC.parents[2], capture_output=True, text=True)

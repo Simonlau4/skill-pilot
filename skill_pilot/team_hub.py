@@ -3444,6 +3444,9 @@ class Handler(BaseHTTPRequestHandler):
 
 
 class HubServer(ThreadingHTTPServer):
+    # Several members open or sync at the same moment; the default of 5 waiting connections drops some.
+    request_queue_size = 128
+
     def __init__(self, data, host='0.0.0.0', port=8765, open=False, feedback_webhook='',
                  github_refresh_hours=GITHUB_REFRESH_HOURS):
         if not 0 <= port <= 65535:

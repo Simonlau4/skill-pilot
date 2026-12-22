@@ -23,7 +23,7 @@ def _preview_common(names, home, *, verb, check_skill):
     selected = sorted(set(names))
     for name in selected:
         if name not in registry['skills']:
-            raise ValueError(f'「{name}」不在登记表里，请刷新后再选择。')
+            raise ValueError(f'技能库里没有「{name}」，请刷新后再选择。')
         check_skill(name, registry['skills'][name])
     titles = {name: label['title'] for group in labels.read(home)
               for name, label in group['skills'].items()}
@@ -76,7 +76,7 @@ def preview(names, home=None):
         if not projects.in_use(name, skill, project_map):
             raise ValueError(f'「{name}」目前没有分配，不能撤下。')
     _, _, _, view = _preview_common(names, home, verb='撤下', check_skill=check_skill)
-    scope = '所有使用位置' if view.get('project_assignments') else '所有 agent '
+    scope = '所有使用位置' if view.get('project_assignments') else '所有 Agent '
     return {**view, 'message': f'从{scope}撤下 {len(view["skills"])} 个技能'}
 
 

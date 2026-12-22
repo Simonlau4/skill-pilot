@@ -63,7 +63,7 @@ def update(home, body):
         registry = load(home)[1]['skills']
         for name in names:
             if name not in registry:
-                raise ValueError(f'技能“{name}”不在登记表里，请刷新后重试。')
+                raise ValueError(f'技能库里没有「{name}」，请刷新后重试。')
         adding = 'add' in body
         tag = clean_tag(body['add'] if adding else body['remove'])
         current = _read(home)
@@ -74,7 +74,7 @@ def update(home, body):
             items = list(current.get(name, []))
             if adding and not any(t.casefold() == key for t in items):
                 if len(items) >= 10:
-                    raise ValueError(f'技能“{name}”已有 10 个标签，请先去掉一个再添加。')
+                    raise ValueError(f'技能「{name}」已有 10 个标签，请先去掉一个再添加。')
                 items.append(tag)
             elif not adding:
                 items = [t for t in items if t.casefold() != key]

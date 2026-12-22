@@ -7,9 +7,12 @@ import shutil
 import subprocess
 import tempfile
 import time
+import urllib.error
 import urllib.parse
+import urllib.request
 from pathlib import Path, PurePosixPath
 
+from ..environment import tool_environment
 from ..scan import content_digest, scan_root
 from ..store import attribution, git_tree
 from . import valid_branch
@@ -37,8 +40,11 @@ def git(directory, *args, timeout=120, input=None):
 
 def parse_url(url):
     parsed = urllib.parse.urlsplit(url)
-    if parsed.username or parsed.password or parsed.query or parsed.fragment:
+    if parsed.username or parsed.password:
         raise ValueError('请使用不带登录信息的仓库链接。')
+    # Copied from the address bar: "?tab=readme-ov-file" and "#readme" only say what was on screen.
+    if parsed.scheme == 'https' and parsed.netloc == 'www.github.com':
+        parsed = parsed._replace(netloc='github.com')
     if parsed.scheme == 'file' and not parsed.netloc:
         return url, None, ''
     parts = urllib.parse.unquote(parsed.path).strip('/').split('/')
@@ -51,8 +57,35 @@ def parse_url(url):
     if len(parts) == 2:
         return clone_url, repo, ''
     if len(parts) < 4 or parts[2] != 'tree':
-        raise ValueError('请使用仓库链接或 tree 文件夹链接。')
+        raise ValueError('请粘贴 GitHub 仓库主页，或技能文件夹页面的链接。')
     return clone_url, repo, '/'.join(parts[3:])
+
+
+
+def folder_link(url):
+    """The link to a skill's folder: a link to its SKILL.md page means the folder it sits in."""
+    url = url.strip().rstrip('/')
+    parsed = urllib.parse.urlsplit(url)
+    parts = parsed.path.strip('/').split('/')
+    if len(parts) >= 5 and parts[2] == 'blob' and parts[-1] == 'SKILL.md':
+        return urllib.parse.urlunsplit(parsed._replace(path='/' + '/'.join([*parts[:2], 'tree', *parts[3:-1]])))
+    return url
+
+
+def link_identifier(url):
+    """Short form of a pasted GitHub skill link: "owner/repo" or "owner/repo/tree/<ref>/<folder>".
+
+    A link to a SKILL.md file ("/blob/<ref>/<folder>/SKILL.md") means its folder. Anything else is refused,
+    so the result can be put back behind "https://github.com/" and read with inspect().
+    """
+    if not isinstance(url, str) or len(url) > 500:
+        raise ValueError('请粘贴 GitHub 仓库链接或技能文件夹链接。')
+    _, repository, suffix = parse_url(folder_link(url))
+    if not repository or not re.fullmatch(r'[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+', repository):
+        raise ValueError('请粘贴 GitHub 仓库链接或技能文件夹链接。')
+    if suffix and not re.fullmatch(r'[^\s?#%\\]+', suffix):
+        raise ValueError('仓库链接中的位置不正确。')
+    return repository + ('/tree/' + suffix if suffix else '')
 
 
 def safe_skill(path):
@@ -71,7 +104,7 @@ def safe_skill(path):
 
 
 def inspect(url):
-    clone_url, repository, suffix = parse_url(url)
+    clone_url, repository, suffix = parse_url(folder_link(url))
     temporary = Path(tempfile.mkdtemp(prefix='skill-pilot-install-')).resolve()
     checkout = temporary / 'repo'
     try:
@@ -140,13 +173,41 @@ def inspect(url):
 
 
 def api(endpoint, timeout=45):
+    """Ask GitHub through the signed-in gh tool. Public data needs no sign-in, so a computer
+    without gh, or with gh signed out, still gets its answer from the public API."""
+    path = tool_environment(user_home())['PATH']
     try:
-        result = subprocess.run(['gh', 'api', '--method', 'GET', endpoint], capture_output=True, text=True, timeout=timeout)
+        result = subprocess.run([shutil.which('gh', path=path) or 'gh', 'api', '--method', 'GET', endpoint],
+                                capture_output=True, text=True, encoding='utf-8', timeout=timeout,
+                                env={**os.environ, 'PATH': path},
+                                creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
+    except FileNotFoundError:
+        return public_api(endpoint, timeout)
     except (OSError, subprocess.TimeoutExpired) as error:
         raise ValueError('GitHub 来源查询超时或工具暂时不可用，请稍后重试。') from error
+    if result.returncode == GH_SIGNED_OUT:
+        return public_api(endpoint, timeout)
     if result.returncode:
         raise ValueError('GitHub 来源查询暂时没能完成。') from subprocess.CalledProcessError(result.returncode, result.args)
     return json.loads(result.stdout)
+
+
+GH_SIGNED_OUT = 4
+
+
+def public_api(endpoint, timeout=45):
+    request = urllib.request.Request('https://api.github.com/' + endpoint, headers={
+        'User-Agent': 'Skill-Pilot', 'Accept': 'application/vnd.github+json'})
+    try:
+        with urllib.request.urlopen(request, timeout=timeout) as response:
+            return json.loads(response.read(PUBLIC_API_BYTES))
+    except (OSError, ValueError) as error:
+        limited = isinstance(error, urllib.error.HTTPError) and error.code in (403, 429)
+        raise ValueError('GitHub 暂时限制了查询次数，请过一小时左右再试。' if limited else
+                         'GitHub 来源查询暂时没能完成，请检查网络后重试。') from error
+
+
+PUBLIC_API_BYTES = 16 * 1024 * 1024
 
 
 def search_code(name):
@@ -158,7 +219,7 @@ def search_code(name):
         lock.seek(0)
         recent = [t for t in json.loads(lock.read() or '[]') if time.time() - t < 60]
         if len(recent) >= 10:
-            raise ValueError('来源搜索次数已到本分钟上限，请稍后重新收编。')
+            raise ValueError('来源搜索次数已到本分钟上限，请稍后重新统一管理。')
         recent.append(time.time())
         lock.seek(0); lock.truncate(); json.dump(recent, lock); lock.flush()
         query = urllib.parse.urlencode({'q': f'"name: {name}" filename:SKILL.md', 'per_page': 30})
@@ -287,7 +348,7 @@ def verify_source(
                 for component in (() if folder == '.' else manifest_path.parent.parts):
                     tree = api(f'repos/{repo}/git/trees/{upstream}')
                     if tree.get('truncated'):
-                        raise ValueError('上游文件清单没有读完整，请稍后重新收编。')
+                        raise ValueError('上游文件清单没有读完整，请稍后重新统一管理。')
                     upstream = next((e['sha'] for e in tree['tree'] if e['path'] == component and e['type'] == 'tree'), None)
                     if upstream is None:
                         break

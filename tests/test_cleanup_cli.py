@@ -28,7 +28,7 @@ class CleanupCliTests(unittest.TestCase):
         before = self.fixture.fingerprint()
         view = self.json_command('cleanup', 'candidate', 'candidate')
         self.assertEqual(view['skills'], ['candidate'])
-        self.assertEqual(view['message'], '从所有 agent 撤下 1 个技能')
+        self.assertEqual(view['message'], '从所有 Agent 撤下 1 个技能')
         self.assertEqual(self.json_command('cleanup', '--list')['withdrawn'], [])
         result = self.command('cleanup', 'dep')
         self.assertEqual(result.returncode, 0, result.stderr)

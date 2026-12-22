@@ -38,7 +38,7 @@ def _health_options(command):
 def main():
     parser = argparse.ArgumentParser(description="Skill Pilot：本机技能管理")
     commands = parser.add_subparsers(dest="command", required=True)
-    inventory = commands.add_parser("scan", help="盘点本机 agent 和技能")
+    inventory = commands.add_parser("scan", help="盘点本机 Agent 和技能")
     inventory.add_argument("--json", action="store_true", help="输出完整机器可读结果")
     commands.add_parser("ui", help="打开中文看板").add_argument('--json', action='store_true')
     commands.add_parser('doctor', help='只读查看脱敏环境与最近错误').add_argument('--json', action='store_true')
@@ -67,7 +67,7 @@ def main():
     mode.add_argument("--plan", action="store_true", help="只读生成整理预览")
     mode.add_argument("--apply", action="store_true", help="确认执行已核对的预览")
     migrate.add_argument("--plan-id")
-    migrate.add_argument("--agents", nargs="+", help="要接入的 agent，默认内置档案中的 agent")
+    migrate.add_argument("--agents", nargs="+", help="要接入的 Agent，默认内置档案中的 Agent")
     migrate.add_argument("--choices", help="核对结果文件：choices 与 sources 两个对象")
     migrate.add_argument("--json", action="store_true")
     saved = commands.add_parser("backups", help="查看整理前备份")
@@ -90,11 +90,11 @@ def main():
     source_command.add_argument('--json', action='store_true')
     exporting = commands.add_parser('export-config', help='导出可分享的技能清单和分配')
     exporting.add_argument('--output', default='skill-pilot-config.json', help='保存位置，不覆盖已有文件')
-    exporting.add_argument('--agent', help='只导出这个 agent 在用的技能，默认全部在用技能')
+    exporting.add_argument('--agent', help='只导出这个 Agent 在用的技能，默认全部在用技能')
     exporting.add_argument('--json', action='store_true')
     importing = commands.add_parser('import-config', help='预览或批量导入分享的技能配置')
     importing.add_argument('file')
-    importing.add_argument('--agent', action='append', help='改为分配给本机的这些 agent')
+    importing.add_argument('--agent', action='append', help='改为分配给本机的这些 Agent')
     importing.add_argument('--yes', action='store_true')
     importing.add_argument('--json', action='store_true')
     undo = commands.add_parser("restore", help="确认还原到指定备份")
@@ -105,9 +105,9 @@ def main():
     local_update.add_argument('folder')
     local_update.add_argument('--yes', action='store_true')
     local_update.add_argument('--json', action='store_true')
-    adding = commands.add_parser('add-agent', help='按文件夹接入一个 agent')
+    adding = commands.add_parser('add-agent', help='按文件夹接入一个 Agent')
     adding.add_argument('--name', required=True, help='显示名字')
-    adding.add_argument('folder', help='这个 agent 的技能文件夹')
+    adding.add_argument('folder', help='这个 Agent 的技能文件夹')
     adding.add_argument('--yes', action='store_true')
     adding.add_argument('--json', action='store_true')
     watching = commands.add_parser('watch-updates', help='设置某个技能检查更新时怎么提醒')
@@ -148,7 +148,7 @@ def main():
     team_install = team_commands.add_parser('install', help='按名称从团队商店安装')
     team_install.add_argument('name', help='技能名称或中文名')
     team_install.add_argument('--author', help='有重名时指定上架人')
-    team_install.add_argument('--agent', action='append', default=[], help='装好后分配给这个 agent，可以重复指定')
+    team_install.add_argument('--agent', action='append', default=[], help='装好后分配给这个 Agent，可以重复指定')
     team_install.add_argument('--replace-action', action='append', default=[], metavar='动作或旧技能=动作',
                               help='本机已有被替代旧版时的处理方式：keep（保留，默认）、withdraw（撤下）或 delete（删除）')
     suggest = team_commands.add_parser('suggest', help='预览本机改动，提交给原作者审核')
@@ -260,7 +260,7 @@ def main():
         if name == 'absorb':
             command.add_argument('--all', action='store_true')
             command.add_argument('--yes', action='store_true')
-            command.add_argument('--path', action='append', help='只收编此副本（相对于用户目录，可重复）')
+            command.add_argument('--path', action='append', help='只统一管理此副本（相对于用户目录，可重复）')
             command.add_argument('--choose', action='append', default=[], help='技能=store 或 技能=副本相对路径，可重复')
             command.add_argument('--revision', help='副本预览返回的核对编号')
         if name == 'install':
@@ -270,7 +270,7 @@ def main():
             command.add_argument('--yes', action='store_true')
         if name == 'undo':
             command.add_argument('id')
-    release = commands.add_parser('release', help='退出托管，保留外部入口并清理库内副本')
+    release = commands.add_parser('release', help='停止管理，保留外部入口并清理库内副本')
     release.add_argument('skill')
     release.add_argument('--yes', action='store_true')
     release.add_argument('--json', action='store_true')
@@ -359,7 +359,7 @@ def main():
                 except FileExistsError:
                     raise ValueError('保存位置已有文件，请换一个文件名。') from None
                 result = {'path': str(path), 'count': len(config['skills']),
-                          'message': f'已导出 {len(config["skills"])} 个技能的配置；把文件交给对方的 agent 即可。'}
+                          'message': f'已导出 {len(config["skills"])} 个技能的配置；把文件交给对方的 Agent 即可。'}
             else:
                 config = sharing.read_config(args.file)
                 result = (sharing.import_config(config, args.agent) if args.yes else
@@ -985,7 +985,7 @@ def main():
                 print(json.dumps(data, ensure_ascii=False, indent=2))
             elif args.command == "migrate" and args.plan:
                 print(f"整理预览：{len(data['skills'])} 个技能，{len(data['conflicts'])} 组版本差异。")
-                print("要接入的 agent：" + "、".join(data["agents"]))
+                print("要接入的 Agent：" + "、".join(data["agents"]))
                 for skill in data["conflicts"]:
                     option = next(o for o in skill["options"] if o["id"] == skill["default"])
                     print(f"{skill['name']}：{option['path']}；{skill['reason']}")

@@ -37,26 +37,26 @@ def state(home):
 
 def validate(profile):
     if not re.fullmatch(r'[a-z0-9][a-z0-9_-]*', profile.get('id', '')) or not profile.get('name', '').strip():
-        raise ValueError('请填写 agent 的名字和有效编号。')
+        raise ValueError('请填写 Agent 的名字和有效编号。')
     roots = profile.get('skill_roots', [])
     if not roots or profile.get('link_root') not in roots:
-        raise ValueError('agent 放置技能的目录必须是它读取的目录之一。')
+        raise ValueError('Agent 放置技能的目录必须是它读取的目录之一。')
     paths = roots + [r for r, _ in profile.get('readonly_roots', [])]
     paths += profile.get('detect', {}).get('config_dirs', [])
     if any(not r or Path(r).is_absolute() or '..' in Path(r).parts for r in paths):
-        raise ValueError('agent 目录必须位于主目录内。')
+        raise ValueError('Agent 目录必须位于主目录内。')
     protected = [r for p in PROFILES + ADDITIONAL_PROFILES for r, _ in p['readonly_roots']]
     protected += [r for r, category in CATALOG['classified_roots'] if category != 'ignored']
     if any(Path(r) == Path('.') or Path(r).is_relative_to('.skill-pilot') or
            any(Path(r).is_relative_to(p) for p in protected) for r in roots):
-        raise ValueError('agent 技能目录不能是统一仓库或软件自己管理的目录。')
+        raise ValueError('Agent 技能目录不能是技能库或软件自己管理的目录。')
     if type(profile.get('nested')) is not bool or profile.get('activation') not in {'immediate', 'new_session'}:
-        raise ValueError('agent 的生效方式没有读懂，请核对档案。')
+        raise ValueError('Agent 的生效方式没有读懂，请核对档案。')
     adapters = {p['disable'] for p in PROFILES}
     if profile.get('disable') not in adapters:
-        raise ValueError('agent 档案里的读取方式没有接入。')
+        raise ValueError('Agent 档案里的读取方式没有接入。')
     if not set(profile.get('manual_only', [])) <= {'disable-model-invocation', 'agents/openai.yaml'}:
-        raise ValueError('agent 档案里的手动调用标记没有读懂。')
+        raise ValueError('Agent 档案里的手动调用标记没有读懂。')
     return profile
 
 
@@ -71,7 +71,7 @@ def all_profiles(home=None, applications=None):
     for profile in custom:
         validate(profile)
         if profile['id'] in {p['id'] for p in profiles}:
-            raise ValueError('agent 编号重复，请核对档案。')
+            raise ValueError('Agent 编号重复，请核对档案。')
         # Older custom profiles may contain fields that have since been retired.
         profiles.append({**{k: v for k, v in profile.items() if k in PROFILES[0]}, 'project_link_root': None})
     return profiles
@@ -87,7 +87,7 @@ def managed(home, agent_ids=None):
         agent_ids = state(home)['onboarded'] if path.is_file() else [p['id'] for p in PROFILES]
     profiles = by_id(home)
     if not set(agent_ids) <= profiles.keys():
-        raise ValueError('有 agent 的接入档案没有读懂，请先核对。')
+        raise ValueError('有 Agent 的接入档案没有读懂，请先核对。')
     builtin = [p for p in PROFILES if p['id'] in agent_ids]
     return builtin + [profiles[a] for a in agent_ids if a not in {p['id'] for p in PROFILES}]
 

@@ -367,7 +367,7 @@ const code = fs.readFileSync('skill_pilot/web/static/app.js', 'utf8');
 const nodes = [];
 const node = () => ({children: [], append(x) {this.children.push(x)}, addEventListener() {}, setAttribute() {},
   insertAdjacentHTML(where, html) {this.html = html}});
-const context = {document: {createElement: node}, $: () => ({prepend: x => nodes.push(x)}),
+const context = {document: {createElement: node}, showToast: x => nodes.push(x),
   escape: x => x, autoDismiss() {}, titleOf: x => x};
 vm.createContext(context);
 for (const name of ['toast', 'appendFeedback', 'feedbackButton', 'jobFailedHtml']) {
@@ -1359,7 +1359,7 @@ const refreshLog = async () => {}, loadCleanup = async () => {};
             'function renderFeedbackShots(', 'function openFeedbackShotViewer(',
             'function handleFeedbackViewerClose(', 'function removeFeedbackShot(',
             'async function addFeedbackFiles(', 'async function updateFeedbackPreview(',
-            'function handleFeedbackClose(', 'async function sendFeedback('))
+            'function feedbackNoteChanged(', 'function handleFeedbackClose(', 'async function sendFeedback('))
         real_decode_fn = extract_function(source, 'function decodeFeedbackImage(').replace(
             'function decodeFeedbackImage(', 'function realDecodeFeedbackImage(', 1)
         png_b64 = base64.b64encode(make_png()).decode('ascii')
@@ -1377,7 +1377,9 @@ let feedbackSequence = 0, feedbackDialogEpoch = 1, feedbackErrorId = 'err1', fee
 let feedbackSending = false, feedbackReadingFiles = 0, feedbackAttachments = [], feedbackAttachmentSeq = 0;
 let feedbackCanAttach = true, feedbackAttachReason = '', feedbackSubmitted = false, feedbackViewerTrigger = null;
 let feedbackViewerShotId = 0, feedbackViewerActualSize = false, feedbackPendingFocus = null;
-let feedbackLastPayloadText = '';
+let feedbackLastPayloadText = '', feedbackNoteTimer = null, noteWait = null;
+const setTimeout = fn => {{ noteWait = fn; return 1; }};
+const clearTimeout = () => {{ noteWait = null; }};
 const calls = [], focused = [];
 const makeNode = id => ({{
   id, value: '', textContent: '', innerHTML: '', hidden: false, disabled: false, open: true, isConnected: true,
@@ -1595,6 +1597,33 @@ assert.equal(validateFeedbackFileBytes(png, 2, FEEDBACK_MAX_SHOTS_TOTAL - png.le
   await sendFeedback();
   submitEvicted = false;
   assert.match(nodes['feedback-message'].textContent, /原留底截图已超过保留上限被清理/);
+  // 10b. Typing keeps the send button in place but locked, and the preview refreshes by itself after a pause.
+  feedbackSubmitted = false;
+  await updateFeedbackPreview();
+  assert.equal(nodes['feedback-send'].hidden, false);
+  const previews = () => calls.filter(call => call.path === '/api/diagnostics/preview').length;
+  const before = previews();
+  nodes['feedback-note'].value = '点了撤下以后';
+  feedbackNoteChanged();
+  nodes['feedback-note'].value = '点了撤下以后没有反应';
+  feedbackNoteChanged();
+  assert.equal(nodes['feedback-send'].hidden, false);
+  assert.equal(nodes['feedback-send'].disabled, true, '说明改了还没更新预览时不能发送旧内容');
+  assert.equal(nodes['feedback-preview'].hidden, true);
+  assert.equal(previews(), before, '还在打字时不应每个字都刷新');
+  noteWait();
+  await new Promise(setImmediate);
+  assert.equal(previews(), before + 1);
+  assert.equal(calls.at(-1).body.note, '点了撤下以后没有反应');
+  assert.equal(nodes['feedback-send'].disabled, false);
+  // Offline there is nothing to send, so the manual refresh button stays as the way out.
+  offlinePreview = true;
+  await updateFeedbackPreview();
+  feedbackNoteChanged();
+  assert.equal(nodes['feedback-send'].hidden, true);
+  assert.equal(nodes['feedback-preview'].hidden, false);
+  offlinePreview = false;
+  await updateFeedbackPreview();
   // 11. Real decodeFeedbackImage converts WebP to PNG (and falls back to JPEG if PNG exceeds 2 MB).
   let fakeCanvasPngBig = false;
   global.Image = class FakeImage {{

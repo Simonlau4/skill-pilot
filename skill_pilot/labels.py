@@ -30,7 +30,7 @@ WAIT = 240
 # 没填 AI 服务的 key 时，直接请本机已登录的 Agent 整理，按这个顺序找。
 LOCAL_AGENTS = (('claude', 'Claude Code'), ('codex', 'Codex'))
 AGENT_WAIT = 300
-NO_ENGINE = '没找到能整理的 AI：请安装并登录 Claude Code 或 Codex，或在设置里填好 AI 服务的 key。'
+NO_ENGINE = '没找到能整理的 AI：请安装并登录 Claude Code 或 Codex，或在设置里填好 AI 服务的密钥。'
 
 
 def settings(home):
@@ -80,7 +80,7 @@ def save_settings(home, body):
         raise ValueError('服务地址或模型名不对，请核对。')
     key = body.get('api_key', '')
     if not isinstance(key, str):
-        raise ValueError('请粘贴正确的 API key。')
+        raise ValueError('请粘贴正确的密钥。')
     if body.get('clear_key') is True:
         value.pop('api_key', None)
     elif key.strip():
@@ -262,8 +262,8 @@ def completion(config, system, body, wait=None):
         raise failure(str(error), error)
     except urllib.error.HTTPError as error:
         context['响应状态'] = error.code
-        message = {401: 'API key 不对或没有权限，请到服务商后台核对。',
-                   403: 'API key 不对或没有权限，请到服务商后台核对。',
+        message = {401: 'AI 服务的密钥不对或没有权限，请到服务商后台核对。',
+                   403: 'AI 服务的密钥不对或没有权限，请到服务商后台核对。',
                    404: '服务地址或模型名不对，请核对。',
                    402: '余额不足或请求太频繁，请稍后再试。',
                    429: '余额不足或请求太频繁，请稍后再试。'}.get(error.code,

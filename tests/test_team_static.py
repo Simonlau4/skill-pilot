@@ -701,7 +701,7 @@ const github = extra => ({kind: 'github_install', key: 'github:acme/example', re
   title: '示例仓库', status: 'done', message: '已安装 2 个技能。', installed: [], reuse: [], skipped: [], ...extra});
 const many = storeQueueRowHtml(github({installed: ['acme-a', 'acme-b'], skipped: ['acme-c'], tag: '示例仓库',
   message: '已安装 2 个技能。跳过 1 个同名但内容不同的技能：acme-c。可到技能页粘贴仓库链接核对。'}));
-if (!many.includes('安装完成') || !many.includes('装上 2 个，1 个同名没装')) fail('仓库装完要写装上和没装的个数：' + many);
+if (!many.includes('安装完成') || !many.includes('安装了 2 个，1 个同名没装')) fail('仓库装完要写装了和没装的个数：' + many);
 if (!many.includes('title="已安装 2 个技能。跳过 1 个')) fail('完整说明要放在悬停提示里：' + many);
 if (!many.includes('data-store-goto-tag="示例仓库"') || !many.includes('去启用这 2 个')) fail('装上多个时按标签去启用：' + many);
 if (many.includes('前置依赖')) fail('仓库安装不该写成前置依赖：' + many);
@@ -826,7 +826,7 @@ const needs = storeNeedsHtml(cards[0]);
 if (!needs.includes('需要 1 个')) fail('依赖标记只应数没有的：' + needs);
 if (!needs.includes('&lt;b&gt;依赖')) fail('依赖名字没有转成纯文字：' + needs);
 if (needs.includes('已有依赖')) fail('已有的依赖不该出现在标记里：' + needs);
-if (!needs.includes('安装时一起装上：&lt;b&gt;依赖')) fail('读屏文字应写安装时一起装上：' + needs);
+if (!needs.includes('安装时一起安装：&lt;b&gt;依赖')) fail('读屏文字应写会一起安装：' + needs);
 
 const html = storePackCardHtml(pack);
 if (html.includes('<b>写作包') || !html.includes('&lt;b&gt;写作包')) fail('包名没有转成纯文字：' + html);
@@ -889,7 +889,7 @@ if (!done.includes('安装完成 2/2') || !done.includes('去启用这 2 个')) 
 // 只带包里的技能，和按钮上的数字一致；包外自动装上的依赖启用时会自动带上。
 if (!done.includes('data-store-goto-names="[&quot;acme-a&quot;,&quot;acme-b&quot;]"')) fail('去启用要带上这包装好的技能名：' + done);
 const failed = {pack: 'pack:p:1', pack_title: '写作包', items: [{key: 'a', status: 'failed', message: '<img>'}]};
-if (!storeQueuePackHtml(failed).includes('1 个没装上')) fail('有失败应写几个没装上');
+if (!storeQueuePackHtml(failed).includes('1 个没装成')) fail('有失败应写几个没装成');
 queueExpanded.add('pack:p:1');
 const open = storeQueuePackHtml(groups[1]);
 if (!open.includes('aria-expanded="true"') || !open.includes('排队中')) fail('展开后应能看到每个技能的原有行：' + open);
@@ -1004,7 +1004,7 @@ if (result.selected.size || result.locked.size) fail('全部取消后锁应自�
         ]
         script = '\n'.join(parts) + r"""
 function fail(message) { console.error(message); process.exit(1); }
-if (packBatchToast('写作包', 3) !== '已从团队商店装上「写作包」里的 3 个技能') fail('整包完成提示文字不对：' + packBatchToast('写作包', 3));
+if (packBatchToast('写作包', 3) !== '已从团队商店安装「写作包」里的 3 个技能') fail('整包完成提示文字不对：' + packBatchToast('写作包', 3));
 const batch = {ids: new Set(['a', 'b'])};
 if (packBatchReady(batch, [{id: 'a', status: 'done'}, {id: 'b', status: 'running'}])) fail('还有条目在装时不该整批提示');
 if (!packBatchReady(batch, [{id: 'a', status: 'done'}, {id: 'b', status: 'done'}])) fail('整批结束后应提示');
@@ -1058,7 +1058,7 @@ packBatches.set('pack:p:1', {ids: new Set(['a', 'b']), title: '写作包', insta
 finishJobs([first, second]);
 setTimeout(() => {
   if (toasts.length !== 1) fail('整包完成只应弹一条提示：' + JSON.stringify(toasts));
-  if (toasts[0].text !== '已从团队商店装上「写作包」里的 3 个技能') fail('整包完成提示不对：' + toasts[0].text);
+  if (toasts[0].text !== '已从团队商店安装「写作包」里的 3 个技能') fail('整包完成提示不对：' + toasts[0].text);
   if (toasts[0].undo) fail('整包完成提示不该只撤销其中一个技能');
 
   toasts.length = 0;
@@ -1070,7 +1070,7 @@ setTimeout(() => {
   packBatches.set('pack:p:2', {ids: new Set(['c', 'd']), title: '第二个包', installed: new Set(), announced: false});
   finishJobs([third, failed]);
   if (toasts.length !== 2) fail('有失败时应整包成功提示加逐条失败提示：' + JSON.stringify(toasts));
-  if (!toasts.some(item => item.text === '已从团队商店装上「第二个包」里的 1 个技能')) fail('有失败时也应提示成功的数量');
+  if (!toasts.some(item => item.text === '已从团队商店安装「第二个包」里的 1 个技能')) fail('有失败时也应提示成功的数量');
   if (!toasts.some(item => item.tone === 'error' && item.text.includes('连不上分享站'))) fail('失败原因应逐条提示');
 
   toasts.length = 0;
@@ -1254,7 +1254,7 @@ if (storePackIntroHtml({...pack, mine: true}) !== '') fail('自己的包没写�
                      'storeQueuePackHtml', 'storeDetectedHtml', 'storeReviewPacksHtml', 'openPackDialog',
                      'savePackDialog', 'gotoStoreTag'):
             self.assertIn(f'function {name}(', source)
-        for text in ('安装（含 ', '安装时一起装上', '去启用这 ', '属于「', '请至少选一个',
+        for text in ('安装（含 ', '会一起安装', '去启用这 ', '属于「', '请至少选一个',
                      '已全部在技能库中', '已更新技能包', '整理成技能包', '补上前置依赖',
                      '个技能都要用它', '只是不再打包，包里的技能照常上架', '去启用已装的 '):
             self.assertIn(text, source)
@@ -1508,7 +1508,7 @@ const els = Object.fromEntries(['store-shelves', 'store-all', 'store-hints', 'st
 const $ = id => els[id];
 const CSS = {escape: s => s};
 const teamReadOnly = () => false, jobsBlocked = () => false, teamCanWrite = () => true;
-const renderButtons = () => {}, storeBrowsing = () => false, storePackOf = () => null;
+const renderButtons = () => {}, glideSelection = () => {}, storeBrowsing = () => false, storePackOf = () => null;
 const storeRowHtml = c => `<row>${c.key}</row>`, storeHintsHtml = () => '';
 const storeDeliverablesShelfHtml = () => '', storePacksViewHtml = () => '', storeGithubViewHtml = () => '';
 const storeDeliverablesOverviewHtml = () => '', storePacksOverviewHtml = () => '', storeDuoBoardHtml = () => '';

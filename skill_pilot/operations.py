@@ -2,6 +2,7 @@ from .platform_support import copytree
 from .platform_support import rmtree
 """M3 assignment, installation, absorption and reversible local operations."""
 import copy
+from concurrent.futures import ThreadPoolExecutor
 from contextvars import ContextVar
 from .platform_support import fcntl, is_junction, readlink
 import hashlib
@@ -10,6 +11,7 @@ import logging
 import os
 import re
 import shutil
+import tempfile
 import threading
 from datetime import datetime, timezone
 from pathlib import Path
@@ -77,7 +79,7 @@ def load(home=None):
     agents_file = home / '.skill-pilot/agents.json'
     agent_ids = profiles.state(home)['onboarded'] if agents_file.is_file() else [p['id'] for p in profiles.PROFILES]
     if not set(agent_ids) <= catalog.keys():
-        raise ValueError('有 agent 的接入档案没有读懂，请先核对。')
+        raise ValueError('有 Agent 的接入档案没有读懂，请先核对。')
     builtin_ids = {p['id'] for p in profiles.PROFILES}
     managed_profiles = ([p for p in profiles.PROFILES if p['id'] in agent_ids] +
                         [catalog[a] for a in agent_ids if a not in builtin_ids])
@@ -92,7 +94,7 @@ def load(home=None):
             raise ValueError('登记表中的技能名称不正确。')
         for entry in skill.get('entries', []):
             if not any(profiles.reads(p, entry) for p in managed_profiles):
-                raise ValueError('登记表中有不属于已接入 agent 的技能入口。')
+                raise ValueError('登记表中有不属于已接入 Agent 的技能入口。')
             has_parent_ref = ('..' in entry.split('/') if isinstance(entry, str) and '\\' not in entry
                               else '..' in Path(entry).parts)
             if has_parent_ref:
@@ -141,7 +143,7 @@ def _scan_managed_roots(home, agents, *, catalog=None, scanned_roots=None):
             if scanned_roots is not None:
                 scanned_roots[cache_key] = inventory
         if inventory['errors']:
-            raise ValueError('有技能目录没有完整读出，请刷新后再收编。')
+            raise ValueError('有技能目录没有完整读出，请刷新后再统一管理。')
         inventories.append(inventory)
     return catalog, inventories
 
@@ -271,7 +273,8 @@ def table(home=None):
                 'groups': [{'name': group['name'], 'skills': [n for n in group['skills'] if n in row_names]}
                            for group in groups if any(n in row_names for n in group['skills'])],
                 'labels_pending': sum(labels.needs_work(display.get(row['name'])) for row in rows if not row.get('read_only')),
-                'llm_configured': labels.configured(home)}
+                'llm_configured': labels.configured(home),
+                'llm_key': bool(labels.settings(home).get('api_key'))}
 
 
 def plugins(home):
@@ -405,7 +408,7 @@ def assignment_plan(registry, agents, changes, home=None, *, review_external=Fal
     for change in changes:
         name, agent, enabled = change['skill'], change['agent'], change['enabled']
         if name not in result['skills'] or agent not in agents or type(enabled) is not bool:
-            raise ValueError('请选择登记表里的技能和已接入的 agent。')
+            raise ValueError('请选择登记表里的技能和已接入的 Agent。')
         assigned = set(result['skills'][name]['assigned_agents'])
         if enabled:
             require_enabled(name, agent, explicit=True)
@@ -429,7 +432,7 @@ def assignment_plan(registry, agents, changes, home=None, *, review_external=Fal
                     raise ValueError(f'{name} 需要的 {dependency} 由外部工具维护，请先在 {catalog[agent]["name"]} 中启用它。')
                 continue
             if dependency not in result['skills']:
-                raise ValueError(f'{name} 需要的 {dependency} 还没有收进仓库，请先安装。')
+                raise ValueError(f'{name} 需要的 {dependency} 还没有收进技能库，请先安装。')
             if (dependency, agent) in explicit_removals:
                 continue
             require_enabled(dependency, agent)
@@ -554,7 +557,7 @@ def _recheck_assignment_body(changes, home, registry, agents, cancelled, review_
         if type(enabled) is not bool:
             raise ValueError('请选择要添加或撤下的技能。')
         if agent not in agents:
-            conflict(change, '这个 agent 已不再接入，无法应用这处选择。')
+            conflict(change, '这个 Agent 已不再接入，无法应用这处选择。')
         elif name not in live['skills']:
             if enabled:
                 conflict(change, '这个技能已经不在名单里，无法添加。')
@@ -787,7 +790,9 @@ def _commit(home, registry, names, content_names, message):
         paths += github.git(store, 'ls-files', '-z', '--', *deleted).split('\0')[:-1]
     if paths:
         github.git(store, 'add', '--', *paths)
-    github.git(store, '-c', 'user.name=Skill Pilot', '-c', 'user.email=local@skill-pilot.invalid',
+    # Detached git housekeeping would still be changing files while the next operation backs them up.
+    github.git(store, '-c', 'maintenance.autoDetach=false', '-c', 'gc.autoDetach=false',
+               '-c', 'user.name=Skill Pilot', '-c', 'user.email=local@skill-pilot.invalid',
                '-c', 'commit.gpgsign=false', 'commit', '--allow-empty', '-qm', message,
                *(['--only', '--', *paths] if paths else []))
     return github.git(store, 'rev-parse', 'HEAD')
@@ -997,7 +1002,7 @@ def decide_dependencies(decisions, expected=None, home=None):
     for d in decisions:
         name, dependency = d['skill'], d['requires']
         if name not in registry['skills'] or dependency not in registry['skills'].keys() | registry.get('external_skills', {}).keys() or name == dependency or type(d['confirmed']) is not bool:
-            raise ValueError('请选择仓库里两个不同的技能。')
+            raise ValueError('请选择技能库里两个不同的技能。')
         skill = registry['skills'][name]
         skill.setdefault('dependency_decisions', {})[dependency] = 'confirmed' if d['confirmed'] else 'rejected'
         requires = set(skill.get('requires', []))
@@ -1020,7 +1025,8 @@ def decide_dependencies(decisions, expected=None, home=None):
     return _run(home, registry, agents, expected or revision(home, agents), f'修改了 {len(decisions)} 条需要的技能', mutate)
 
 
-def _put(home, registry, item, assigned, entries, checked, normalize_content=True):
+def _put(home, registry, item, assigned, entries, checked, normalize_content=True, source_for=None):
+    """source_for(tree) names the source of the content that really reached the library."""
     name = item['name']
     if name in registry.get('external_skills', {}):
         raise ValueError(f'「{name}」已交由外部工具维护，不能重复安装进 Skill Pilot。')
@@ -1030,15 +1036,16 @@ def _put(home, registry, item, assigned, entries, checked, normalize_content=Tru
     github.safe_skill(source)
     destination = checked(home / '.skill-pilot/store' / name)
     if destination.exists():
-        raise ValueError('仓库里已有这个名字的文件，请先核对两份内容。')
+        raise ValueError('技能库里已有这个名字的文件，请先核对两份内容。')
     copytree(source, destination, symlinks=True, ignore=shutil.ignore_patterns(*SKIP_CONTENT))
+    origin = source_for(git_tree(destination)) if source_for else item['source']
     processing = normalization.apply(destination) if normalize_content else {}
     base = checked(home / '.skill-pilot/bases' / name)
     checked(base.parent).mkdir(parents=True, exist_ok=True)
     copytree(destination, base, symlinks=True)
-    registry['skills'][name] = {'source': item['source'], 'base_digest': content_digest(destination),
+    registry['skills'][name] = {'source': origin, 'base_digest': content_digest(destination),
                               'requires': [], 'assigned_agents': sorted(set(assigned)), 'entries': entries,
-                              'installed_at': datetime.now(timezone.utc).isoformat(), 'installation_evidence': '本次安装或收编',
+                              'installed_at': datetime.now(timezone.utc).isoformat(), 'installation_evidence': '本次安装或统一管理',
                               'normalization': processing}
 
 
@@ -1049,7 +1056,7 @@ def conflicts(items, registry, home):
         if name in registry['skills']:
             result.append({'name': name, 'same_content': normalization.tree(Path(item['path'])) == normalization.tree(home / '.skill-pilot/store' / name),
                            'existing': str(home / '.skill-pilot/store' / name), 'incoming': item['path'],
-                           'message': '仓库里已有同名技能，请先对比；现有内容没有覆盖。'})
+                           'message': '技能库里已有同名技能，请先对比；现有内容没有覆盖。'})
     return result
 
 
@@ -1061,7 +1068,7 @@ def install(review, names, assigned=None, expected=None, home=None, confirmed=Tr
         guard(home / '.skill-pilot', home)
     assigned = assigned or []
     if not set(assigned) <= set(agents) or not names:
-        raise ValueError('请选择技能和已接入的 agent。')
+        raise ValueError('请选择技能和已接入的 Agent。')
     items = [s for s in review['skills'] if s['name'] in names]
     if set(names) != {s['name'] for s in items}:
         raise ValueError('所选技能不在本次安装预览里。')
@@ -1114,7 +1121,7 @@ def inspect_local(folder, home=None):
     if not root.is_dir():
         raise ValueError('找不到这个文件夹，请核对位置。')
     if any(path.is_relative_to((home / '.skill-pilot').resolve()) for path in (raw, root)):
-        raise ValueError('这个文件夹已经在统一仓库里，不用再安装。')
+        raise ValueError('这个文件夹已经在技能库里，不用再安装。')
     def inside(relative):
         directory = home / relative
         return any(path.is_relative_to(directory) or path.is_relative_to(directory.resolve()) for path in (raw, root))
@@ -1127,7 +1134,7 @@ def inspect_local(folder, home=None):
         notes.append(f'这个文件夹由 {owner} 自己管理：只复制一份进技能库，原文件不动。'
                      f'如果再分配给 {owner}，它会同时看到两份同名技能。')
     elif any(inside(r) for p in catalog for r in p['skill_roots']):
-        raise ValueError('这个文件夹在 agent 自己的技能目录里，不能从这里安装；新放进去的技能请用收编统一管理。')
+        raise ValueError('这个文件夹在 Agent 自己的技能目录里，不能从这里安装；新放进去的技能请用「统一管理」。')
     skills = scan_root(root, user_root=False)
     if skills['errors']:
         raise ValueError('文件夹里的技能没有读完整，已停止安装。')
@@ -1155,7 +1162,7 @@ def reconcile_observed(agent, home=None):
     """Record existing external grants without moving files or changing disables."""
     home, registry, agents = load(home)
     if agent not in agents:
-        raise ValueError('请选择已接入的 agent。')
+        raise ValueError('请选择已接入的 Agent。')
     expected = revision(home, agents)
     before = visibility(home)
     visible = set(before[agent]['available'])
@@ -1210,7 +1217,7 @@ def sync_bundled_skill(home):
 
 def _local_folder(name, folder, home, registry):
     if not isinstance(name, str) or name not in registry['skills']:
-        raise ValueError('这个技能不在登记表里，请刷新后再选。')
+        raise ValueError('技能库里没有这个技能，请刷新后再选。')
     if normalize(registry['skills'][name]['source'])['kind'] != 'skip':
         raise ValueError('这个技能有上游来源，请用检查更新。这里只更新自制技能。')
     raw = Path(folder)
@@ -1255,7 +1262,68 @@ def update_local(name, folder, expected=None, home=None, confirmed=False, _bundl
     return _run(home, registry, agents, expected or revision(home, agents), message, mutate)
 
 
-def absorb(all_skills=False, selected=None, expected=None, home=None, choices=None, preview=False):
+def _unknown_source(reason):
+    return {'source': '来源不明', 'source_path': '', 'confidence': '低',
+            'evidence': '统一管理时没能查到上游来源：' + reason}, False
+
+
+def _find_source(home, path, name):
+    """One failed lookup must not stop the others from being adopted: the skill works the same
+    without a recorded source, and the reason stays in the record and the log."""
+    try:
+        source = github.verify_source(path, name)
+        # Running out of the search budget is an answer without a source, so it is worth asking again.
+        return source, source['source'] != '来源不明'
+    except (ValueError, KeyError, OSError) as error:
+        from . import diagnostics
+        diagnostics.record(home, 'backend', '查询技能来源', error)
+        return _unknown_source(str(error) if isinstance(error, ValueError) else '查询没有完成。')
+
+
+def _look_up_sources(home, wanted, known=()):
+    """Answers keyed by (name, tree). Each lookup reads a private copy, and the key is the tree of that
+    same copy: a skill edited meanwhile, even if the edit is taken back, never gets the wrong answer."""
+    with tempfile.TemporaryDirectory(prefix='skill-pilot-source-') as temporary:
+        copies = {}
+        for number, (name, path) in enumerate(wanted):
+            copy = Path(temporary) / str(number) / path.name
+            try:
+                copytree(path, copy, symlinks=True, ignore=shutil.ignore_patterns(*SKIP_CONTENT))
+                key = name, git_tree(copy)
+            except (OSError, shutil.Error):
+                continue   # It is changing or gone; absorb() records it as unknown or stops on the revision.
+            if key not in known:
+                copies.setdefault(key, copy)
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            return dict(zip(copies, pool.map(lambda key: _find_source(home, copies[key], key[0]), copies)))
+
+
+def _recorded_sources(home):
+    path = home / '.agents/.skill-lock.json'
+    return json.loads(path.read_text()).get('skills', {}) if path.exists() else {}
+
+
+def absorb_sources(home=None, selected=None, known=()):
+    """Look up where new copies came from. This only asks GitHub and changes nothing, so the dashboard
+    runs it as a separate step before the write; absorb() then uses an answer only for the exact same
+    content. Copies whose answer is already in known are not asked again."""
+    if selected is not None and not isinstance(selected, list):
+        raise ValueError('请指定要统一管理的副本位置。')
+    answers = {}
+    for _ in range(3):   # A copy edited during the lookup is asked again, but not forever.
+        home, registry, agents = load(home)
+        records = _recorded_sources(home)
+        asked = _look_up_sources(home, [(item['name'], Path(item['path'])) for item in external_skills(home, agents, registry)
+                                        if item['name'] not in registry['skills'] and item['name'] not in records
+                                        and (selected is None or item['relative'] in selected)], {**dict(known), **answers})
+        if not asked:
+            break
+        answers.update(asked)
+    return answers
+
+
+def absorb(all_skills=False, selected=None, expected=None, home=None, choices=None, preview=False, sources=None):
+    """sources holds answers from absorb_sources(); when given, nothing is asked over the network here."""
     home, registry, agents = load(home)
     if not preview:
         guard(home / '.skill-pilot', home)
@@ -1268,7 +1336,7 @@ def absorb(all_skills=False, selected=None, expected=None, home=None, choices=No
     candidates = external_skills(home, agents, registry)
     if selected is not None:
         if not isinstance(selected, list) or not selected or not all(isinstance(p, str) for p in selected):
-            raise ValueError('请指定要收编的副本位置。')
+            raise ValueError('请指定要统一管理的副本位置。')
         if set(selected) - {s['relative'] for s in candidates}:
             raise ValueError('所选副本已经变化，请刷新后重新核对。')
         candidates = [s for s in candidates if s['relative'] in selected]
@@ -1276,16 +1344,16 @@ def absorb(all_skills=False, selected=None, expected=None, home=None, choices=No
         if len(candidates) != 1:
             return {'new_skills': [s for s in candidates if not s['registered']],
                     'changed_skills': [s for s in candidates if s['registered']],
-                    'message': '请指定要统一管理的技能，或使用 --all 收编全部。'}
+                    'message': '请指定要统一管理的技能，或使用 --all 统一管理全部。'}
     if not candidates:
         if choices:
             raise ValueError('所选副本已经变化，请刷新后重新核对。')
-        return {'message': '没有需要收编的技能或外部副本。', 'new_session_agents': []}
+        return {'message': '没有需要统一管理的技能或外部副本。', 'new_session_agents': []}
     grouped, copies_by_name, collisions = {}, {}, []
     for item in candidates:
         copies_by_name.setdefault(item['name'], []).append(item)
     if set(choices) - set(copies_by_name):
-        raise ValueError('所选技能已不在这次收编范围内，请刷新后重新核对。')
+        raise ValueError('所选技能已不在这次统一管理的范围内，请刷新后重新核对。')
     for name, copies in copies_by_name.items():
         options = ([{'value': 'store', 'path': str(home / '.skill-pilot/store' / name),
                      'label': '技能库中的版本'}] if name in registry['skills'] else [])
@@ -1300,17 +1368,33 @@ def absorb(all_skills=False, selected=None, expected=None, home=None, choices=No
         grouped[name] = next((s for s in copies if s['relative'] == choice), copies[0])
     if preview or collisions:
         return {'revision': start, 'skills': sorted(grouped), 'conflicts': collisions,
-                'needs_confirmation': True, 'message': '请核对副本差异和保留版本，文件没有改动。'}
-    lock_path = home / '.agents/.skill-lock.json'
-    records = json.loads(lock_path.read_text()).get('skills', {}) if lock_path.exists() else {}
+                'selected': [s['relative'] for s in candidates], 'needs_confirmation': True, 'message': '请核对副本差异和保留版本，文件没有改动。'}
+    records = _recorded_sources(home)
+    missing = {}
     for name, item in grouped.items():
         if name in registry['skills']:
             continue
         record = records.get(name)
-        item['source'] = ({'source': record.get('sourceUrl', record.get('source', '安装来源记录')),
-                           'source_path': record.get('skillPath', '.'), 'record': record,
-                           'confidence': '高', 'evidence': '继承现有安装来源记录'} if record else
-                          github.verify_source(Path(item['path']), name))
+        if record:
+            item['source'] = {'source': record.get('sourceUrl', record.get('source', '安装来源记录')),
+                              'source_path': record.get('skillPath', '.'), 'record': record,
+                              'confidence': '高', 'evidence': '继承现有安装来源记录'}
+        else:
+            missing[name] = Path(item['path'])
+    if sources is None:
+        sources = _look_up_sources(home, missing.items())
+    unknown = []
+
+    def source_of(name):
+        # Another program can still edit the copy after every check above. The answer is therefore chosen by
+        # the content that was copied into the library. Stopping instead would roll that edit back.
+        def choose(tree):
+            source, found = sources.get((name, tree)) or _unknown_source('没有查到这份内容的来源。')
+            if not found:
+                unknown.append(name)
+            return source
+        return choose if name in missing else None
+
     def mutate(current, checked):
         names = sorted(grouped)
         content = [n for n in names if n not in current['skills']]
@@ -1325,7 +1409,7 @@ def absorb(all_skills=False, selected=None, expected=None, home=None, choices=No
                               {a for a in agents if name in before[a]} |
                               set(current['skills'].get(name, {}).get('assigned_agents', [])))
             if name not in current['skills']:
-                _put(home, current, grouped[name], assigned, [], checked)
+                _put(home, current, grouped[name], assigned, [], checked, source_for=source_of(name))
             else:
                 current['skills'][name]['assigned_agents'] = assigned
                 if choices.get(name) not in (None, 'store'):
@@ -1348,7 +1432,8 @@ def absorb(all_skills=False, selected=None, expected=None, home=None, choices=No
         reconcile_assignments(current, home, checked, names)
         return names, content, {'choices': choices, 'normalization': {n: current['skills'][n].get('normalization', {}) for n in names},
                                 **({'_assignment_before': before} if had_drift else {})}
-    return _run(home, registry, agents, start, f'收编了 {len(grouped)} 个技能的独立副本', mutate)
+    result = _run(home, registry, agents, start, f'统一管理了 {len(grouped)} 个技能的独立副本', mutate)
+    return {**result, 'unknown_sources': unknown} if unknown else result
 
 
 def set_source(name, repository, folder, confirmed=False, home=None, branch=None):
@@ -1412,7 +1497,7 @@ def mark_self_made(name, confirmed=False, home=None):
     Content and assignments stay as they are; the old source is kept in the evidence."""
     home, registry, agents = load(home)
     if name not in registry['skills']:
-        raise ValueError('这个技能不在登记表里，请刷新后再选。')
+        raise ValueError('技能库里没有这个技能，请刷新后再选。')
     old = registry['skills'][name]['source']
     normalized = normalize(old)
     kind = normalized['kind']
@@ -1516,11 +1601,11 @@ def undo(operation_id, expected=None, home=None):
         if later and record.get('projects_changed'):
             raise ValueError('请先撤销后来的操作，再撤销这次项目改动。')
         if later and record.get('released'):
-            raise ValueError('请先撤销后来的操作，再撤销这次退出托管，现有入口保持不变。')
+            raise ValueError('请先撤销后来的操作，再撤销这次停止管理，现有入口保持不变。')
         if later and record.get('assignment_before'):
             raise ValueError('这次分配保留了已有的外部调整，请先撤销后来的操作，再撤销这次分配。')
         if later and (record.get('agents_changed') or any(r.get('agents_changed') for r in later)):
-            raise ValueError('后来的操作涉及 agent 接入或退出，请先撤销后来的操作。文件没有改动。')
+            raise ValueError('后来的操作涉及 Agent 接入或退出，请先撤销后来的操作。文件没有改动。')
         if any(set(record['skills']) & set(r['skills']) for r in later):
             raise ValueError('后来的操作涉及同一个技能，请先撤销后来的操作。文件没有改动。')
         if any(physical_state(home / p) != state for p, state in record.get('extra_state', {}).items()):

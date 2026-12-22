@@ -42,6 +42,7 @@ ACTIVITY_UNSUPPORTED_COOLDOWN = 3600
 OPEN_PAGE_TIMEOUT = 24 * 3600
 ACTIVE_JOBS = {'waiting', 'running'}
 TEAM_JOBS = {'team_install', 'github_install'}
+GITHUB_LINK_LIMIT = 20   # 一次粘贴最多装这么多个链接
 DEMO_SANDBOX = 'allow-scripts allow-same-origin'
 DEMO_PAGE = ('<!doctype html><html lang="zh-CN"><head><meta charset="utf-8">'
              '<meta name="viewport" content="width=device-width, initial-scale=1"><title>成品演示</title>'
@@ -65,6 +66,8 @@ class DemoFiles(ThreadingHTTPServer):
     """Serves demo files on a loopback listener with one *.localhost origin per deliverable,
     isolating every demo's cookies and storage from the 127.0.0.1 dashboard and from other demos."""
     daemon_threads = True
+    # A page opens many connections at once; the default of 5 waiting ones drops some of its files.
+    request_queue_size = 128
 
     def server_bind(self):
         TCPServer.server_bind(self)
@@ -178,6 +181,12 @@ class JobInputError(ValueError):
     """Malformed queue requests are reported as 400, before doing any work."""
 
 
+def github_link_key(identifier):
+    """Two links are the same when the repository matches in any case and the branch and folder match exactly."""
+    repository, _, folder = identifier.partition('/tree/')
+    return repository.casefold(), folder
+
+
 def job_parameters(body):
     kind = body.get('kind')
     if not isinstance(kind, str) or kind not in {
@@ -197,13 +206,15 @@ def job_parameters(body):
             for c in value)
     if kind == 'team_install':
         if not text(body.get('key')):
-            raise JobInputError('请选择要装上的团队技能。')
+            raise JobInputError('请选择要安装的团队技能。')
         result['key'] = body['key']
         return result
     if kind == 'github_install':
         if not text(body.get('repository')):
             raise JobInputError('请选择要安装的 GitHub 最近热门仓库。')
         result['repository'] = body['repository']
+        if body.get('link') is True:
+            result['link'] = True   # 用户粘贴的链接，不限于最近热门
         return result
     if kind == 'assignment':
         value = body.get('changes')
@@ -274,6 +285,8 @@ def job_parameters(body):
 
 class Dashboard(ThreadingHTTPServer):
     daemon_threads = True
+    # A page opens many connections at once; the default of 5 waiting ones drops some of its files.
+    request_queue_size = 128
 
     def server_bind(self):
         # The dashboard only listens on loopback; reverse DNS must not delay startup.
@@ -287,6 +300,7 @@ class Dashboard(ThreadingHTTPServer):
         self.home = Path(inventory.get("home", target_home()))
         extra_sources.ensure(self.home)
         self.install_reviews = session.get('install_reviews', {})
+        self.absorb_sources = {}
         self.team_upload_reviews = session.get('team_upload_reviews', {})
         self.team_suggestion_reviews = session.get('team_suggestion_reviews', {})
         self.replace_reviews = session.get('replace_reviews', {})
@@ -358,7 +372,7 @@ class Dashboard(ThreadingHTTPServer):
             expected_pending = self.program_progress.get('pending_version', '')
             if self.running_version and expected_pending and self.running_version == expected_pending:
                 self._set_program_progress({
-                    'phase': 'latest', 'message': 'SP 已升级到最新版',
+                    'phase': 'latest', 'message': 'Skill Pilot 已升级到最新版',
                     'current_version': self.running_version,
                     'latest_version': self.running_version,
                     'pending_version': '', 'failed_action': '',
@@ -402,6 +416,7 @@ class Dashboard(ThreadingHTTPServer):
                                 'message': '', 'error': ''}
         self.agents_thread = None
         self.inventory_lock = threading.Lock()
+        self.inventory_changes = 0
         self.preview_generation = 0
         self.preview_generation_lock = threading.Lock()
         self.preview_work_lock = threading.Lock()
@@ -660,7 +675,7 @@ class Dashboard(ThreadingHTTPServer):
         return review
 
     def team_queue_status(self):
-        fields = {'id', 'kind', 'key', 'name', 'title', 'repository', 'status', 'message', 'installed', 'reuse',
+        fields = {'id', 'kind', 'key', 'name', 'title', 'repository', 'link', 'status', 'message', 'installed', 'reuse',
                   'skipped', 'operation', 'tag', 'pack', 'pack_title', 'error_id',
                   'replaced_local', 'replacement_note', 'replace_revision', 'replace_review'}
         with self.jobs_lock:
@@ -745,6 +760,9 @@ class Dashboard(ThreadingHTTPServer):
             if kind == 'github_install':
                 repository = parameters['repository']
                 title = (team_info or {}).get('title') or repository
+                if parameters.get('link'):
+                    item['link'] = True
+                    if (team_info or {}).get('tag_name'): item['_tag_name'] = team_info['tag_name']
                 item.update(key='github:' + repository, repository=repository, title=title,
                             summary='安装「' + title + '」', installed=[], reuse=[], skipped=[], operation=None,
                             message='等待安装。')
@@ -791,6 +809,8 @@ class Dashboard(ThreadingHTTPServer):
             parameters = job_parameters(parameters)
             if parameters['kind'] != 'github_install':
                 return self._add_job(parameters, previous, previous)
+        if parameters.get('link'):
+            return self._queue_github_link(parameters['repository'])
         return self.queue_github(parameters['repository'])
 
     def clear_jobs(self, team_only=False):
@@ -806,7 +826,7 @@ class Dashboard(ThreadingHTTPServer):
 
     def queue_team(self, key, pack_info=None):
         if not isinstance(key, str) or not key.strip():
-            raise ValueError('请选择要装上的技能。')
+            raise ValueError('请选择要安装的技能。')
         with self.jobs_lock:
             self._accept_jobs()
             previous = next((item for item in self.team_queue if item['key'] == key), None)
@@ -865,6 +885,52 @@ class Dashboard(ThreadingHTTPServer):
             previous = next((i for i in self.team_queue if i['key'] == 'github:' + repository
                              and i['status'] not in ACTIVE_JOBS), None)
             return self._add_job(parameters, previous, {'title': title})
+
+    def _queue_github_link(self, identifier):
+        """Queues one pasted GitHub link (a repository or one of its folders); returns the public job."""
+        with self.github_digests.lock:
+            digest = (self.github_digests.cache.get(identifier, {}).get('digest') or {}).get('title')
+        repository, _, folder = identifier.partition('/tree/')
+        title = digest or (repository + ' · ' + folder.rsplit('/', 1)[-1] if folder else repository)
+        tag = folder.rsplit('/', 1)[-1] if folder and not digest else None   # 文件夹链接用文件夹名作标签
+        with self.jobs_lock:
+            self._accept_jobs()
+            # 同一个仓库（不分大小写）已在队列里排着或正在装，就不再加；装完或失败的那条由这次替换。
+            same = [i for i in self.team_queue if i.get('key', '').startswith('github:')
+                    and github_link_key(i['key'].removeprefix('github:')) == github_link_key(identifier)]
+            active = next((i for i in same if i['status'] in ACTIVE_JOBS), None)
+            if active:
+                return {'job': self.public_job(active), 'duplicate': True, 'version': self.jobs_version}
+            previous = same[0] if same else None
+            return self._add_job({'kind': 'github_install', 'repository': identifier, 'link': True}, previous,
+                                 {'title': title, 'tag_name': tag})
+
+    def queue_github_links(self, links):
+        """Queues pasted GitHub links in order. Each link is checked first; duplicates are queued once."""
+        if not isinstance(links, list) or not links or any(not isinstance(link, str) or not link.strip() for link in links):
+            raise JobInputError('请粘贴至少一个 GitHub 技能链接。')
+        if len(links) > GITHUB_LINK_LIMIT:
+            raise JobInputError(f'一次最多粘贴 {GITHUB_LINK_LIMIT} 个链接，请分批安装。')
+        identifiers, problems = [], []
+        for number, link in enumerate(links, 1):
+            try:
+                identifiers.append(github.link_identifier(link.strip()))
+            except ValueError as error:
+                # 只说第几个，不回显链接本身：链接里可能夹着登录信息。
+                problems.append(f'第 {number} 个' + '：' + str(error).rstrip('。'))
+        if problems:
+            raise JobInputError('有链接无法识别：' + '；'.join(problems) + '。')
+        seen, unique = set(), []
+        for identifier in identifiers:
+            same = github_link_key(identifier)
+            if same not in seen:
+                seen.add(same)
+                unique.append(identifier)
+        with self.jobs_lock:
+            self._accept_jobs()
+        # 已在排队的那条可能用的是另一种大小写，页面要按它实际的编号找进度。
+        keys = [self._queue_github_link(identifier)['job']['key'] for identifier in unique]
+        return {**self.team_queue_status(), 'links': keys}
 
     def queue_team_pack(self, key, keys):
         if (not isinstance(key, str) or not isinstance(keys, list) or not keys or
@@ -1113,10 +1179,7 @@ class Dashboard(ThreadingHTTPServer):
                         result['operation_new_session_agents'] = copy.deepcopy(error.operation_new_session_agents)
                 finally:
                     self.invalidate_agents()
-                    try:
-                        self.inventory = scan(self.home)
-                    except (OSError, ValueError) as error:
-                        diagnostics.record(self.home, 'backend', '刷新技能名单', error)  # Preserve the task result.
+                    self.invalidate_inventory()
                 records, catalog, order = self._history_and_catalog()
                 if rollback_error is not None:
                     failure_info = diagnostics.failure(self.home, 'job', item['kind'], rollback_error)
@@ -1499,7 +1562,7 @@ class Dashboard(ThreadingHTTPServer):
                     message += '未完成：' + '；'.join(r['name'] + '：' + r['error'].rstrip('。；') for r in failed) + '。'
                 tag = None
                 if len(installed) >= 2:
-                    name = item['title']
+                    name = item.get('_tag_name') or item['title']
                     if name == parameters['repository'] and len(name) > 20:
                         name = name.rsplit('/', 1)[-1]
                     name = name.strip()[:20].strip()
@@ -1571,7 +1634,7 @@ class Dashboard(ThreadingHTTPServer):
                 'current_version': self.running_version, 'downloaded': downloaded,
                 'phase': 'available' if review['available'] else 'latest',
                 'message': '更新包已校验，可以安装' if downloaded else
-                           '有新版，可以下载更新包' if review['available'] else 'SP 已是最新版本'}
+                           '有新版，可以下载更新包' if review['available'] else 'Skill Pilot 已是最新版本'}
 
     def start_program(self, action, target=None, automatic=False, package=None):
         with self.program_lock:
@@ -1681,7 +1744,7 @@ class Dashboard(ThreadingHTTPServer):
                         phase = 'idle' if automatic else 'error'
                         message = '本地程序文件与官方版本有差异'
                         pending_version = ''
-                        error_text = '' if automatic else 'SP 程序文件与官方版本有差异，已保留当前版本。请先另存或清理本地改动后再检查更新。'
+                        error_text = '' if automatic else 'Skill Pilot 程序文件与官方版本有差异，已保留当前版本。请先另存或清理本地改动后再检查更新。'
                         failed_action = '' if automatic else 'check'
                     elif self.running_version and self.running_version != latest_version:
                         phase = 'ready'
@@ -1691,7 +1754,7 @@ class Dashboard(ThreadingHTTPServer):
                         failed_action = ''
                     elif self.running_version == latest_version:
                         phase = 'latest'
-                        message = 'SP 已是最新版本'
+                        message = 'Skill Pilot 已是最新版本'
                         pending_version = ''
                         error_text = ''
                         failed_action = ''
@@ -1734,7 +1797,7 @@ class Dashboard(ThreadingHTTPServer):
                         return
                     with self.program_lock:
                         if self.program_run_id == run_id:
-                            self._set_program_progress({'message': '正在安装 SP 新版…'})
+                            self._set_program_progress({'message': '正在安装 Skill Pilot 新版…'})
                     result = self_update.apply(apply_review, self.home)
                     applied_review = True
                     pending_version = (result.get('pending_version')
@@ -1747,7 +1810,7 @@ class Dashboard(ThreadingHTTPServer):
                     if result.get('version_verified') is False:
                         if result.get('has_unmanaged_files'):
                             verify_message = '新版已写入，但程序目录存在额外本地文件'
-                            verify_error = 'SP 新版文件已写入，但程序目录里存在未托管的额外文件，版本未能核对一致。请移出额外文件后刷新或重新打开看板。'
+                            verify_error = 'Skill Pilot 新版文件已写入，但程序目录里存在未托管的额外文件，版本未能核对一致。请移出额外文件后刷新或重新打开看板。'
                         else:
                             verify_message = '新版已写入，但未能核实安装后的版本'
                             verify_error = '新版文件已写入，但未能核实安装后的版本，请刷新页面或重新检查。'
@@ -1883,7 +1946,7 @@ class Dashboard(ThreadingHTTPServer):
                                 app_version.set_running_version(applied, date=self.program_progress.get('latest', ''))
                                 diagnostics.sync_running_build()
                                 self._set_program_progress({
-                                    'phase': 'latest', 'message': 'SP 已升级到最新版',
+                                    'phase': 'latest', 'message': 'Skill Pilot 已升级到最新版',
                                     'current_version': applied,
                                     'latest_version': applied,
                                     'pending_version': '', 'failed_action': '',
@@ -1957,17 +2020,44 @@ class Dashboard(ThreadingHTTPServer):
             progress = self.agents_progress.copy()
         return self.agents_view() if changed else {**result, 'discovery': progress}
 
+    def find_absorb_sources(self, selected):
+        """Look up sources before a write. Windows share the answers and never remove each other's;
+        a lookup that failed is tried again next time."""
+        found = {key: answer for key, answer in self.absorb_sources.copy().items() if answer[1]}
+        answers = operations.absorb_sources(self.home, selected, found)
+        for key, answer in answers.items():
+            if answer[1] or key not in self.absorb_sources:
+                self.absorb_sources[key] = answer
+        return len(answers)
+
     def invalidate_agents(self):
         with self.agents_lock:
             self.agents_generation += 1
             self.agents_cache = None
+
+    def invalidate_inventory(self):
+        """Mark the full inventory as out of date. Reading a whole home can take many seconds,
+        so a write never waits for it; the next request that needs the inventory reads it."""
+        self.inventory_changes += 1
+        self.inventory = {'home': str(self.home), 'deferred': True}
+
+    def read_inventory(self):
+        with self.inventory_lock:
+            inventory = self.inventory
+            if inventory.get('deferred'):
+                changes = self.inventory_changes
+                inventory = scan(self.home)
+                # A write that finished during the scan keeps the inventory out of date.
+                if changes == self.inventory_changes:
+                    self.inventory = inventory
+            return inventory
 
     def start_agents_scan(self, full=False):
         with self.agents_lock:
             if self.agents_progress['running']:
                 return self.agents_progress.copy()
             self.agents_progress.update(running=True, error='', error_id='',
-                message='正在扫描 agent…' if full else '正在检查新安装的 agent…')
+                message='正在扫描 Agent…' if full else '正在检查新安装的 Agent…')
             self.agents_thread = threading.Thread(target=self.scan_agents, args=(full,), daemon=True)
             self.agents_thread.start()
             return self.agents_progress.copy()
@@ -1984,11 +2074,11 @@ class Dashboard(ThreadingHTTPServer):
             added = current - {p['id'] for p in previous} - unavailable
             pending = current - unavailable
             if added:
-                message = f'发现 {len(added)} 个新 agent'
+                message = f'发现 {len(added)} 个新 Agent'
             elif pending:
-                message = '没有更多新的 agent'
+                message = '没有更多新的 Agent'
             else:
-                message = '检查完成，没有发现新的 agent'
+                message = '检查完成，没有发现新的 Agent'
             with self.agents_lock:
                 self.agent_findings = findings
                 self.agents_generation += 1
@@ -1998,7 +2088,7 @@ class Dashboard(ThreadingHTTPServer):
             self.agents_progress.update(diagnostics.failure(self.home, 'backend', '扫描 Agent', error))
             with self.agents_lock:
                 self.agents_progress.update(error=str(error) if isinstance(error, ValueError)
-                    else 'agent 扫描没有完成，已保留上次名单，请重试。')
+                    else 'Agent 扫描没有完成，已保留上次名单，请重试。')
         finally:
             with self.agents_lock:
                 self.agents_progress['running'] = False
@@ -2218,10 +2308,7 @@ class Handler(BaseHTTPRequestHandler):
             rows = diagnostics.recent(self.server.home)
             self.reply(200, [{k: v for k, v in row.items() if k != 'detail'} for row in rows])
         elif path == "/api/scan":
-            with self.server.inventory_lock:
-                if self.server.inventory.get('deferred'):
-                    self.server.inventory = scan(self.server.home)
-            self.reply(200, self.server.inventory)
+            self.reply(200, self.server.read_inventory())
         elif path == '/api/settings':
             self.reply(200, {**labels.public_settings(self.server.home),
                              'extra_sources': extra_sources.paths(self.server.home)})
@@ -2388,7 +2475,7 @@ class Handler(BaseHTTPRequestHandler):
             except (ValueError, OSError, StopIteration) as error:
                 self.reply(409, {"error": str(error) or "这个技能已不在预览里，请重新预览。"})
         elif path in ("/", "/app.js", "/diagnostics.js", "/app.css", "/favicon.svg",
-                      "/vendor/gsap.min.js", "/vendor/ScrollTrigger.min.js"):
+                      "/vendor/gsap.min.js"):
             file = STATIC / ("index.html" if path == "/" else path.removeprefix("/"))
             body = file.read_bytes().replace(b"__SESSION_TOKEN__", self.server.token.encode())
             kind = {"html": "text/html", "js": "text/javascript", "css": "text/css", "svg": "image/svg+xml"}[file.suffix.removeprefix(".")]
@@ -2584,9 +2671,9 @@ class Handler(BaseHTTPRequestHandler):
             return
         progress = self.server.program_progress_snapshot()
         if path != '/api/program/auto-check' and progress['running'] and progress['phase'] == 'apply':
-            self.reply(503, {'error': '正在升级 SP，请完成后刷新页面再操作。'})
+            self.reply(503, {'error': '正在升级 Skill Pilot，请完成后刷新页面再操作。'})
             return
-        read_routes = {'/api/assignment/preview', '/api/absorb/preview', '/api/cleanup/preview', '/api/cleanup/delete/preview', '/api/install/inspect', '/api/incoming/compare',
+        read_routes = {'/api/assignment/preview', '/api/absorb/preview', '/api/absorb/sources', '/api/cleanup/preview', '/api/cleanup/delete/preview', '/api/install/inspect', '/api/incoming/compare',
                        '/api/updates/check', '/api/updates/explain', '/api/updates/merge', '/api/updates/calibrate',
                        '/api/updates/prepare',
                        '/api/agents/join/preview', '/api/agents/leave/preview', '/api/agents/ignore/preview', '/api/config/preview',
@@ -2656,7 +2743,7 @@ class Handler(BaseHTTPRequestHandler):
                 return
             if path in program_routes:
                 if path.endswith('apply') and body.get('confirmed') is not True:
-                    self.reply(400, {'error': '请点击“一键升级”确认这次升级。'})
+                    self.reply(400, {'error': '请点击「安装新版」确认这次升级。'})
                     return
                 if not preview_allowed(self.server.home):
                     self.reply(403, {'error': '当前处于只读模式，程序没有改动。' if path.endswith('apply')
@@ -2693,7 +2780,7 @@ class Handler(BaseHTTPRequestHandler):
                     with self.server.local_write():
                         message = (extra_sources.remove(self.server.home, folder) if body.get('remove') is True
                                    else extra_sources.add(self.server.home, folder))
-                        self.server.inventory = scan(self.server.home)
+                        self.server.invalidate_inventory()
                     self.reply(200, {'message': message, 'extra_sources': extra_sources.paths(self.server.home)})
                 else:
                     mode = body.get('mode')
@@ -2802,6 +2889,9 @@ class Handler(BaseHTTPRequestHandler):
             if path == '/api/absorb/preview':
                 self.reply(200, preview_absorb(self.server.home, body.get('selected')))
                 return
+            if path == '/api/absorb/sources':
+                self.reply(200, {'checked': self.server.find_absorb_sources(body.get('selected'))})
+                return
             if path == '/api/incoming/compare':
                 name = body.get('name') or body.get('skill')
                 if not isinstance(name, str) or not name:
@@ -2881,8 +2971,9 @@ class Handler(BaseHTTPRequestHandler):
                                                 body.get('agents'), body['revision'], self.server.home,
                                                 project=body.get('project'))
                 elif path == '/api/absorb':
+                    # 来源由页面先查好（/api/absorb/sources），写入时不上网；没查到的记为来源不明。
                     result = operations.absorb(body.get('all', True), body.get('selected'), body['revision'], self.server.home,
-                                               body.get('choices'))
+                                               body.get('choices'), sources=self.server.absorb_sources)
                 elif path == '/api/updates/watch':
                     result = updates.set_watch(body.get('name'), body.get('mode'), body.get('revision'), self.server.home, True)
                 elif path == '/api/updates/apply':
@@ -2892,7 +2983,7 @@ class Handler(BaseHTTPRequestHandler):
                 elif path == '/api/external/release':
                     from .. import external
                     if not body.get('revision') or not body.get('plan_id'):
-                        raise ValueError('请先核对这次退出托管。')
+                        raise ValueError('请先核对这次停止管理。')
                     result = external.release(body.get('name'), True, self.server.home, body['revision'], body['plan_id'])
                 elif path == '/api/cleanup/apply':
                     result = cleanup.apply(body.get('skills'), True, self.server.home, body['revision'])
@@ -2908,7 +2999,7 @@ class Handler(BaseHTTPRequestHandler):
                             for review in self.server.update_reviews.values():
                                 updates.restore_arrows(review, record.get('skills'), body['id'])
                 self.server.invalidate_agents()
-                self.server.inventory = scan(self.server.home)
+                self.server.invalidate_inventory()
                 self.reply(200, result)
         except (ValueError, OSError, KeyError, TypeError, StopIteration) as error:
             if isinstance(error, operations.RollbackError):
@@ -2972,6 +3063,8 @@ class Handler(BaseHTTPRequestHandler):
             if 'github' in body:
                 self.server.queue_github(body.get('github'))
                 return self.server.team_queue_status()
+            if 'links' in body:
+                return self.server.queue_github_links(body.get('links'))
             if 'pack' in body:
                 return self.server.queue_team_pack(body.get('pack'), body.get('keys'))
             return self.server.queue_team(body.get('key'))
@@ -3016,7 +3109,7 @@ class Handler(BaseHTTPRequestHandler):
                     return result
                 finally:
                     self.server.invalidate_agents()
-                    self.server.inventory = scan(home)
+                    self.server.invalidate_inventory()
         if path == '/api/team/suggestions/preview':
             card_key = body.get('card_key', '')
             if not isinstance(card_key, str) or not card_key.strip():
@@ -3111,7 +3204,7 @@ class Handler(BaseHTTPRequestHandler):
         result = team.listings_apply(home, review, allow_omissions=body.get('allow_omissions') is True)
         reviews.pop(identifier, None)
         self.server.invalidate_agents()
-        self.server.inventory = scan(home)
+        self.server.invalidate_inventory()
         return result
 
 

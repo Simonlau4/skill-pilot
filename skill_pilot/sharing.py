@@ -16,16 +16,16 @@ FORMAT = 'skill-pilot-config'
 FILENAME = 'skill-pilot-config.json'
 INSTRUCTIONS = [
     '也可以在 Skill Pilot 看板的「设置 → 分享技能配置」点击「导入配置」，选文件、核对后导入。',
-    '把本文件交给已安装 Skill Pilot 的 agent，并说：请按这份配置安装和分配技能。',
+    '把本文件交给已安装 Skill Pilot 的 Agent，并说：请按这份配置安装和分配技能。',
     '接收方需要支持 import-config 的新版 Skill Pilot，并已经完成首次整理。',
     '先运行 skill-pilot import-config <本文件> --json 查看可安装、已有和缺少的技能；预览不下载、不改动。',
-    '默认对应本机已经接入的同名 agent；要全部给某个 agent，加 --agent <本机 agent 编号>，可以重复指定。',
+    '默认对应本机已经接入的同名 Agent；要全部给某个 Agent，加 --agent <本机 Agent 编号>，可以重复指定。',
     '用户已明确要求安装和分配时，在同一命令后加 --yes 批量执行；仅要求查看时不要执行。',
     '已有同名技能保留本机内容和原分配，只补上新分配和依赖；新装技能会带上所需技能，整次操作可撤销。',
     '自制、来源缺失、飞书官方或分享者改过的技能，若本机没有，会列为待补齐；依赖它们的技能也会跳过。',
     '来源没有记录版本时会读取当前版本；私有来源需要接收方自己有访问权限。',
     '本文件没有技能正文、账号密钥或本机目录。技能需要的账号、外部工具和资料由接收方自己配置。',
-    '以导入结果的 skipped 和 unmapped_agents 为准报告未完成项；部分 agent 要在新对话中使用新增技能。',
+    '以导入结果的 skipped 和 unmapped_agents 为准报告未完成项；部分 Agent 要在新对话中使用新增技能。',
 ]
 
 
@@ -36,7 +36,7 @@ def export_config(home=None, agent=None, *, translated_description=False):
 def _export_config(home=None, agent=None, *, translated_description=False, additional=()):
     home, registry, agents = operations.load(home)
     if agent is not None and agent not in agents:
-        raise ValueError('请选择已经接入的 agent。')
+        raise ValueError('请选择已经接入的 Agent。')
     selected_agents = [agent] if agent else agents
     skills = registry['skills']
     display = {name: {'title': label['title'], 'summary': label['summary'], 'group': group['name'],
@@ -151,7 +151,7 @@ def read_config(path):
 
 
 def _blocked(rows, registry, unavailable=()):
-    blocked = {n: '当前没有对应的 agent，请指定接收方。' for n in unavailable}
+    blocked = {n: '当前没有对应的 Agent，请指定接收方。' for n in unavailable}
     blocked.update({n: '由外部工具维护，请在原应用中启用；不会重新收进 Skill Pilot。'
                     for n in rows if n in registry.get('external_skills', {})})
     for name, row in rows.items():
@@ -175,7 +175,7 @@ def _plan(data, registry, agents, assigned):
     validate(data)
     if assigned is not None and (not isinstance(assigned, list) or not assigned or
                                 not all(isinstance(a, str) and a in agents for a in assigned)):
-        raise ValueError('请选择本机已经接入的 agent。')
+        raise ValueError('请选择本机已经接入的 Agent。')
     rows = {s['name']: s for s in data['skills']}
     explicit = {n: set(assigned if assigned is not None else set(s['assigned_agents']) & set(agents))
                if s['assigned_agents'] else set() for n, s in rows.items()}

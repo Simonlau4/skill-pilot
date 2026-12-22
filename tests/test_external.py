@@ -126,7 +126,7 @@ class ExternalTests(unittest.TestCase):
     def test_failed_release_restores_copies_and_keeps_app_untouched(self):
         original = operations._commit
         def fail(home, registry, names, content, message):
-            if '退出托管' in message:
+            if '停止管理' in message:
                 raise OSError('test failure')
             return original(home, registry, names, content, message)
         before = visibility(self.home)

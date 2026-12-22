@@ -164,16 +164,16 @@ if (!written.endsWith('#skills/Acme')) { console.error('技能页地址没写对
 
         app = html.index('/app.js?token=__SESSION_TOKEN__')
         gsap = html.index('/vendor/gsap.min.js?token=__SESSION_TOKEN__')
-        trigger = html.index('/vendor/ScrollTrigger.min.js?token=__SESSION_TOKEN__')
-        self.assertLess(gsap, trigger)
-        self.assertLess(trigger, app)
-        for path in ('/vendor/gsap.min.js', '/vendor/ScrollTrigger.min.js'):
+        self.assertLess(gsap, app)
+        # 首页下半截直接显示，不等滚到眼前才出现，所以不再需要滚动插件。
+        self.assertNotIn('ScrollTrigger', html + (STATIC / 'app.js').read_text())
+        for path in ('/vendor/gsap.min.js',):
             tag = re.search(r'<script[^>]*src="' + re.escape(path) + r'[^"]*"[^>]*>', html)
             self.assertIsNotNone(tag, path + ' 没有加载')
             self.assertIn('defer', tag.group(0), path + ' 应该用 defer')
         self.assertNotRegex(html, r'<script(?![^>]*\bsrc=)[^>]*>', '首页不能写内联脚本')
 
-        for name, marker in (('gsap.min.js', 'GSAP 3.13.0'), ('ScrollTrigger.min.js', 'ScrollTrigger 3.13.0')):
+        for name, marker in (('gsap.min.js', 'GSAP 3.13.0'),):
             text = (STATIC / 'vendor' / name).read_text()
             self.assertTrue(text.startswith('/*!'), name + ' 开头的版权说明不见了')
             self.assertIn('@license', text[:400])
@@ -233,7 +233,10 @@ if ($('program-message').textContent !== '从 Skill Pilot 官方项目获取新�
         self.assertIn('发现新 Agent', rail)
         self.assertNotIn('program', rail)
         self.assertIn("'#program-popup-action'", source)
-        self.assertIn('#action-bar.is-open ~ .program-popup', css)
+        # 小弹窗、提示条都按底部操作栏的高度让位，读同一个变量。
+        self.assertRegex(css, r'\.program-popup \{[^}]*bottom: var\(--above-action-bar, 24px\)')
+        self.assertRegex(css, r'\.notices \{[^}]*bottom: var\(--above-action-bar, 24px\)')
+        self.assertIn("setProperty('--above-action-bar'", extract_function(source, 'function positionProgramPopup('))
         self.assertIn('new ResizeObserver(positionProgramPopup)', source)
         self.assertIn('prefers-reduced-motion: reduce', css)
 
@@ -273,7 +276,9 @@ const requestAnimationFrame = fn => fn();
 const ResizeObserver = class {observe() {}};
 const MutationObserver = class {observe() {}};
 let focused = false, reloaded = 0, applied = null;
-const document = {activeElement: {}, querySelector: () => ({focus() {focused = true}})};
+const notices = {style: {setProperty(key, value) {this[key] = value}}};
+const document = {activeElement: {}, querySelector: selector => selector === '.notices' ? notices : {focus() {focused = true}},
+  body: {style: {setProperty(key, value) {this[key] = value}}}};
 const location = {reload() {reloaded++}};
 const programAction = (action, button) => {applied = {action, button}};
 const homeVisible = false, programActionRunning = false;
@@ -348,9 +353,11 @@ assert(programChangesHtml({changes: ['优化列表'], changes_partial: true}).in
 assert(!programChangesHtml({changes: ['fix: SP 修复 git diff、SHA hash、commit、symlink、TOML']}).match(/\b(SP|git|diff|SHA|hash|commit|symlink|TOML)\b/));
 assert(programChangesHtml({changes: ['Improve popup']}).includes('功能改进与问题修复'));
 $('action-bar').classList.add('is-open'); positionProgramPopup();
-assert.equal(popup.style['--program-popup-bottom'], '178px');
+assert.equal(popup.style['--above-action-bar'], '178px');
+assert.equal(notices.style['--above-action-bar'], '178px');
 $('action-bar').classList.remove('is-open'); positionProgramPopup();
-assert.equal(popup.style['--program-popup-bottom'], '24px');
+assert.equal(popup.style['--above-action-bar'], '24px');
+assert.equal(notices.style['--above-action-bar'], '24px');
 reduced = false; programUpdate = {...programUpdate, write_allowed: true, target: 'animated'};
 renderProgram(); dismissProgramPopup();
 assert.equal(popup.inert, true); assert.equal(popup.hidden, false);
@@ -453,12 +460,10 @@ function loadCleanup() {}
 function renderSettings() {}
 function enterTeam() {}
 function renderHome() {}
-function homeSetScrollEnabled() {}
-function ensureHomeCleanup() {}
+function enterPage() {}
 function homeHideTip() {}
 function renderActionBar() {}
-function fitFilterRail() {}
-function refreshHomeScroll() {}
+function scheduleFilterRailFit() {}
 
 showPage('home');
 if (checks !== 1) fail('回到首页应自动检查一次新版，实际 ' + checks);
@@ -557,9 +562,13 @@ if (aiNoPending[0].text !== '配置 AI 服务后，将自动为新技能生成�
 const aiConfigured = homeTodos({llm_configured: true, labels_pending: 5, updates: {review: {update_count: 0}}});
 if (aiConfigured.length) fail('已经设置 AI 服务时不应提醒：' + keys(aiConfigured));
 
+const fresh = checked({new_skills: 2});
+if (keys(fresh) !== 'new-skills' || fresh[0].target !== 'skills') fail('有还没统一管理的新技能时应提醒，并带去技能页：' + JSON.stringify(fresh));
+if (!fresh[0].title.includes('2 个')) fail('新技能条应写出数量：' + fresh[0].title);
+if (fresh[0].tone !== 'warm' || suggested[0].tone === 'warm') fail('要处理的和只是建议的，色调要分开，总览里的数字只数前一种');
+
 const withdrawn = checked({withdrawn: 3});
-if (keys(withdrawn) !== 'withdrawn' || !withdrawn[0].title.includes('3')) fail('撤下过的技能应显示数量：' + JSON.stringify(withdrawn));
-if (withdrawn[0].target !== 'cleanup') fail('撤下过的技能应去清理页');
+if (withdrawn.length) fail('撤下过的技能不是要处理的事，不应占一条：' + JSON.stringify(withdrawn));
 
 const unset = checked({team: {configured: false, member: null}});
 if (keys(unset) !== 'team' || unset[0].title !== '未连接团队分享站') fail('没连分享站时应提醒连接：' + JSON.stringify(unset));
@@ -583,14 +592,15 @@ if (programHidden.length) fail('不能升级时不应显示 SP 新版条');
 const all = homeTodos({
   program: {write_allowed: true, phase: 'ready'},
   updates: {review: {running: false, total: 5, done: 5, update_count: 5}, count: 1},
+  new_skills: 1,
   suggested: ['Acme'],
   llm_configured: false,
   labels_pending: 2,
   withdrawn: 2,
   team: {configured: false, member: null},
 });
-const expected = 'program,updates-found,suggested,ai,withdrawn,team';
-if (keys(all) !== expected) fail('条目顺序应按版本、更新、新 agent、AI、撤下、团队排：' + keys(all));
+const expected = 'program,new-skills,updates-found,suggested,ai,team';
+if (keys(all) !== expected) fail('条目顺序应按版本、新技能、更新、新 agent、AI、团队排：' + keys(all));
 
 const none = checked({updates: {review: {running: false, total: 5, done: 5, update_count: 0}}, team: {configured: true, member: {name: 'Acme'}}});
 if (none.length) fail('全都没有时不应有提醒条：' + keys(none));
@@ -608,7 +618,7 @@ const hero = node();
 let groupCount = 0;
 hero.querySelectorAll = name => name === '.home-cluster-name' ? Array.from({length: groupCount}, node) : [];
 const $ = id => id === 'home-hero' ? hero : node();
-const document = {querySelector: node};
+const document = {querySelector: node, querySelectorAll: () => [node(), node()]};
 let state = {table: {skills: []}, agents: []};
 let homeAgentCards = [], homeDots = [], homeIntroPlayed, homeIntroDone, homeIntroTimeline;
 const homeMotionOn = true;
@@ -704,7 +714,9 @@ if (JSON.stringify(LLM_DEFAULTS.deepseek) !== JSON.stringify(['https://api.deeps
 const box = {
   innerHTML: '',
   querySelectorAll() { return []; },
+  querySelector() { return null; },
 };
+const renderButtons = (container, markup) => { container.innerHTML = markup; };
 let homeAgents = [];
 let homeAgentCards = [];
 let homeFocusedAgent = 'x';
@@ -765,7 +777,8 @@ if (box.innerHTML.split('data-home-agent="custom"')[1].includes('home-agent-act'
         self.assertNotRegex(plugin_css, r'\brgba?\s*\(', '插件页新增样式不能硬编码 rgb/rgba 色值')
 
         source = (STATIC / 'app.js').read_text(encoding='utf-8')
-        self.assertIn('#plugin-agents, #plugin-tabs', source)
+        # 左栏和分段按钮都用同一块滑动底板；分段按钮按 .segmented 统一接入，不再一个个点名。
+        self.assertIn("container.matches('.segmented, #agent-rail, #project-rail, #plugin-agents,", source)
         functions = '\n'.join(extract_function(source, sig) for sig in (
             'function pluginAgentColor(',
             'function pluginAgentTokens(',
@@ -798,7 +811,10 @@ const jobsBlocked = () => false;
 let pendingRemoved = new Set();
 const assignedAfter = (name, agent) => !pendingRemoved.has(name + '|' + agent);
 const assignmentJobAt = () => null;
-const document = {activeElement: null};
+const plain = {hidden: false, classList: {toggle() {}}};
+const document = {activeElement: null, querySelector: () => plain};
+const swaps = [];
+const swapContent = (container, scope) => swaps.push(scope);
 const nodes = new Map();
 const makeNode = id => ({
   id, innerHTML: '', textContent: '', value: '', placeholder: '', hidden: false, dataset: {},
@@ -861,7 +877,7 @@ assert.equal(pluginView.agent, 'codex');
 assert.ok($('plugin-agents').innerHTML.includes('1 个重名'));
 assert.ok(!$('plugin-agents').innerHTML.includes('0 个重名'));
 assert.ok($('plugin-head').innerHTML.includes('--c:#2F5BD3'));
-assert.ok($('plugin-head').innerHTML.includes('单次对话插件预占约'));
+assert.ok($('plugin-head').innerHTML.includes('单次对话插件占用约'));
 assert.ok($('plugin-head').innerHTML.includes('在原 Agent 里安装或开关插件'));
 assert.equal($('plugin-result-title').textContent, '全部插件');
 assert.equal($('plugin-result-count').textContent, '3 个插件 · 3 个技能');
@@ -951,9 +967,16 @@ const tipEl = {
 const $ = id => { assert.equal(id, 'tip'); return tipEl; };
 const innerHeight = 900, innerWidth = 1440;
 let pendingTimer = null;
-const setTimeout = fn => { pendingTimer = fn; return 1; };
+let waitHook = null;
+const setTimeout = (fn, ms) => { pendingTimer = fn; waitHook?.(ms); return 1; };
 const clearTimeout = () => { pendingTimer = null; };
 const setInterval = () => 1;
+let watching = null;
+class MutationObserver {
+  constructor(callback) { this.callback = callback; watching = this; }
+  observe() { this.on = true; }
+  disconnect() { this.on = false; }
+}
 ''' + snippet + r'''
 const makeHint = text => {
   const attrs = new Map();
@@ -1010,6 +1033,25 @@ fire('focusin', {target: h2});
 assert.equal(popoverOpen, true);
 fire('focusout', {target: h2});
 assert.equal(popoverOpen, false);
+
+// 4. 刚看完一个就移到旁边的：不用再等
+const waits = [];
+waitHook = ms => waits.push(ms);
+fire('mouseover', {target: h1});
+pendingTimer();
+fire('mouseout', {target: h1, relatedTarget: blank});
+h2.focusedVisible = false;
+fire('mouseover', {target: h2});
+assert.equal(waits.at(-1), 0, '紧接着看下一个说明时应立刻显示');
+pendingTimer();
+assert.equal(tipEl.textContent, 'Token 说明');
+
+// 5. 说明所在的那一行被重画掉：浮层跟着收起，收起后不再盯着页面
+assert.equal(watching.on, true);
+h2.isConnected = false;
+watching.callback();
+assert.equal(popoverOpen, false, '图标不在了，说明不能留在原地');
+assert.equal(watching.on, false);
 '''
         result = subprocess.run(['node', '-e', script], capture_output=True, text=True)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)

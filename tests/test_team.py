@@ -1055,7 +1055,7 @@ class TeamTests(unittest.TestCase):
         before = self.library(self.other)
         with patch.object(github, 'inspect', side_effect=AssertionError('installation must use the hub')):
             installed = self.install()
-        self.assertEqual(installed['message'], '从团队商店装上了「示例技能」')
+        self.assertEqual(installed['message'], '从团队商店安装了「示例技能」')
         self.assertEqual(installed['title'], '示例技能')
         self.assertEqual(installed['installed'], ['acme-base', 'acme-local'])
         skills = operations.load(self.other)[1]['skills']

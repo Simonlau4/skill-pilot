@@ -59,7 +59,7 @@ def find(home, full=False, previous=()):
                 all(not (home / r).exists() or (home / r).is_dir() for r in p['skill_roots'])):
             found[p['id']] = {'id': p['id'], 'name': p['name'], 'skill_roots': p['skill_roots'],
                               'profile_available': True,
-                              'reason': '已识别到这个 agent，可以接入；还没有用户技能也能使用。'}
+                              'reason': '已识别到这个 Agent，可以接入；还没有用户技能也能使用。'}
 
     def candidate(path):
         relative = path.relative_to(home)
@@ -75,7 +75,7 @@ def find(home, full=False, previous=()):
             found[identifier] = {'id': identifier,
                 'name': profiles.CATALOG['discovery_names'].get(relative.parts[0], relative.parts[0].lstrip('.').capitalize()),
                 'skill_roots': [str(relative)], 'profile_available': False,
-                'reason': '这个目录直属放着技能文件夹，可能属于一个新 agent；接入时会核对技能。'}
+                'reason': '这个目录直属放着技能文件夹，可能属于一个新 Agent；接入时会核对技能。'}
 
     # Remember deeper findings on the cheap check, but verify that they still exist.
     for item in previous:

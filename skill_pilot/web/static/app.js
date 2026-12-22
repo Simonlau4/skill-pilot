@@ -38,6 +38,142 @@ function downloadTextFile(filename, content, type = 'application/json') {
   setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
 
+/* ---------- 动效 ----------
+   动效只用来说明发生了什么：出现、离开、换内容、移动、变大小、数字变了，各用一种节奏。
+   时长和曲线只在 app.css 的 :root 里定（--motion-*、--ease*），这里按名字取。
+   能用样式做的都在 app.css 的「动效」一节；这里只管样式做不到的：移动、变大小和换数字。
+   都从屏幕上此刻的样子接着走，随时可以打断；系统要求减少动态效果时直接到位。 */
+const motionTokens = new Map();
+function motionToken(name) {
+  if (!motionTokens.has(name)) motionTokens.set(name, getComputedStyle(document.documentElement).getPropertyValue(name).trim());
+  return motionTokens.get(name);
+}
+const motionMs = name => parseFloat(motionToken(`--motion-${name}`)) || 0;
+
+function play(element, frames, {time = 'base', ease = '--ease', ...options} = {}) {
+  if (!element?.animate || prefersReducedMotion()) return null;
+  return element.animate(frames, {duration: motionMs(time), easing: motionToken(ease), ...options});
+}
+
+const itemMoves = new WeakMap();
+const MOVE_MARGIN = 200;   // 眼前上下各多算一点，滚动时不会看到半截动作
+
+/* 一组东西有增有减：留下的从原来的位置滑到新位置，新来的淡入。
+   只管眼前看得见的，几百行的列表也不多花时间；离得太远的不飞过来，直接淡入。 */
+function rearrange(container, keyOf, change) {
+  if (prefersReducedMotion() || !container.offsetHeight) return change();
+  const limit = innerHeight + MOVE_MARGIN;
+  const before = new Map();
+  // 从上往下排的，过了窗口底边就不用再量；从下往上排的（底部提示）得逐个看。
+  const [first, last] = [container.firstElementChild, container.lastElementChild];
+  const upward = first !== last && first.getBoundingClientRect().top > last.getBoundingClientRect().top;
+  for (const item of container.children) {
+    const top = item.getBoundingClientRect().top;
+    if (top > limit) { if (upward) continue; break; }
+    before.set(keyOf(item), top);
+  }
+  const result = change();
+  if (!before.size) return result;
+  for (const item of container.children) itemMoves.get(item)?.cancel();
+  const moves = [];
+  for (const item of container.children) {
+    const box = item.getBoundingClientRect();
+    if (box.top > limit) { if (upward) continue; break; }
+    if (box.bottom < -MOVE_MARGIN) continue;
+    const from = before.get(keyOf(item));
+    const distance = from === undefined ? 0 : from - box.top;
+    if (from !== undefined && Math.abs(distance) < 1) continue;
+    moves.push([item, distance && Math.abs(distance) < innerHeight ? distance : 0]);
+  }
+  // 位置全部量完再开始动，免得一边量一边重排。
+  for (const [item, distance] of moves) {
+    itemMoves.set(item, distance
+      ? play(item, [{transform: `translateY(${distance}px)`}, {transform: 'none'}], {time: 'move'})
+      : play(item, [{opacity: 0}, {opacity: 1}]));
+  }
+  return result;
+}
+
+/* 拿走一样东西：它在原地淡出，旁边的同时补上来。 */
+function takeAway(item) {
+  const box = item.parentElement;
+  if (!box?.getBoundingClientRect || !item.isConnected || prefersReducedMotion()) { item.remove(); return; }
+  const bounds = box.getBoundingClientRect();
+  const rect = item.getBoundingClientRect();
+  item.inert = true;
+  rearrange(box, node => node, () => {
+    Object.assign(item.style, {position: 'absolute', margin: 0, width: `${rect.width}px`, height: `${rect.height}px`,
+      left: `${rect.left - bounds.left}px`, top: `${rect.top - bounds.top}px`});
+  });
+  itemMoves.get(item)?.cancel();
+  // 贴着窗口底边的一组，少了一条整组会往下缩：按眼前的位置校回来，它才是在原地淡出。
+  const now = item.getBoundingClientRect();
+  item.style.left = `${parseFloat(item.style.left) + rect.left - now.left}px`;
+  item.style.top = `${parseFloat(item.style.top) + rect.top - now.top}px`;
+  const leaving = play(item, [{opacity: 1, transform: 'none'}, {opacity: 0, transform: 'scale(0.97)'}],
+    {time: 'quick', ease: '--ease-exit', fill: 'forwards'});
+  if (!leaving) { item.remove(); return; }
+  leaving.onfinish = leaving.oncancel = () => item.remove();
+}
+
+/* 里面的内容变多变少、按钮换了字：外框从原来的大小过渡过去，旁边的东西跟着挪，不会跳一下。 */
+const sizeMoves = new WeakMap();
+function resize(element, side, change) {
+  const measure = side === 'width' ? 'offsetWidth' : 'offsetHeight';
+  const from = element?.[measure];
+  const result = change();
+  if (!from) return result;
+  sizeMoves.get(element)?.cancel();
+  const to = element[measure];
+  if (to && Math.abs(from - to) > 1) {
+    sizeMoves.set(element, play(element, [{[side]: `${from}px`, overflow: 'clip'}, {[side]: `${to}px`, overflow: 'clip'}],
+      {time: side === 'width' ? 'quick' : 'base'}));
+  }
+  return result;
+}
+
+/* 换了一批内容（换页签、换筛选、换对象）：新的一批轻轻浮上来。同一批内容重画时不动。 */
+const shownContent = new WeakMap();
+const contentMoves = new WeakMap();
+function swapContent(container, scope) {
+  const last = shownContent.get(container);
+  if (last === scope) return;
+  shownContent.set(container, scope);
+  if (last === undefined) return;
+  // 上一次还没播完就又换：从眼前的深浅和位置接着走，不退回去重来。没在播就不用量，量一次整页要重算样式。
+  const moving = contentMoves.get(container);
+  let from = {opacity: 0.4, transform: 'translateY(6px)'};
+  if (moving?.playState === 'running') {
+    const {opacity, transform} = getComputedStyle(container);
+    from = {opacity, transform};
+  }
+  moving?.cancel();
+  contentMoves.set(container, play(container, [from, {opacity: 1, transform: 'none'}]));
+}
+
+/* 数字变了：变大从下面顶上来，变小从上面落下来。 */
+function rollNumber(element, before) {
+  const read = text => Number(String(text).replace(/[^\d.-]/g, ''));
+  const [from, to] = [read(before), read(element.textContent)];
+  if (from === to || Number.isNaN(from + to)) return;
+  play(element, [{opacity: 0.2, transform: `translateY(${to > from ? 45 : -45}%)`}, {opacity: 1, transform: 'none'}], {time: 'quick'});
+}
+
+/* 用新内容更新原来的节点：样子没变的不碰，条的长短、数字和颜色才能从原来的值过渡过去。 */
+function updateNode(node, next) {
+  if (node.nodeType !== next.nodeType || node.nodeName !== next.nodeName) { node.replaceWith(next); return; }
+  if (node.nodeType !== 1) { if (node.nodeValue !== next.nodeValue) node.nodeValue = next.nodeValue; return; }
+  if (node.isEqualNode(next)) return;
+  for (const {name} of [...node.attributes]) if (!next.hasAttribute(name)) node.removeAttribute(name);
+  for (const {name, value} of next.attributes) if (node.getAttribute(name) !== value) node.setAttribute(name, value);
+  const rolls = node.classList.contains('n') && !node.children.length ? node.textContent : null;
+  const wanted = [...next.childNodes];
+  const current = [...node.childNodes];
+  wanted.forEach((child, index) => { if (current[index]) updateNode(current[index], child); else node.append(child); });
+  for (const extra of current.slice(wanted.length)) extra.remove();
+  if (rolls !== null) rollNumber(node, rolls);
+}
+
 /* 更新同一组按钮时保留节点，让按压、选中底色和焦点连续过渡。 */
 function renderButtons(container, markup, key) {
   const template = document.createElement('template');
@@ -46,22 +182,29 @@ function renderButtons(container, markup, key) {
   for (const [index, next] of [...template.content.children].entries()) {
     const value = next.getAttribute(key);
     const button = existing.get(value) || next;
-    if (button !== next) {
-      for (const attribute of [...button.attributes]) if (!next.hasAttribute(attribute.name)) button.removeAttribute(attribute.name);
-      for (const attribute of next.attributes) if (button.getAttribute(attribute.name) !== attribute.value) button.setAttribute(attribute.name, attribute.value);
-      if (button.innerHTML !== next.innerHTML) button.innerHTML = next.innerHTML;
-    }
+    if (button !== next) updateNode(button, next);
     existing.delete(value);
     if (container.children[index] !== button) container.insertBefore(button, container.children[index] || null);
   }
   for (const button of existing.values()) button.remove();
-  if (container.matches('#agent-rail, #project-rail, #skills-tabs, #cleanup-tabs, #plugin-agents, #plugin-tabs, .filter-group-list, .filter-tag-list')) glideSelection(container);
+  if (container.matches('.segmented, #agent-rail, #project-rail, #plugin-agents, .filter-group-list, .filter-tag-list')) glideSoon(container);
+}
+
+/* 一次重画里常有几组按钮一起变：全部画完再量位置，整页只排一次版。 */
+const glidesWaiting = new Set();
+function glideSoon(container) {
+  if (!glidesWaiting.size) queueMicrotask(() => {
+    const ready = [...glidesWaiting];
+    glidesWaiting.clear();
+    for (const item of ready) if (item.isConnected) glideSelection(item);
+  });
+  glidesWaiting.add(container);
 }
 
 const selectionMotions = new WeakMap();
 
 /* 同一块选中底色在按钮之间移动。连点时从屏幕上正在经过的位置接着走。 */
-function glideSelection(container) {
+function glideSelection(container, from = null) {
   let motion = selectionMotions.get(container);
   if (!motion) {
     const plate = document.createElement('span');
@@ -69,7 +212,8 @@ function glideSelection(container) {
     plate.setAttribute('aria-hidden', 'true');
     container.append(plate);
     container.classList.add('selection-track');
-    motion = {plate, animation: null, target: null};
+    motion = {plate, animation: null, target: from};
+    if (from) Object.assign(plate.style, {width: `${from.w}px`, height: `${from.h}px`, transform: `translate(${from.x}px, ${from.y}px)`});
     selectionMotions.set(container, motion);
     const observer = new ResizeObserver(() => {
       if (!container.isConnected) { observer.disconnect(); return; }
@@ -96,13 +240,24 @@ function glideSelection(container) {
   const finish = `translate(${target.x}px, ${target.y}px)`;
   plate.style.transform = finish;
   motion.target = target;
-  if (before && !prefersReducedMotion()) {
+  if (before) {
     const x = before.left - bounds.left - container.clientLeft + container.scrollLeft;
     const y = before.top - bounds.top - container.clientTop + container.scrollTop;
-    motion.animation = plate.animate([
+    motion.animation = play(plate, [
       {transform: `translate(${x}px, ${y}px) scale(${before.width / target.w}, ${before.height / target.h})`},
       {transform: finish},
-    ], {duration: 360, easing: 'cubic-bezier(0.22, 1.1, 0.36, 1)'});
+    ], {time: 'move', ease: '--ease-spring'});
+  }
+}
+
+/* 整块重画的地方，按钮和底板都是新的：记住同一组上次停在哪，从那里接着滑。 */
+const segmentPlaces = new Map();
+function glideSegments(root) {
+  for (const box of root.querySelectorAll('.segmented')) {
+    const label = box.getAttribute('aria-label');
+    glideSelection(box, segmentPlaces.get(label));
+    const {target} = selectionMotions.get(box);
+    if (target) segmentPlaces.set(label, target);
   }
 }
 
@@ -128,7 +283,7 @@ async function api(path, body, extra) {
   let result = null;
   try { result = await response.json(); } catch { /* 没有内容时按下面的默认文案处理 */ }
   if (!response.ok) {
-    const error = new Error((result && result.error) || '操作没能完成，请稍后再试。');
+    const error = new Error((result && result.error) || '操作没有完成，请稍后重试。');
     error.error_id = result?.error_id || '';
     error.retry = Boolean(result && result.retry);
     error.recheck = Boolean(result && result.recheck);
@@ -147,14 +302,30 @@ async function withBusy(button, label, work) {
   const original = button.innerHTML;
   button.disabled = true;
   button.setAttribute('aria-busy', 'true');
-  if (label) button.textContent = label;
+  if (label) resize(button, 'width', () => { button.textContent = label; });
   try {
     return await work();
   } finally {
     button.removeAttribute('aria-busy');
     button.disabled = false;
-    button.innerHTML = original;
+    resize(button, 'width', () => { button.innerHTML = original; });
   }
+}
+
+/* 复制好了就在按钮上说一声，1.6 秒后换回原来的字；眼睛不用离开刚点的地方。 */
+const COPY_FAILED = '没能自动复制，请手动选中后复制。';
+const copiedTimers = new WeakMap();
+function showCopied(button, text = '已复制') {
+  if (!button) return;
+  const last = copiedTimers.get(button);
+  if (last) clearTimeout(last.timer);
+  const original = last ? last.original : button.innerHTML;
+  resize(button, 'width', () => { button.innerHTML = `${icon('check-circle')}<span role="status">${escape(text)}</span>`; });
+  const timer = setTimeout(() => {
+    copiedTimers.delete(button);
+    if (button.isConnected) resize(button, 'width', () => { button.innerHTML = original; });
+  }, 1600);
+  copiedTimers.set(button, {timer, original});
 }
 
 /* 确认框：全站唯一的确认方式，不用浏览器自带的弹窗。
@@ -178,7 +349,16 @@ function confirmGroupsHtml(groups) {
   }).join('');
 }
 
-function confirmDialog({title = '确认这次操作', lines = [], groups = [], note = '', okText = '确认', danger = false}) {
+let confirmQueue = Promise.resolve();
+
+/* 一次只问一件事：前一个还没回答时，后来的排着，不会一次点击回答两个问题。 */
+function confirmDialog(options) {
+  const answer = confirmQueue.then(() => askConfirm(options));
+  confirmQueue = answer.catch(() => {});
+  return answer;
+}
+
+function askConfirm({title = '确认这次操作', lines = [], groups = [], note = '', okText = '确认', danger = false}) {
   const dialog = $('confirm-dialog');
   const ok = $('confirm-ok');
   $('confirm-title').textContent = title;
@@ -208,7 +388,7 @@ $('confirm-body').addEventListener('click', event => {
 });
 
 /* 提示条：成功会自己消失，出错留着让用户看清。
-   带撤销或新开对话提醒的提示至少停 20 秒，撤销自己也会先弹确认框，用户取消时提示条留着。 */
+   带撤销或新开对话提醒的提示至少停 20 秒；撤销没做成时提示条留着，可以再点。 */
 function setToastReminder(item, reminder) {
   const text = String(reminder || '').trim();
   const body = item.querySelector('.toast-body');
@@ -437,7 +617,7 @@ function buildToastSkillChips(names) {
 function renderToastReport(item, report, {reminder, tone, undo, error_id, close}) {
   const svgIcon = name => typeof icon === 'function' ? icon(name) : '';
   item.className = 'toast toast-report'
-    + (tone === 'error' ? ' toast-error' : '')
+    + ({error: ' toast-error', warn: ' toast-warn'}[tone] || '')
     + (report.partial ? ' toast-partial' : '');
 
   const body = document.createElement('div');
@@ -530,22 +710,23 @@ function renderToastReport(item, report, {reminder, tone, undo, error_id, close}
   if (actions.children.length || actions.innerHTML) body.append(actions);
 }
 
-function toast({text, reminder = '', tone = 'ok', undo = null, sticky = false, error_id = '', reminderSource = null, report = null}) {
+function toast({text, reminder = '', tone = 'ok', undo = null, sticky = false, error_id = '', reminderSource = null, report = null, slot = ''}) {
   const item = document.createElement('div');
+  item._slot = slot;
   const close = document.createElement('button');
   close.type = 'button';
   close.className = 'toast-close';
   close.textContent = '关闭';
   close.setAttribute('aria-label', '关闭这条提示');
-  close.addEventListener('click', () => item.remove());
+  close.addEventListener('click', () => takeAway(item));
   if (report && typeof renderToastReport === 'function') {
     renderToastReport(item, report, {reminder, tone, undo, error_id, close});
     if (reminderSource) item._reminderSource = reminderSource;
-    $('toasts').prepend(item);
+    showToast(item);
     if (!sticky && tone !== 'error') autoDismiss(item, undo || reminder ? 20000 : 6000);
     return;
   }
-  item.className = 'toast' + (tone === 'error' ? ' toast-error' : '');
+  item.className = 'toast' + ({error: ' toast-error', warn: ' toast-warn'}[tone] || '');
   const message = document.createElement('p');
   message.textContent = text;
   item.append(message);
@@ -561,7 +742,7 @@ function toast({text, reminder = '', tone = 'ok', undo = null, sticky = false, e
       try {
         const done = await undo(button);
         if (done === false) { button.disabled = false; return; }
-        item.remove();
+        takeAway(item);
       } catch (error) {
         button.disabled = false;
         toast({error_id: error.error_id, text: error.message, tone: 'error', sticky: true});
@@ -571,15 +752,31 @@ function toast({text, reminder = '', tone = 'ok', undo = null, sticky = false, e
     item.append(button);
   }
   item.append(close);
-  $('toasts').prepend(item);
+  showToast(item);
   if (!sticky && tone !== 'error') autoDismiss(item, undo || reminder ? 20000 : 6000);
+}
+
+/* 新提示出现在最下面，旧的往上让；同时最多留三条，再多就收起最早那条已经做完的。 */
+const TOAST_MAX = 3;
+function showToast(item) {
+  const box = $('toasts');
+  // 连着拨几个开关：新的一条顶替上一条，不一条条往上摞着挡住名单。
+  const last = item._slot && [...box.children].find(node => node._slot === item._slot && !node.inert);
+  if (last) {
+    last.replaceWith(item);
+    play(item, [{opacity: 0.4}, {opacity: 1}], {time: 'quick'});
+    return;
+  }
+  rearrange(box, node => node, () => box.prepend(item));
+  const done = [...box.children].filter(node => !node.inert && !node.classList.contains('toast-error'));
+  for (const old of done.slice(TOAST_MAX)) takeAway(old);
 }
 
 /* 自动消失：带撤销的提示至少留 20 秒，鼠标移上去或键盘聚焦时暂停。 */
 function autoDismiss(item, delay) {
-  let timer = setTimeout(() => item.remove(), delay);
+  let timer = setTimeout(() => takeAway(item), delay);
   const pause = () => { clearTimeout(timer); timer = null; };
-  const resume = () => { if (!timer && item.isConnected) timer = setTimeout(() => item.remove(), delay); };
+  const resume = () => { if (!timer && item.isConnected) timer = setTimeout(() => takeAway(item), delay); };
   item.addEventListener('mouseenter', pause);
   item.addEventListener('mouseleave', resume);
   item.addEventListener('focusin', pause);
@@ -594,6 +791,8 @@ let tipOwner = null;
 let tipTimer = null;
 let tipPinned = false;
 const TIP_HOVER_MS = 250;
+const TIP_WARM_MS = 400;
+let tipClosedAt = -Infinity;
 if (!tip.showPopover) tip.hidden = true;   // 太老的浏览器没有 popover，就用 hidden 开关
 
 function placeTip(owner) {
@@ -615,7 +814,11 @@ function showTip(owner) {
   owner.setAttribute('aria-describedby', 'tip');
   if (tip.showPopover) tip.showPopover(); else tip.hidden = false;
   placeTip(owner);
+  tipWatch.observe(document.body, {childList: true, subtree: true});
 }
+
+// 列表重画后，原来那个图标已经不在页面上了，别让浮层留在原地。
+const tipWatch = new MutationObserver(() => { if (tipOwner && !tipOwner.isConnected) hideTip(); });
 
 function hideTip() {
   clearTimeout(tipTimer);
@@ -623,6 +826,8 @@ function hideTip() {
   if (!tipOwner) return;
   tipOwner.removeAttribute('aria-describedby');
   tipOwner = null;
+  tipClosedAt = performance.now();
+  tipWatch.disconnect();
   if (tip.hidePopover) {
     try { tip.hidePopover(); } catch { /* 本来就没显示 */ }
   } else {
@@ -636,7 +841,7 @@ document.addEventListener('mouseover', event => {
   const owner = hintOwner(event);
   if (!owner || owner === tipOwner) return;
   clearTimeout(tipTimer);
-  tipTimer = setTimeout(() => showTip(owner), TIP_HOVER_MS);
+  tipTimer = setTimeout(() => showTip(owner), tipOwner || performance.now() - tipClosedAt < TIP_WARM_MS ? 0 : TIP_HOVER_MS);
 });
 document.addEventListener('mouseout', event => {
   const owner = hintOwner(event);
@@ -666,8 +871,6 @@ document.addEventListener('focusin', event => {
 document.addEventListener('focusout', event => { if (event.target === tipOwner && !tipPinned) hideTip(); });
 document.addEventListener('keydown', event => { if (event.key === 'Escape') hideTip(); });
 document.addEventListener('scroll', hideTip, true);
-// 列表重画后，原来那个图标已经不在页面上了，别让浮层留在原地。
-setInterval(() => { if (tipOwner && !tipOwner.isConnected) hideTip(); }, 400);
 
 /* index.html 里写死的说明图标只有 data-hint，这里补上图标和读屏用的名字。 */
 for (const button of document.querySelectorAll('button.hint:empty')) {
@@ -675,8 +878,7 @@ for (const button of document.querySelectorAll('button.hint:empty')) {
   button.setAttribute('aria-label', '说明：' + button.dataset.hint);
 }
 
-/* 页头任务条：后台在做什么都显示在这里。
-   做完直接消失，不显示「完成」那一行（那一行会把下面的内容顶下去）。 */
+/* 进度条：正在做什么都显示在窗口下方，和做完后的提示同一个位置，翻到哪里都看得见，也不推动页面。 */
 const tasks = new Map();
 
 function setTask(id, task) {
@@ -693,7 +895,8 @@ function renderTasks() {
   const bar = $('task-bar');
   const entries = [...tasks.entries()];
   bar.hidden = !entries.length;
-  bar.innerHTML = entries.map(([id, task]) => {
+  if (!entries.length) return;   // 内容留到淡出以后，下次有任务时再换
+  renderButtons(bar, entries.map(([id, task]) => {
     const ratio = typeof task.ratio === 'number' ? task.ratio : null;
     const action = task.retry
       ? `<button class="btn btn-small" data-task-retry="${escape(id)}">重试</button>`
@@ -702,13 +905,13 @@ function renderTasks() {
     const track = ratio !== null
       ? `<span class="task-track"><span class="task-fill" data-ratio="${Math.max(0, Math.min(1, ratio))}"></span></span>`
       : task.tone === 'error' ? '' : '<span class="task-track task-track-busy"><span class="task-fill"></span></span>';
-    return `<div class="task task-${escape(task.tone || 'busy')}">
+    return `<div class="task task-${escape(task.tone || 'busy')}" data-task="${escape(id)}">
       <span class="task-text">${escape(task.text)}</span>
       ${track}
       ${action}
       ${task.tone === 'error' ? feedbackButton(task.error_id) : ''}
     </div>`;
-  }).join('');
+  }).join(''), 'data-task');
   for (const fill of bar.querySelectorAll('[data-ratio]')) {
     fill.style.setProperty('--ratio', fill.dataset.ratio);
   }
@@ -730,8 +933,7 @@ $('task-bar').addEventListener('click', event => {
    - 触发这次写入的按钮（底部操作栏或列表里的那个，不是确认框里的）换文案并禁用；
    - 全站会改动这次写入内容的控件一并禁用，中途重新渲染也保持禁用；
    - 页头任务条显示同一句话；
-   - 成功：先恢复控件，再弹绿色提示；失败：先恢复控件，再弹红色提示，
-     任务条转成错误样式（写入不给「重试」，让用户看清原因自己决定）。
+   - 做完先收起进度、恢复控件，再在同一个位置说结果；出错的提示留着，让用户看清原因自己决定。
    返回 work() 的结果；失败返回 null，不往外抛。 */
 const WRITE_LOCK_SELECTORS = [
   '#team-form input', '#team-save', '#store-publish', '#store-update-all', '#store-list [data-store-republish]', '#store-list [data-store-unlist]',
@@ -744,12 +946,12 @@ const WRITE_LOCK_SELECTORS = [
   '#updates-check', '#updates-all',
   '#program-check', '#program-download', '#program-apply', '#program-import', '#program-refresh', '#program-popup-action', '#program-popup-import', '#rail-notes button',
   '#config-export', '#config-agent', '#config-import', '#config-import-dialog input', '#config-import-dialog select', '#config-import-dialog button',
-  '#log-list button', '#log-refresh', '#log-export', '#detail-body button:not(.hint)', '#detail-body select',
+  '#log-list button', '#log-export', '#detail-body button:not(.hint)', '#detail-body select',
   '#new-absorb', '#new-toggle', '#install-dialog button:not(.hint)',
   '#absorb-dialog select', '#absorb-dialog button',
   '#agents-scan', '#agent-add-submit', '#agents-managed button:not(.hint)', '#agents-suggested button:not(.hint)', '#agents-ignored button:not(.hint)', '#agents-join-dialog input', '#agents-join-dialog button:not(.hint)',
   '#migration-preview', '#migration-apply', '#migration-back', '#migration-agents input',
-  '#migration-versions input', '#migration-backups', '#migration-restore', '#migration-backup-list button',
+  '#migration-versions input', '#migration-restore', '#migration-backup-list button',
   '#jobs-list button:not([data-job-action="compare"])', '#jobs-clear',
 ];
 
@@ -791,7 +993,7 @@ async function runWrite({button = null, busyText, taskText = busyText, success =
   if (button) {
     button.disabled = true;
     button.setAttribute('aria-busy', 'true');
-    button.textContent = busyText;
+    resize(button, 'width', () => { button.textContent = busyText; });
   }
   // 写入是用户按下的，任务条立刻出现；防闪烁只用在后台任务上。
   setTask('write', {text: taskText});
@@ -811,17 +1013,16 @@ async function runWrite({button = null, busyText, taskText = busyText, success =
   unlock();
   if (button) {
     button.removeAttribute('aria-busy');
-    button.innerHTML = original;
+    resize(button, 'width', () => { button.innerHTML = original; });
   }
   renderBusyAreas();
 
+  clearTask('write');
   if (failure) {
-    setTask('write', {error_id: failure.error_id, text: failure.message, tone: 'error'});
     onError?.(failure);
     toast({error_id: failure.error_id, text: failure.message, tone: 'error', sticky: true});
     return null;
   }
-  clearTask('write');
   const notice = success?.(result);
   if (notice) toast(notice);
   return result;
@@ -1159,6 +1360,19 @@ function jobItemHtml(job) {
   </li>`;
 }
 
+/* 拨一下开关这种一眨眼就做完的事，开关本身已经是回应：头 1 秒页头不跟着闪「进行中」，超过了才说。 */
+const QUIET_MS = 1000;
+const quietJobs = new Map();
+const jobQuiet = job => jobActive(job) && quietJobs.get(job.id) > Date.now();
+function keepJobQuiet(id) {
+  quietJobs.set(id, Date.now() + QUIET_MS);
+  setTimeout(() => {
+    quietJobs.delete(id);
+    // 到点还没做完：任务本身没有变化，轮询不会重画，得自己把进度说出来。
+    if ((state.jobs || []).some(job => job.id === id && jobActive(job))) { renderJobs(); renderJobState(); }
+  }, QUIET_MS);
+}
+
 /* 任务列表重画时保留滚动、焦点和正在操作的那个按钮。 */
 function renderJobs({force = false} = {}) {
   const items = state.jobs || [];
@@ -1167,8 +1381,10 @@ function renderJobs({force = false} = {}) {
     closeJobsPanel({focus: false});
     if (hadFocus) $('brand-home').focus();
   }
+  const shown = items.filter(job => !jobQuiet(job));
   const signature = JSON.stringify({
     items,
+    shown: shown.length,
     blocked: state.jobsBlocked,
     write: Boolean(state.table?.write_allowed),
     allowed: Boolean(state.writeAllowed),
@@ -1178,15 +1394,15 @@ function renderJobs({force = false} = {}) {
   if (!force && signature === jobsRenderSignature) return;
   jobsRenderSignature = signature;
 
-  const active = items.filter(jobActive).length;
+  const active = shown.filter(jobActive).length;
   const toggle = $('jobs-toggle');
-  toggle.hidden = !items.length;
+  toggle.hidden = !shown.length;
   $('jobs-toggle-text').textContent = active
     ? `后台任务：${active} 项进行中`
-    : `后台任务：${items.length} 项已结束`;
+    : `后台任务：${shown.length} 项已结束`;
   toggle.setAttribute('aria-label', active
     ? `后台任务：${active} 项进行中，打开任务列表`
-    : `后台任务：${items.length} 项已结束，打开任务列表`);
+    : `后台任务：${shown.length} 项已结束，打开任务列表`);
 
   const list = $('jobs-list');
   const focusInList = list.contains(document.activeElement);
@@ -1326,7 +1542,14 @@ function adoptJob(job, {replaces = null, duplicate = false} = {}) {
   state.jobsVersion = -1;   // 以这次返回的条目为准，下一次读取再校正
   renderJobs();
   renderJobState();
-  scheduleJobsPoll();
+  scheduleJobsPoll({fresh: true});
+}
+
+/* 马上就能做的，页头已经在显示进度，做完再说结果；要等前面的做完，才说一声还有几项。 */
+function announceQueued(result) {
+  const ahead = (state.jobs || []).filter(item => jobActive(item) && item.id !== result.job.id).length;
+  if (result.duplicate) toast({text: '这项已在队列中'});
+  else if (ahead) toast({text: `已加入队列，前面还有 ${number(ahead)} 项`});
 }
 
 /* 提交任务：只把被点的按钮置忙，页面其他控件照常可用。 */
@@ -1335,8 +1558,9 @@ async function submitJob(parameters, {button = null, busyText = '正在提交…
     try {
       const result = await api('/api/jobs', {kind: parameters.kind, confirmed: true, ...parameters});
       if (!result?.job) throw new Error('任务没有加入队列，请稍后再试。');
+      if (quiet) keepJobQuiet(result.job.id);
       adoptJob(result.job, {replaces, duplicate: result.duplicate});
-      if (!quiet) toast({text: result.duplicate ? '这项已在队列中' : '已加入队列'});
+      if (!quiet) announceQueued(result);
       readJobs();
       return result;
     } catch (error) {
@@ -1353,12 +1577,21 @@ async function submitJob(parameters, {button = null, busyText = '正在提交…
   });
 }
 
-function scheduleJobsPoll() {
+/* 刚提交的多半马上就做完：先勤问几次，还没好再每秒问一次。 */
+let jobsPollSoon = 0;
+function scheduleJobsPoll({fresh = false} = {}) {
+  if (fresh) {
+    jobsPollSoon = 8;
+    clearTimeout(jobsPollTimer);
+    jobsPollTimer = null;
+  }
   if (jobsPollTimer) return;
+  const soon = jobsPollSoon > 0;
+  if (soon) jobsPollSoon -= 1;
   jobsPollTimer = setTimeout(() => {
     jobsPollTimer = null;
     readJobs();
-  }, 1000);
+  }, soon ? 150 : 1000);
 }
 
 function stopJobsPolling() {
@@ -1431,8 +1664,6 @@ async function undoJob(job, button = null, reminderSource = null) {
   const done = await undoOperation(ids, {
     skills: current.skills || [],
     message: current.summary || pastTense(current.message || ''),
-    // 只动过一个开关的，点撤销就直接撤销，不再多问一句。
-    direct: current.kind === 'assignment' && (current.changes || []).length === 1,
     button,
     resolveIds: () => jobActiveOperations(resolveCurrent()).reverse(),
   });
@@ -1459,7 +1690,7 @@ async function retryJob(job, button = null) {
       const result = await api('/api/jobs/retry', body);
       if (!result?.job) throw new Error('任务没有重新加入队列，请稍后再试。');
       adoptJob(result.job, {replaces: job.id, duplicate: result.duplicate});
-      toast({text: result.duplicate ? '这项已在队列中' : '已加入队列'});
+      announceQueued(result);
       readJobs();
     } catch (error) {
       if (error.blocked) {
@@ -1512,7 +1743,7 @@ async function confirmRetryJob(job, button = null) {
       const result = await api('/api/jobs/retry', {id: job.id, seen: job.preview});
       if (!result?.job) throw new Error('任务没有重新加入队列，请稍后再试。');
       adoptJob(result.job, {replaces: job.id, duplicate: result.duplicate});
-      toast({text: result.duplicate ? '这项已在队列中' : '已加入队列'});
+      announceQueued(result);
       readJobs();
     } catch (error) {
       if (error.blocked) {
@@ -1581,7 +1812,7 @@ $('jobs-clear').addEventListener('click', event => clearEndedJobs(event.currentT
 /* 一个包刚加入队列时，记下这一批的条目；等整批结束只提示一次。 */
 const packBatches = new Map();
 
-const packBatchToast = (title, count) => `已从团队商店装上「${title}」里的 ${count} 个技能`;
+const packBatchToast = (title, count) => `已从团队商店安装「${title}」里的 ${count} 个技能`;
 
 function packBatchReady(batch, jobs) {
   return Boolean(batch) && !(jobs || []).some(job => batch.ids.has(job.id) && jobActive(job));
@@ -1655,6 +1886,7 @@ function finishJobs(finished) {
           : pastTense(job.message || '任务已完成'),
         reminder: jobReminderText(initialJob),
         reminderSource,
+        slot: job.kind === 'assignment' && job.changes?.length === 1 ? 'switch' : '',
         undo: initialJob.operations?.length && jobUndoAvailable(initialJob)
           ? button => undoJob(reminderSource.job || initialJob, button, reminderSource)
           : null,
@@ -1702,10 +1934,14 @@ function showActionBar({text, note = '', buttons = [], items = '', extra = ''}) 
   // 收起是延后 200ms 做的；这期间又出现新内容时，取消那次隐藏，别把刚打开的托盘藏掉。
   clearTimeout(actionBarHideTimer);
   actionBarHideTimer = null;
+  const bar = $('action-bar');
+  const height = bar.classList.contains('is-open') ? bar.offsetHeight : 0;
   $('action-summary').textContent = text;
   $('action-note').textContent = note;
   $('action-note').hidden = !note;
   const box = $('action-buttons');
+  const focused = [...box.children].indexOf(document.activeElement);
+  const scrolled = $('action-list').scrollTop;
   box.innerHTML = '';
   for (const item of buttons) {
     const button = document.createElement('button');
@@ -1721,8 +1957,14 @@ function showActionBar({text, note = '', buttons = [], items = '', extra = ''}) 
   $('action-extra').innerHTML = extra;
   $('action-extra').hidden = !extra;
   if (wasOpen && $('action-extra').querySelector('details')) $('action-extra').querySelector('details').open = true;
-  const bar = $('action-bar');
   bar.hidden = false;
+  bar.inert = false;
+  // 内容换了，看到哪儿、焦点在哪个按钮上都不变。
+  if (scrolled) $('action-list').scrollTop = scrolled;
+  if (focused >= 0) (box.children[focused] || box.lastElementChild)?.focus({preventScroll: true});
+  if (height && Math.abs(bar.offsetHeight - height) > 1) {
+    play(bar, [{height: `${height}px`, overflow: 'clip'}, {height: `${bar.offsetHeight}px`, overflow: 'clip'}]);
+  }
   document.body.classList.add('has-action-bar');
   requestAnimationFrame(() => bar.classList.add('is-open'));
 }
@@ -1731,13 +1973,13 @@ function hideActionBar() {
   const bar = $('action-bar');
   bar.classList.remove('is-open');
   document.body.classList.remove('has-action-bar');
-  $('action-buttons').innerHTML = '';
-  $('action-list').innerHTML = '';
-  $('action-extra').innerHTML = '';
+  bar.inert = true;   // 收起的路上不能再点到里面的按钮
   clearTimeout(actionBarHideTimer);
   actionBarHideTimer = setTimeout(() => {
     actionBarHideTimer = null;
-    if (!bar.classList.contains('is-open')) bar.hidden = true;
+    if (bar.classList.contains('is-open')) return;
+    bar.hidden = true;
+    for (const id of ['action-buttons', 'action-list', 'action-extra']) $(id).innerHTML = '';
   }, 200);
 }
 
@@ -1755,10 +1997,11 @@ async function heartbeat() {
   }
 }
 
-/* 撤销：先确认，再取最新状态，避免用过期版本号。
+/* 撤销：刚做完就点的直接撤销；从操作记录里撤销较早的一次（ask）先说清会动到哪些技能，因为撤销本身不能再撤销。
+   提交前总是先取最新状态，避免用过期版本号。
    button 是触发这次撤销的那个按钮（提示条上的或操作记录里的），由 runWrite 负责忙碌态。
-   返回 false 表示用户取消了。 */
-async function undoOperation(id, {skills = [], message = '', button = null, resolveIds = null, direct = false} = {}) {
+   返回 false 表示没有撤销。 */
+async function undoOperation(id, {skills = [], message = '', button = null, resolveIds = null, ask = false} = {}) {
   const ids = Array.isArray(id) ? id : [id];
   const resolveLatestIds = () => {
     const knownUndone = rememberUndoneOps();
@@ -1768,7 +2011,7 @@ async function undoOperation(id, {skills = [], message = '', button = null, reso
       opId => opId && !knownUndone.has(opId) && !logsById.get(opId)?.undone
     );
   };
-  const ok = direct || await confirmDialog({
+  const ok = !ask || await confirmDialog({
     title: '撤销这次操作',
     lines: [message ? `要撤销的是：${message}` : '会恢复相应的技能内容、分配入口和工具添加的停用设置。'],
     groups: skills.length ? [{label: `这次操作动过 ${skills.length} 个技能`, items: skills.map(name => ({name}))}] : [],
@@ -1979,6 +2222,13 @@ function rememberPlace() {
 
 function showPage(page, teamReady) {
   if (page !== state.page && typeof justToggled === 'object') justToggled.names.clear();
+  // 导航先动、先量：这时整页还没换，只需要重排导航这一小块。
+  for (const button of document.querySelectorAll('.nav-item')) {
+    if (button.dataset.page === page) button.setAttribute('aria-current', 'page');
+    else button.removeAttribute('aria-current');
+  }
+  glideSelection(document.querySelector('.nav'));
+  enterPage(state.page, page);
   state.page = page;
   if (page !== 'team') stopGithubDigestPolling();
   homeVisible = page === 'home';
@@ -1986,36 +2236,35 @@ function showPage(page, teamReady) {
   for (const section of document.querySelectorAll('.page-section')) {
     section.hidden = section.id !== 'page-' + page;
   }
-  for (const button of document.querySelectorAll('.nav-item')) {
-    if (button.dataset.page === page) button.setAttribute('aria-current', 'page');
-    else button.removeAttribute('aria-current');
-  }
-  glideSelection(document.querySelector('.nav'));
   if (page === 'cleanup') { renderCleanup(); loadCleanup(); }
   if (page === 'plugins') refreshPlugins();
   if (page === 'settings') renderSettings();
   if (page === 'tools') enterTools();
   if (page === 'home') {
-    // 先回到顶部再量下面两栏的位置，免得从别页滚下来时误以为它们已经在眼前。
-    window.scrollTo({top: 0, behavior: 'auto'});
-    renderHome({animate: homeIntroPlayed ? 'fade' : 'intro'});
-    homeSetScrollEnabled(true);
-    ensureHomeCleanup();
+    renderHome({animate: homeIntroPlayed ? 'none' : 'intro'});
     // 打开、刷新或回到首页都顺便问一次新版，后台会按时间间隔去重。
     autoCheckProgram();
   } else {
-    // 首页藏着时别让 ScrollTrigger 把下面两栏提前放出来，回来时还要滚到眼前才出现。
-    homeSetScrollEnabled(false);
     homeHideTip();
   }
   renderActionBar();
   window.scrollTo({top: 0, behavior: 'auto'});
   if (page === 'skills') {
     if (typeof skillsDirty !== 'undefined' && skillsDirty && typeof renderSkillTable === 'function') renderSkillTable();
-    fitFilterRail();
+    scheduleFilterRailFit();
   }
-  if (page === 'home') requestAnimationFrame(() => refreshHomeScroll());
   if (page === 'team') return enterTeam(teamReady);
+}
+
+/* 翻页：导航里往右的页面从右边进来，往左的从左边进来。
+   新页面里本来就有的横幅、名单跟着整页一起出现，不各自再动一次。 */
+function enterPage(from, to) {
+  const order = [...document.querySelectorAll('.nav-item')].map(button => button.dataset.page);
+  const main = document.querySelector('main');
+  $('page-' + to).style.setProperty('--enter-from', `${Math.sign(order.indexOf(to) - order.indexOf(from)) * 14}px`);
+  if (from === to) return;
+  main.classList.add('is-entering');
+  requestAnimationFrame(() => requestAnimationFrame(() => main.classList.remove('is-entering')));
 }
 
 /* 跳到某一页；设置页还可以点名去哪一块（data-goto="settings/agents"）。 */
@@ -2035,9 +2284,7 @@ const SETTINGS_BLOCKS = ['ai', 'agents', 'share', 'team', 'log', 'diagnostics', 
 const prefersReducedMotion = () => matchMedia('(prefers-reduced-motion: reduce)').matches;
 matchMedia('(prefers-reduced-motion: reduce)').addEventListener('change', event => {
   if (event.matches) {
-    for (const plate of document.querySelectorAll('.selection-plate')) plate.getAnimations().forEach(animation => animation.cancel());
-    skillListMotion?.cancel();
-    filterLayoutMotion?.cancel();
+    for (const animation of document.getAnimations()) if (!(animation instanceof CSSAnimation || animation instanceof CSSTransition)) animation.finish();
   }
 });
 
@@ -2046,6 +2293,7 @@ function highlightSettingsBlock(name) {
     if (button.dataset.block === name) button.setAttribute('aria-current', 'true');
     else button.removeAttribute('aria-current');
   }
+  glideSelection($('settings-nav'));
 }
 
 /* 当前看到的块：标题线（约 140px）以上、离它最近的那一块。
@@ -2151,6 +2399,7 @@ function pluginLoadMax(agents) {
 
 function pluginLoadHtml(agent, index, max, big = false) {
   const total = pluginAgentTokens(agent);
+  if (!total) return '';
   const pct = value => `${(value / max * 100).toFixed(2)}%`;
   const segs = (agent.plugins || [])
     .filter(plugin => (plugin.description_tokens || 0) > 0)
@@ -2160,8 +2409,8 @@ function pluginLoadHtml(agent, index, max, big = false) {
   const ticks = [];
   for (let at = 5000; at < max; at += 5000) ticks.push(`<i style="left:${pct(at)}"></i>`);
   return `<div class="load${big ? ' load-big' : ''}" style="--c:${pluginAgentColor(agent.id, index)}">
-    <div class="load-track" role="img" aria-label="插件预占约 ${tokenText(total)} Token">${segs}<span class="load-ticks">${ticks.join('')}</span></div>
-    <span class="load-text"${big ? '' : ` title="${escape(PLUGIN_TOKEN_HINT)}"`}>${big ? '单次对话插件预占约' : '占用'} <b>${tokenText(total)} Token</b>${big ? hint(PLUGIN_TOKEN_HINT) : ''}</span>
+    <div class="load-track" role="img" aria-label="插件占用约 ${tokenText(total)} Token">${segs}<span class="load-ticks">${ticks.join('')}</span></div>
+    <span class="load-text"${big ? '' : ` title="${escape(PLUGIN_TOKEN_HINT)}"`}>${big ? '单次对话插件占用约' : '占用约'} <b>${tokenText(total)} Token</b>${big ? hint(PLUGIN_TOKEN_HINT) : ''}</span>
   </div>`;
 }
 
@@ -2200,9 +2449,16 @@ function renderPlugins() {
   if (!pluginView.data) return;
   const agents = pluginView.data.agents || [];
   let agentIndex = agents.findIndex(item => item.id === pluginView.agent);
+  // 没挑过时，先看有重名要处理的，再看装了插件的，别一进来就是空的。
+  if (agentIndex < 0) agentIndex = agents.findIndex(item => item.duplicate_count);
+  if (agentIndex < 0) agentIndex = agents.findIndex(item => item.plugins.length);
   if (agentIndex < 0) agentIndex = 0;
   const agent = agents[agentIndex] || null;
   pluginView.agent = agent?.id || null;
+  // 一个插件都没有时，搜索、页签和计数都用不上。
+  const bare = !agent?.plugins.length;
+  document.querySelector('#page-plugins .toolbar').classList.toggle('is-bare', bare);
+  document.querySelector('.plugin-results .skills-results-head').hidden = bare;
   const focusedSummary = document.activeElement?.matches?.('#plugin-list details[data-plugin] > summary')
     ? document.activeElement.closest('[data-plugin]')?.dataset.plugin : '';
   const max = pluginLoadMax(agents);
@@ -2244,6 +2500,7 @@ function renderPlugins() {
     <button type="button" class="seg" data-plugin-tab="duplicates" aria-pressed="${pluginView.tab === 'duplicates'}">有重名<span class="n">${number(nDuplicates)}</span></button>`, 'data-plugin-tab');
   $('plugin-search').placeholder = `搜索 ${agent.name} 的插件或技能`;
 
+  swapContent($('plugin-list'), `${agent.id}|${pluginView.tab}`);
   const query = $('plugin-search').value.trim().toLowerCase();
   const entries = filterPlugins(agent, pluginView.tab, query);
   const tabTitle = pluginView.tab === 'with-skills' ? '含技能插件' : pluginView.tab === 'duplicates' ? '有重名插件' : '全部插件';
@@ -2324,7 +2581,7 @@ async function refreshPlugins() {
     $('plugin-tabs').replaceChildren();
     $('plugin-toggle-all').hidden = true;
     $('plugin-clear-filters').hidden = true;
-    $('plugin-list').innerHTML = '<div class="empty">插件没能读出来。请重新打开插件页再试。</div>';
+    $('plugin-list').innerHTML = '<div class="empty">没能读取插件。</div>';
     toast({error_id: error.error_id, text: error.message, tone: 'error'});
   }
 }
@@ -2548,7 +2805,7 @@ function loadHtml(agentId, load, max, big = false) {
   const deltaText = delta ? ` → <span class="delta">${tokenText(load.after)}（${delta > 0 ? '+' : '−'}${tokenText(Math.abs(delta))}）</span>` : '';
   return `<div class="load${big ? ' load-big' : ''}" style="--c:${agentColor(agentId)}">
     <div class="load-track" role="img" aria-label="当前占用约 ${tokenText(load.now)} Token${delta ? `，应用后 ${tokenText(load.after)} Token` : ''}">${segs}${minus}${plus}<span class="load-ticks">${ticks.join('')}</span></div>
-    <span class="load-text"${big ? '' : ` title="${escape(TOKEN_HINT)}"`}>${big ? '单次对话预占约' : '占用'} <b>${tokenText(load.now)} Token</b>${deltaText}${big ? hint(TOKEN_HINT) : ''}</span>
+    <span class="load-text"${big ? '' : ` title="${escape(TOKEN_HINT)}"`}>${big ? '单次对话占用约' : '占用约'} <b>${tokenText(load.now)} Token</b>${deltaText}${big ? hint(TOKEN_HINT) : ''}</span>
   </div>`;
 }
 
@@ -2704,6 +2961,11 @@ function withdrawGlobalControlHtml(skill, projectId, checked, disabled = false) 
   return `<label class="project-withdraw-opt"><input type="checkbox" data-withdraw-global="${escape(skill.name)}" data-withdraw-project="${escape(projectId)}"${checked ? ' checked' : ''}${disabled ? ' disabled' : ''}><span>同时从全局（${escape(names)}）撤下，为其他对话省下约 ${savedTok} Token</span></label>`;
 }
 
+/* 单独拨一下开关，马上就会自己写进去：开关变了就是回应，整行不再闪一下「待应用」。
+   要等人按「应用」的改动才标出来。 */
+const jobCalm = job => Boolean(job) && jobQuiet(job);
+const rowWaits = pending => pending && !quickApplying();
+
 function projectSkillRowHtml(skill, project) {
   const job = projectJobAt(skill.name, project.id);
   const jobChange = job ? projectJobChange(job, skill.name, project.id) : null;
@@ -2719,7 +2981,7 @@ function projectSkillRowHtml(skill, project) {
   const jobNote = job ? (job.status === 'running' ? '处理中：正在写入' : '排队中：已提交，等待处理') : '';
   const pendingText = !on ? '待应用：即将从此项目撤下（保留本地文件）' : '待应用：即将启用到此项目';
   const progress = job ? `<span class="row-note is-job">${escape(jobNote)}</span>`
-    : pending && !error ? `<span class="row-note is-pending">${escape(pendingText)}</span>` : '';
+    : rowWaits(pending) && !error ? `<span class="row-note is-pending">${escape(pendingText)}</span>` : '';
   const status = progress ? ''
     : error ? `<span class="row-note is-error">${escape(error)}</span>` : '';
   const withdrawOpt = pending && on && !error && !job
@@ -2732,18 +2994,18 @@ function projectSkillRowHtml(skill, project) {
   ].join('');
   const tags = (skill.tags || []).map(tag => tagPickHtml(tag)).join('');
   const sum = skill.summary || skill.description;
-  return `<div class="skill-row${pending ? ' is-pending' : ''}${job ? ' is-job' : ''}" data-row="${escape(skill.name)}">
+  return `<div class="skill-row${rowWaits(pending) ? ' is-pending' : ''}${job ? ' is-job' : ''}" data-row="${escape(skill.name)}">
     <span class="skill-select">${selectable ? `<label class="check-hit"><input type="checkbox" data-skill-select="${escape(skill.name)}"
       aria-label="${escape('选择「' + titleOf(skill.name) + '」')}"></label>` : ''}</span>
     <div class="skill-cell">
       <button class="skill-name" data-open="${escape(skill.name)}"><span class="t">${escape(skill.title || skill.name)}</span>${skill.title ? `<span class="skill-id">${escape(skill.name)}</span>` : ''}${flags}</button>
-      <span class="skill-sub">${progress || `<span class="skill-sum" title="${escape(sum)}">${escape(sum)}</span>`}${tags ? `<span class="row-tags">${tags}</span>` : ''}</span>
+      <span class="skill-sub${job ? ' is-job' : ''}">${job || !progress ? `<span class="skill-sum" title="${escape(sum)}">${escape(sum)}</span>` : ''}${progress}${tags ? `<span class="row-tags">${tags}</span>` : ''}</span>
       ${status}
       ${withdrawOpt}
     </div>
-    <span class="meta num" data-hint="${escape(TOKEN_HINT)}">${tokenText(skill.description_tokens)} Token</span>
+    <span class="meta num" data-hint="${escape(TOKEN_HINT)}">约 ${tokenText(skill.description_tokens)} Token</span>
     <span class="row-end">
-      ${projectSwitchHtml(skill, project, on, pending, locked || Boolean(job), job)}
+      ${projectSwitchHtml(skill, project, on, rowWaits(pending), locked || Boolean(job), job)}
     </span>
   </div>`;
 }
@@ -2762,7 +3024,7 @@ function skillRowHtml(skill, agent) {
   const jobNote = job ? (job.status === 'running' ? '处理中：正在写入' : '排队中：已提交，等待处理') : '';
   // 处理进度占用一句话的位置，行高不变，接着点下一个开关不会点空。
   const progress = job ? `<span class="row-note is-job">${escape(jobNote)}</span>`
-    : pending && !error ? `<span class="row-note is-pending">${escape(pendingNote(skill.name, agent.id))}</span>` : '';
+    : rowWaits(pending) && !error ? `<span class="row-note is-pending">${escape(pendingNote(skill.name, agent.id))}</span>` : '';
   const status = progress ? ''
     : error ? `<span class="row-note is-error">${escape(error)}</span>`
     : note ? `<span class="row-note">${escape(note)}</span>` : '';
@@ -2779,20 +3041,20 @@ function skillRowHtml(skill, agent) {
     ? `<span class="update-job-note">${updateJob.status === 'running' ? '处理中' : '排队中'}</span>`
     : updateRow(skill.name) ? `<button class="update-up" data-update-up="${escape(skill.name)}" title="有可用更新"
         aria-label="${escape('更新「' + titleOf(skill.name) + '」')}" ${writeBusy || jobsBlocked() ? 'disabled' : ''}><svg class="btn-icon" aria-hidden="true" focusable="false"><use href="#sp-update-up"/></svg></button>` : '';
-  return `<div class="skill-row${pending ? ' is-pending' : ''}${job ? ' is-job' : ''}" data-row="${escape(skill.name)}">
+  return `<div class="skill-row${rowWaits(pending) ? ' is-pending' : ''}${job ? ' is-job' : ''}" data-row="${escape(skill.name)}">
     <span class="skill-select">${selectable ? `<label class="check-hit"><input type="checkbox" data-skill-select="${escape(skill.name)}"
       aria-label="${escape('选择「' + titleOf(skill.name) + '」')}"></label>` : ''}</span>
     <div class="skill-cell">
       <button class="skill-name" data-open="${escape(skill.name)}"><span class="t">${escape(skill.title || skill.name)}</span>${skill.title ? `<span class="skill-id">${escape(skill.name)}</span>` : ''}${flags}</button>
-      <span class="skill-sub">${progress || `<span class="skill-sum" title="${escape(sum)}">${escape(sum)}</span>`}${tags ? `<span class="row-tags">${tags}</span>` : ''}</span>
+      <span class="skill-sub${job ? ' is-job' : ''}">${job || !progress ? `<span class="skill-sum" title="${escape(sum)}">${escape(sum)}</span>` : ''}${progress}${tags ? `<span class="row-tags">${tags}</span>` : ''}</span>
       ${status}
       ${skill.plugin_notes?.[agent.id] ? `<span class="row-note">${escape(skill.plugin_notes[agent.id])}</span>` : ''}
       ${skillProjectsNote(skill)}
     </div>
-    <span class="meta num" data-hint="${escape(TOKEN_HINT)}">${tokenText(skill.description_tokens)} Token</span>
+    <span class="meta num" data-hint="${escape(TOKEN_HINT)}">约 ${tokenText(skill.description_tokens)} Token</span>
     <span class="row-end">
       ${updateEnd}
-      ${switchHtml(skill, agent, on, pending, locked || Boolean(job), job)}
+      ${switchHtml(skill, agent, on, rowWaits(pending), locked || Boolean(job), job)}
     </span>
   </div>`;
 }
@@ -2837,6 +3099,8 @@ function renderUsedTags() {
   const list = $('used-tags');
   if (!list) return;
   list.innerHTML = usedTags().map(tag => `<option value="${escape(tag)}"></option>`).join('');
+  const picks = $('tag-dialog-used');
+  if (picks) picks.innerHTML = usedTags().slice(0, 12).map(tag => `<button type="button" class="tag-pick" data-tag-fill="${escape(tag)}">${escape(tag)}</button>`).join('');
 }
 
 /* 后台保存时会沿用已有标签的写法，提示里的标签名也跟着它走。 */
@@ -2970,6 +3234,7 @@ function renderTagDialogControls() {
   const checked = tagDialogChecked();
   const tag = cleanTagInput($('tag-dialog-input').value);
   const key = tagKey(tag);
+  for (const pick of $('tag-dialog-used')?.children || []) pick.setAttribute('aria-pressed', String(tagKey(pick.dataset.tagFill) === key));
   const hasTag = Boolean(tag) && checked.some(name => (skillByName(name)?.tags || []).some(item => tagKey(item) === key));
   $('tag-dialog-count').textContent = `已选 ${checked.length} 个`;
   $('tag-dialog-add').disabled = tagDialogBusy || !tag || !checked.length;
@@ -3035,6 +3300,13 @@ $('tags-batch').addEventListener('click', openTagDialog);
 $('tag-dialog-add').addEventListener('click', () => applyBatchTag('add'));
 $('tag-dialog-remove').addEventListener('click', () => applyBatchTag('remove'));
 $('tag-dialog-close').addEventListener('click', () => { if (!tagDialogBusy) $('tag-dialog').close(); });
+$('tag-dialog-used').addEventListener('click', event => {
+  const pick = event.target.closest('[data-tag-fill]');
+  if (!pick || tagDialogBusy) return;
+  $('tag-dialog-input').value = pick.getAttribute('aria-pressed') === 'true' ? '' : pick.dataset.tagFill;
+  $('tag-dialog-input').dispatchEvent(new Event('input'));
+});
+
 $('tag-dialog-input').addEventListener('input', () => {
   $('tag-dialog-error').hidden = true;
   renderTagDialogControls();
@@ -3110,10 +3382,9 @@ function renderFilterLayout() {
   $('skills-filter-rail').setAttribute('aria-hidden', String(collapsed));
   $('filters-show').hidden = !available || !state.filtersCollapsed;
   browser.classList.toggle('without-filters', collapsed);
-  if (before && !prefersReducedMotion()) {
+  if (before) {
     const distance = before.left - results.getBoundingClientRect().left;
-    filterLayoutMotion = results.animate([{transform: `translateX(${distance}px)`}, {transform: 'none'}],
-      {duration: 300, easing: 'cubic-bezier(0.2, 0.65, 0.3, 1)'});
+    filterLayoutMotion = play(results, [{transform: `translateX(${distance}px)`}, {transform: 'none'}], {time: 'move'});
   }
 }
 
@@ -3168,26 +3439,17 @@ function renderSkillFilters(options) {
   }
 }
 
-let skillScope = '', skillListMotion = null;
+const skillListScope = owner => JSON.stringify([owner.id, state.tab, state.chip, state.tag]);
+let skillScope = '';
 
-function animateSkillResults(agent) {
-  const scope = JSON.stringify([agent.id, state.tab, state.chip, state.tag, $('skills-search').value]);
-  if (skillScope === scope) return;
-  const list = $('skills-list');
-  const opacity = getComputedStyle(list).opacity;
-  const transform = getComputedStyle(list).transform;
-  skillListMotion?.cancel();
-  if (skillScope && skillScope !== scope && !matchMedia('(prefers-reduced-motion: reduce)').matches) {
-    skillListMotion = list.animate([
-      {opacity: Math.min(Number(opacity), 0.88), transform: transform === 'none' ? 'translateY(5px)' : transform},
-      {opacity: 1, transform: 'none'},
-    ], {duration: 240, easing: 'cubic-bezier(0.2, 0.65, 0.3, 1)'});
-  }
-  skillScope = scope;
+/* 换 Agent、页签或筛选时整批换；边打字边搜的结果直接出来，不跟着每个字动。 */
+function animateSkillResults(owner) {
+  skillScope = skillListScope(owner) + $('skills-search').value;
+  swapContent($('skills-list'), skillListScope(owner));
 }
 
 /* 同一批技能只更新变动的格子，保留开关节点，滑块才能走完过渡。 */
-function renderSkillList(markup, rowEntries = null) {
+function renderSkillList(markup, rowEntries = null, sameScope = false) {
   const list = $('skills-list');
   const current = [...list.children];
   if (rowEntries && rowEntries.length === current.length
@@ -3223,7 +3485,18 @@ function renderSkillList(markup, rowEntries = null) {
         next[index]._rowMarkup = rowEntries[index].html;
       }
     }
-    list.replaceChildren(template.content);
+    // 还是同一批技能时，留下来的行用原来的节点补位；换了一批就整块换，由 animateSkillResults 过渡。
+    const kept = new Map(current.map(node => [key(node), node]));
+    const content = next.map(node => {
+      const row = kept.get(key(node));
+      if (!row || row.className !== node.className) return node;
+      if (row.innerHTML !== node.innerHTML) row.replaceChildren(...node.childNodes);
+      row._rowKey = node._rowKey;
+      row._rowMarkup = node._rowMarkup;
+      return row;
+    });
+    const change = () => list.replaceChildren(...content);
+    if (sameScope) rearrange(list, key, change); else change();
     return;
   }
   current.forEach((row, index) => {
@@ -3322,19 +3595,21 @@ function renderSkillSelection(agent, project = null) {
   all.indeterminate = shownPicked > 0 && shownPicked < boxes.length;
   all.disabled = locked || !boxes.length;
   const parts = [hidden ? `${hidden} 个不在当前列表` : '', waiting ? `${waiting} 个待应用或处理中` : ''].filter(Boolean);
-  $('skills-selected-count').textContent = (!count ? '未选择'
+  $('skills-selected-count').textContent = (!count ? ''
     : `已选 ${count} 个${parts.length ? `，其中 ${parts.join('、')}` : ''}`)
     + (locked && count ? '；正在处理其他改动，完成后可继续' : '');
   $('skills-selection-clear').hidden = !count;
   $('skills-selection-clear').disabled = locked;
   if (state.table) renderTagsBatchButton();
+  // 没选技能时还用不上批量按钮，选了再出现。
+  $('skills-assign-to').hidden = !count;
   $('skills-assign-to').disabled = locked || !count;
   // 撤下只作用于当前 Agent 或当前项目，按钮写清改谁、改几个。
   const stage = $('skills-stage-selected');
   const removable = project
     ? (state.tab === 'on' && !project.missing && !project.blocked ? batchProjectRemovals(project.id).length : 0)
     : (agent && state.tab === 'on' ? batchRemovals(agent.id).length : 0);
-  stage.hidden = !target || state.tab !== 'on';
+  stage.hidden = !target || state.tab !== 'on' || !count;
   stage.textContent = target ? `从 ${target.name} 撤下${removable ? ` ${removable} 个` : ''}` : '';
   stage.disabled = locked || !removable;
   const like = $('skills-select-like');
@@ -3403,7 +3678,7 @@ function updateAssignToOk(names) {
   const total = agentTotal + projectTotal;
   const count = picked.agents.length + picked.projects.length;
   const ok = $('assign-to-ok');
-  ok.disabled = !count;
+  ok.disabled = !count || Boolean(writeBusy);
   const targetLabel = picked.agents.length && picked.projects.length ? `${count} 个目标`
     : picked.projects.length ? `${picked.projects.length} 个项目`
     : `${picked.agents.length} 个 Agent`;
@@ -3598,7 +3873,7 @@ function renderSkillTable() {
     const nOff = manageable.length - nOn;
     if (state.tab === 'external') state.tab = 'on';
     renderButtons($('skills-tabs'), `<button class="seg" data-tab="on" aria-pressed="${state.tab === 'on'}">已启用<span class="n">${nOn}</span></button>
-      <button class="seg" data-tab="off" aria-pressed="${state.tab === 'off'}">可添加<span class="n">${nOff}</span></button>`, 'data-tab');
+      <button class="seg" data-tab="off" aria-pressed="${state.tab === 'off'}">未启用<span class="n">${nOff}</span></button>`, 'data-tab');
     $('skills-search').placeholder = `搜索 ${project.name} 的技能`;
 
     const query = $('skills-search').value.trim().toLowerCase();
@@ -3622,7 +3897,7 @@ function renderSkillTable() {
 
     const empty = query ? emptyInner('search', '未找到匹配技能')
       : state.chip || state.tag ? emptyInner('skills', '该分类下暂无技能', '<button class="link-btn" data-empty="all">查看全部</button>')
-      : state.tab === 'on' ? emptyInner('skills', `${project.name} 暂未启用专属技能`, '<button class="link-btn" data-empty="off">前往「可添加」</button>')
+      : state.tab === 'on' ? emptyInner('skills', `${project.name} 暂未启用专属技能`, '<button class="link-btn" data-empty="off">前往「未启用」</button>')
       : emptyInner('check-circle', '全部技能已在此项目启用');
     $('skills-list').classList.toggle('is-readonly', !state.table.write_allowed || Boolean(project.missing || project.blocked));
     const rowEntries = [];
@@ -3638,13 +3913,14 @@ function renderSkillTable() {
     renderSkillList(
       rowEntries.length ? rowEntries.map(entry => entry.html).join('') : `<div class="empty">${empty}</div>`,
       rowEntries.length ? rowEntries : null,
+      skillScope === skillListScope(project) + $('skills-search').value,
     );
     renderSkillSelection(null, project);
     listedSkillNames = rows.map(skill => skill.name);
     renderTagsBatchButton();
     animateSkillResults(project);
     $('labels-hint').hidden = Boolean(state.table.groups?.length) || state.table.llm_configured;
-    fitFilterRail();
+    scheduleFilterRailFit();
     return;
   }
   const nOn = skills.filter(skill => assignedNow(skill.name, agent.id)).length;
@@ -3652,7 +3928,7 @@ function renderSkillTable() {
   const nExternal = skills.filter(skill => skill.read_only).length;
   if (!nExternal && state.tab === 'external') state.tab = 'on';
   renderButtons($('skills-tabs'), `<button class="seg" data-tab="on" aria-pressed="${state.tab === 'on'}">已启用<span class="n">${nOn}</span></button>
-    <button class="seg" data-tab="off" aria-pressed="${state.tab === 'off'}">可添加<span class="n">${nOff}</span></button>
+    <button class="seg" data-tab="off" aria-pressed="${state.tab === 'off'}">未启用<span class="n">${nOff}</span></button>
     ${nExternal ? `<button class="seg" data-tab="external" aria-pressed="${state.tab === 'external'}">外部维护<span class="n">${nExternal}</span></button>` : ''}`, 'data-tab');
   $('skills-search').placeholder = `搜索 ${agent.name} 的技能`;
 
@@ -3680,7 +3956,7 @@ function renderSkillTable() {
   // 空的时候只说一句话，需要下一步的给一个按钮，不写操作说明
   const empty = query ? emptyInner('search', '未找到匹配技能')
     : state.chip || state.tag ? emptyInner('skills', '该分类下暂无技能', '<button class="link-btn" data-empty="all">查看全部</button>')
-    : state.tab === 'on' ? emptyInner('skills', `${agent.name} 暂未启用技能`, '<button class="link-btn" data-empty="off">前往「可添加」</button>')
+    : state.tab === 'on' ? emptyInner('skills', `${agent.name} 暂未启用技能`, '<button class="link-btn" data-empty="off">前往「未启用」</button>')
     : emptyInner('check-circle', '全部技能已在此启用');
   $('skills-list').classList.toggle('is-readonly', !state.table.write_allowed);
   const rowEntries = [];
@@ -3696,13 +3972,14 @@ function renderSkillTable() {
   renderSkillList(
     rowEntries.length ? rowEntries.map(entry => entry.html).join('') : `<div class="empty">${empty}</div>`,
     rowEntries.length ? rowEntries : null,
+    skillScope === skillListScope(agent) + $('skills-search').value,
   );
   renderSkillSelection(agent);
   listedSkillNames = rows.filter(skill => !skill.read_only).map(skill => skill.name);
   renderTagsBatchButton();
   animateSkillResults(agent);
   $('labels-hint').hidden = Boolean(state.table.groups?.length) || state.table.llm_configured;
-  fitFilterRail();
+  scheduleFilterRailFit();
 }
 
 function pendingChanges() {
@@ -3823,8 +4100,8 @@ function renderSkillsActionBar() {
   const note = problem ? problem
     : checking ? '正在核对…'
     : blocked.size ? (rest
-      ? `有 ${blocked.size} 处走不通，原因已在下方标出；放弃这几处后会重新核对其余 ${rest} 处。`
-      : `有 ${blocked.size} 处走不通，原因已在下方标出；放弃这几处即可。`)
+      ? `有 ${blocked.size} 处无法应用，原因已在下方标出；去掉这几处后会重新核对其余 ${rest} 处。`
+      : `有 ${blocked.size} 处无法应用，原因已在下方标出；去掉这几处即可。`)
     : changeSummary(changes) + (removing ? '（撤下的技能保留在本地，随时可恢复）' : '');
   showActionBar({
     text: `有 ${changes.length} 处待应用的改动`,
@@ -3834,7 +4111,7 @@ function renderSkillsActionBar() {
     buttons: [
       {label: '全部放弃', kind: 'btn btn-quiet', disabled: assignmentSubmitting, action: () => discardPending()},
       ...(problem && !checking ? [{label: '重新核对', kind: 'btn', disabled: assignmentSubmitting, action: () => retryAssignmentPreview()}] : []),
-      ...(blocked.size && !checking ? [{label: `放弃走不通的 ${blocked.size} 处`, kind: 'btn',
+      ...(blocked.size && !checking ? [{label: `去掉这 ${blocked.size} 处`, kind: 'btn',
         disabled: assignmentSubmitting || Boolean(writeBusy), action: () => discardConflicts()}] : []),
       {label: checking ? '正在核对…' : `应用更改 (${changes.length})`, kind: 'btn btn-primary',
         disabled: checking || Boolean(problem) || blocked.size > 0 || assignmentSubmitting || Boolean(writeBusy) || jobsBlocked() || !state.table.write_allowed,
@@ -4291,20 +4568,22 @@ async function applyAssignment(button) {
 
     const allChanges = pendingChanges();
     const serverChanges = plan.changes || [];
-    const removed = allChanges.filter(c => !c.enabled);
     const extra = serverChanges.filter(c => !seenEffects.has(effectKey(c)));
     const newWarnings = (plan.dependency_warnings || []).filter(w => !seenWarnings.has(w));
     const newPaths = (plan.path_warnings || []).filter(w => !seenPaths.has(JSON.stringify(w)));
     const newImpact = extra.length || newWarnings.length || newPaths.length;
     const releases = plan.release_warnings || [];
-    const withdrawingGlobal = [...state.assignmentIntents.values()].some(c => c.withdraw_global);
-    if (allChanges.length && (removed.length || newImpact || releases.length || withdrawingGlobal)) {
+    // 要启用和撤下的，待应用栏里已经逐项列过，应用后也能撤销；只有栏里没说过的影响才停下来问。
+    if (allChanges.length && (newImpact || releases.length)) {
       const ok = await confirmDialog({
-        title: releases.length ? '解除停用并启用' : newImpact ? '最新状态里有新的影响' : withdrawingGlobal ? '启用到项目并从全局撤下' : '撤下这些技能',
-        lines: [changeSummary(allChanges) + (removed.length || withdrawingGlobal ? '（撤下的技能保留在本地，随时可恢复）。' : ''), ...(plan.dependency_warnings || []), ...releases.map(w => w.message), ...(newPaths.length ? ['新发现有文件引用会受影响，位置提示已保留在改动托盘里。'] : [])],
-        groups: [...assignmentGroups(removed), ...(extra.filter(c => c.enabled).length ? [{label: '需要一并启用的依赖', items: extra.filter(c => c.enabled).map(c => ({name: c.skill, note: nameOf(c.agent)}))}] : [])],
+        title: releases.length ? '解除停用并启用' : '最新状态里有新的影响',
+        lines: [changeSummary(allChanges), ...(plan.dependency_warnings || []), ...releases.map(w => w.message), ...(newPaths.length ? ['新发现有文件引用会受影响，位置提示已保留在改动托盘里。'] : [])],
+        groups: extra.length ? [
+          ...assignmentGroups(extra.filter(c => !c.enabled)),
+          ...(extra.some(c => c.enabled) ? [{label: '需要一并启用的依赖', items: extra.filter(c => c.enabled).map(c => ({name: c.skill, note: nameOf(c.agent)}))}] : []),
+        ] : [],
         note: '你的选择已保留；取消也不用重选。处理完成后仍可撤销。',
-        okText: releases.length ? '确认解除并启用' : newImpact ? '继续应用' : withdrawingGlobal ? '确认并应用' : '撤下',
+        okText: releases.length ? '确认解除并启用' : '继续应用',
       });
       if (!stillCurrent()) return;
       if (!ok) {
@@ -4360,7 +4639,9 @@ $('skills-list').addEventListener('click', event => {
     renderSkillTable();
     return;
   }
-  const open = event.target.closest('[data-open]');
+  // 名字和下面的说明都能点开详情；正在选文字时不打断。
+  const open = event.target.closest('[data-open]')
+    || (event.target.closest('.skill-cell') && !String(getSelection()) ? event.target.closest('.skill-row')?.querySelector('[data-open]') : null);
   if (open) openDetail(open.dataset.open);
 });
 
@@ -4516,11 +4797,13 @@ function renderNewSkills() {
   $('new-banner').hidden = !list.length;
   if (!list.length) return;
   const summary = [];
-  if (added.length) summary.push(`发现 ${new Set(added.map(s => s.name)).size} 个未纳入管理的新技能`);
+  if (added.length) summary.push(`发现 ${new Set(added.map(s => s.name)).size} 个还没统一管理的新技能`);
   if (changed.length) summary.push(`${new Set(changed.map(s => s.name)).size} 个已有技能出现外部副本`);
-  $('new-text').innerHTML = summary.join('；') + hint('同一技能的多份副本只算一个技能。已有技能的副本会先核对内容，内容不同不会直接覆盖。');
-  $('new-absorb').disabled = Boolean(writeBusy) || !state.table?.write_allowed;
-  if (!writeBusy) $('new-absorb').textContent = changed.length ? '统一管理' : '一键收编';
+  $('new-text').innerHTML = absorbing ? '正在查这些技能的来源，查完就统一管理。可以先忙别的。' : summary.join('；') + hint('统一管理后，这些技能也能分配给其他 Agent、检查更新，各 Agent 现在能用的不变。同一技能有几份不同内容时，会先让你选保留哪份。');
+  $('new-absorb').disabled = absorbing || Boolean(writeBusy) || !state.table?.write_allowed;
+  if (absorbing) $('new-absorb').setAttribute('aria-busy', 'true');
+  else if (!writeBusy) $('new-absorb').removeAttribute('aria-busy');
+  if (!writeBusy) $('new-absorb').textContent = absorbing ? '正在查来源…' : '统一管理';
   $('new-list').innerHTML = list.map(s => `<p>${escape(s.name)} <span class="muted">${s.registered ? (s.same_content ? '已有技能 · 内容相同' : '已有技能 · 内容有变化') : '新技能'}</span> <span class="mono muted">${pathLabel(s.relative)}</span></p>`).join('');
 }
 
@@ -4529,9 +4812,21 @@ $('new-toggle').addEventListener('click', event => {
   const list = $('new-list');
   list.hidden = !list.hidden;
   event.currentTarget.setAttribute('aria-expanded', String(!list.hidden));
+  event.currentTarget.textContent = list.hidden ? '查看明细' : '收起明细';
 });
 
 let absorbReview = null;
+let absorbing = false;          // 正在查来源：只上网、不改文件，其他操作照常
+let absorbSources = null;
+
+/* 查来源要上网，可能几十秒：单独先做，不锁页面。查不到也不拦着，统一管理时会照样处理。 */
+function findAbsorbSources(selected) {
+  const looking = api('/api/absorb/sources', {selected}).catch(() => null).then(() => {
+    if (absorbSources === looking) absorbSources = null;
+  });
+  absorbSources = looking;
+  return looking;
+}
 
 function renderAbsorbApply() {
   const complete = absorbReview && [...document.querySelectorAll('[data-absorb-choice]')].every(input => input.value);
@@ -4543,7 +4838,7 @@ async function applyAbsorb(review, choices, button) {
     button,
     busyText: '正在统一管理…',
     work: async () => {
-      const written = await api('/api/absorb', {all: true, revision: review.revision, choices, confirmed: true});
+      const written = await api('/api/absorb', {selected: review.selected, revision: review.revision, choices, confirmed: true});
       if (written.conflicts?.length) throw new Error('副本需要重新核对，请关闭后重新打开。');
       $('absorb-dialog').close();
       absorbReview = null;
@@ -4552,7 +4847,8 @@ async function applyAbsorb(review, choices, button) {
     },
     onError: error => { $('absorb-message').innerHTML = escape(error.message) + feedbackButton(error.error_id); },
     success: written => ({
-      text: '技能副本已经纳入统一管理',
+      text: `已统一管理 ${review.skills.length} 个技能，各 Agent 能用的技能不变。`
+        + (written.unknown_sources?.length ? `其中 ${written.unknown_sources.length} 个暂时没查到来源，不影响使用。` : ''),
       reminder: newSessionReminderText(written.new_session_agents || [], 'update'),
       reminderSource: written.id ? {operationIds: [written.id], agents: written.new_session_agents || [], kind: 'update'} : null,
       undo: undoButton => undoOperation(written.id, {skills: review.skills, message: written.message, button: undoButton}),
@@ -4562,43 +4858,68 @@ async function applyAbsorb(review, choices, button) {
   return result;
 }
 
+function chooseAbsorb(review) {
+  absorbReview = review;
+  $('absorb-message').textContent = `本次统一管理 ${review.skills.length} 个技能，其中 ${review.conflicts.length} 个需要选择版本。`;
+  $('absorb-choices').innerHTML = review.conflicts.map(conflict => `
+    <section class="fold fold-inner">
+      <h3 class="sub-title">${escape(conflict.name)}</h3>
+      <label>统一使用
+        <select class="input" data-absorb-choice="${escape(conflict.name)}" aria-label="${escape(conflict.name)} 保留版本">
+          <option value="">请选择核对过的版本</option>
+          ${conflict.options.map(option => `<option value="${escape(option.value)}"${option.unsafe ? ' disabled' : ''}>${escape(option.label)}${option.unsafe ? '（含外部链接，不可采用）' : ''}</option>`).join('')}
+        </select>
+      </label>
+      ${conflict.options.filter(option => option.comparison).map(option => `<details class="fold fold-inner">
+        <summary>${escape(option.label)} 与第一份的差异</summary><pre>${escape(option.comparison)}</pre>
+      </details>`).join('')}
+    </section>`).join('');
+  renderAbsorbApply();
+  if (!$('absorb-dialog').open) $('absorb-dialog').showModal();
+}
+
+/* 选好版本时来源可能还没查完：只让这个按钮等着，不锁页面；关掉窗口就是不继续了。
+   等的时候别处可能又改过，按最新的状态核对一次；副本变了就请人重新选。 */
+async function settleAbsorbReview(review, button) {
+  if (!absorbSources) return review;
+  $('absorb-message').textContent = '正在查这些技能的来源，查完就统一管理。关掉这个窗口就不继续了。';
+  try {
+    const latest = await withBusy(button, '正在查来源…', async () => {
+      await absorbSources;
+      return $('absorb-dialog').open && absorbReview === review ? api('/api/absorb/preview', {selected: review.selected}) : null;
+    });
+    if (!latest || !$('absorb-dialog').open || absorbReview !== review) return null;
+    if (JSON.stringify(latest.conflicts) === JSON.stringify(review.conflicts)) return latest;
+    chooseAbsorb(latest);
+    $('absorb-message').textContent = '副本刚刚变过，请重新选择要用的版本。';
+  } catch (error) {
+    $('absorb-message').innerHTML = escape(error.message) + feedbackButton(error.error_id);
+  }
+  return null;
+}
+
 $('new-absorb').addEventListener('click', async event => {
   const button = event.currentTarget;
-  button.disabled = true;
-  button.textContent = '正在核对副本…';
+  if (absorbing) return;
+  absorbing = true;
+  renderNewSkills();
   try {
-    const review = await api('/api/absorb/preview', {});
+    let review = await api('/api/absorb/preview', {});
     if (!review.skills?.length) { await refreshEverything(); return; }
-    if (review.conflicts.length) {
-      absorbReview = review;
-      $('absorb-message').textContent = `本次统一管理 ${review.skills.length} 个技能，其中 ${review.conflicts.length} 个需要选择版本。`;
-      $('absorb-choices').innerHTML = review.conflicts.map(conflict => `
-        <section class="fold fold-inner">
-          <h3 class="sub-title">${escape(conflict.name)}</h3>
-          <label>统一使用
-            <select class="input" data-absorb-choice="${escape(conflict.name)}" aria-label="${escape(conflict.name)} 保留版本">
-              <option value="">请选择核对过的版本</option>
-              ${conflict.options.map(option => `<option value="${escape(option.value)}"${option.unsafe ? ' disabled' : ''}>${escape(option.label)}${option.unsafe ? '（含外部链接，不可采用）' : ''}</option>`).join('')}
-            </select>
-          </label>
-          ${conflict.options.filter(option => option.comparison).map(option => `<details class="fold fold-inner">
-            <summary>${escape(option.label)} 与第一份的差异</summary><pre>${escape(option.comparison)}</pre>
-          </details>`).join('')}
-        </section>`).join('');
-      renderAbsorbApply();
-      $('absorb-dialog').showModal();
-      return;
+    const sources = findAbsorbSources(review.selected);
+    if (!review.conflicts.length) {
+      await sources;
+      // 等的时候可能又改过别的，按最新的状态再核对一次；新冒出来的不算在内，留在列表里等下次。
+      review = await api('/api/absorb/preview', {selected: review.selected});
     }
-    const ok = await confirmDialog({
-      title: '统一管理技能副本',
-      lines: ['会把独立副本纳入统一管理，保持原来的可见范围。'],
-      groups: [{label: `收进仓库 ${review.skills.length} 个`, items: review.skills.map(name => ({name}))}],
-      note: '可以在操作记录里撤销。', okText: '统一管理',
-    });
-    if (ok) await applyAbsorb(review, {}, button);
+    absorbing = false;
+    renderNewSkills();
+    if (review.conflicts.length) chooseAbsorb(review);
+    else await applyAbsorb(review, {}, button);
   } catch (error) {
     toast({error_id: error.error_id, text: error.message, tone: 'error', sticky: true});
   } finally {
+    absorbing = false;
     renderNewSkills();
   }
 });
@@ -4606,21 +4927,33 @@ $('new-absorb').addEventListener('click', async event => {
 $('absorb-choices').addEventListener('change', renderAbsorbApply);
 $('absorb-close').addEventListener('click', () => $('absorb-dialog').close());
 $('absorb-apply').addEventListener('click', async event => {
-  if (!absorbReview || event.currentTarget.disabled) return;
+  const button = event.currentTarget;
+  if (!absorbReview || button.disabled) return;
+  const review = await settleAbsorbReview(absorbReview, button);
+  renderAbsorbApply();
+  if (!review || button.disabled) return;
   const choices = Object.fromEntries([...document.querySelectorAll('[data-absorb-choice]')]
     .map(input => [input.dataset.absorbChoice, input.value]));
-  await applyAbsorb(absorbReview, choices, event.currentTarget);
+  await applyAbsorb(review, choices, button);
 });
 
 /* 重新加载数据。 */
 let inventoryRequest = null;
+let inventoryOutdated = false;
 
-async function refreshInventory() {
-  if (inventoryRequest) return inventoryRequest;
+/* changed：刚写入过。正在读的那次可能是写入前的样子，读完再补读一次。 */
+async function refreshInventory({changed = false} = {}) {
+  if (inventoryRequest) {
+    if (changed) inventoryOutdated = true;
+    return inventoryRequest;
+  }
   inventoryRequest = (async () => {
     try {
       if (!state.inventory) setTask('inventory', {text: '正在读取技能盘点…'});
-      state.inventory = await api('/api/scan');
+      do {
+        inventoryOutdated = false;
+        state.inventory = await api('/api/scan');
+      } while (inventoryOutdated);
       renderDiagnostics();
       if (state.detail) renderDetail();
       renderFooter();
@@ -4763,7 +5096,7 @@ function programPopupPhase() {
 function positionProgramPopup() {
   const bar = $('action-bar');
   const bottom = bar.classList.contains('is-open') ? bar.offsetHeight + 28 : 24;
-  $('program-update-popup').style.setProperty('--program-popup-bottom', `${bottom}px`);
+  for (const item of [$('program-update-popup'), document.querySelector('.notices')]) item.style.setProperty('--above-action-bar', `${bottom}px`);
 }
 
 function renderProgramPopup() {
@@ -5057,7 +5390,7 @@ async function saveExtraSource(path, remove) {
   $('extra-source-message').textContent = result.message;
   extraSourcePaths = result.extra_sources || [];
   renderExtraSources();
-  await refreshInventory();
+  refreshInventory({changed: true});
 }
 
 async function refreshSettings() {
@@ -5078,8 +5411,8 @@ async function refreshSettings() {
     $('llm-engine').innerHTML = llmSettings.has_key
       ? `${icon('check-circle')}<span>正在用所填的 AI 服务整理${agent ? `；删除密钥后改用本机的 ${escape(agent)}` : ''}</span>`
       : agent ? `${icon('check-circle')}<span>正在用本机的 ${escape(agent)} 整理，不用填密钥</span>`
-      : `${icon('warning')}<span>没找到 Claude Code 或 Codex。装好并登录其中一个后刷新页面，或在下面填 AI 服务的 key</span>`;
-    $('llm-ask-text').textContent = `用其他 AI（Codex、Antigravity、豆包等）装技能时，它会顺手整理好；已经装好的，可以对它说「${LABELS_ASK}」。它要分到 Skill Pilot 技能。`;
+      : `${icon('warning')}<span>没找到 Claude Code 或 Codex。装好并登录其中一个后刷新页面，或在下面填 AI 服务的密钥</span>`;
+    $('llm-ask-text').textContent = `用其他 AI（Codex、Antigravity、豆包等）装技能时，它会顺手整理好；已经装好的，可以对它说「${LABELS_ASK}」。那个 AI 要先启用 Skill Pilot 这个技能。`;
     if (!llmFoldTouched) $('llm-fold').open = !agent || llmSettings.has_key;
     for (const input of $('llm-form').querySelectorAll('input, select, button')) input.disabled = !state.table?.write_allowed;
     renderLabelCounts();
@@ -5444,6 +5777,7 @@ function applyQueue(result, {force = false} = {}) {
   if (changed) {
     if (state.page === 'team') renderTeam();
     else renderStoreQueue();
+    if (linkBatch?.queued) renderInstallRail();
     if (state.storeDetail) renderStoreDetail();
     // 团队安装也是后台任务之一，页头任务列表要跟着出现和结束。
     readJobs();
@@ -5454,7 +5788,7 @@ function applyQueue(result, {force = false} = {}) {
 
 async function addToStoreQueue(item) {
   queueVersion += 1;   // 还在路上的队列读取作废，别把刚加入的盖掉
-  const body = item.github ? {github: item.github} : item.pack ? {pack: item.pack, keys: item.keys} : {key: item.key};
+  const body = item.links ? {links: item.links} : item.github ? {github: item.github} : item.pack ? {pack: item.pack, keys: item.keys} : {key: item.key};
   const result = await api('/api/team/queue', body);
   queueVersion += 1;   // 写入期间发出的读取也作废，以这次返回的队列为准
   return result;
@@ -5489,7 +5823,8 @@ async function retryStoreQueue(key, button) {
   const item = storeQueueItem(key);
   await withBusy(button, '正在重试…', async () => {
     try {
-      applyQueue(await addToStoreQueue(item?.kind === 'github_install' ? {github: item.repository} : {key}), {force: true});
+      const body = item?.kind !== 'github_install' ? {key} : item.link ? {links: [`https://github.com/${item.repository}`]} : {github: item.repository};
+      applyQueue(await addToStoreQueue(body), {force: true});
     } catch (error) {
       toast({error_id: error.error_id, text: error.message, tone: 'error', sticky: true});
     }
@@ -5662,7 +5997,7 @@ function storePackTag(pack) {
 function storeNeedsHtml(card) {
   const needs = (card.needs || []).filter(item => item.status !== 'have');
   if (!needs.length) return '';
-  const text = `安装时一起装上：${needs.map(item => item.title || item.name).join('、')}`;
+  const text = `安装时一起安装：${needs.map(item => item.title || item.name).join('、')}`;
   return `<span class="flag store-needs" role="img" aria-label="${escape(text)}" data-hint="${escape(text)}">${icon('link')}需要 ${needs.length} 个</span>`;
 }
 
@@ -5740,7 +6075,7 @@ function storeRowHtml(card, options) {
 /* GitHub 仓库装完：写装上、本机已有、同名没装各几个；完整说明放在悬停提示里。 */
 function githubQueueNote(item) {
   const parts = [
-    item.installed?.length ? `装上 ${item.installed.length} 个` : '',
+    item.installed?.length ? `安装了 ${item.installed.length} 个` : '',
     item.reuse?.length ? `${item.reuse.length} 个本机已有` : '',
     item.skipped?.length ? `${item.skipped.length} 个同名没装` : '',
   ].filter(Boolean);
@@ -5820,7 +6155,7 @@ function storeQueuePackStatus(group) {
   const done = group.items.filter(item => item.status === 'done').length;
   const failed = group.items.filter(item => item.status === 'failed').length;
   if (done === total) return ['tag-ok', `安装完成 ${total}/${total}`];
-  if (failed && !group.items.some(queueActive)) return ['tag-danger', `${failed} 个没装上`];
+  if (failed && !group.items.some(queueActive)) return ['tag-danger', `${failed} 个没装成`];
   if (group.items.every(item => item.status === 'waiting')) return ['tag-quiet', '排队中'];
   return ['tag', `正在安装 ${done}/${total}`];
 }
@@ -5920,8 +6255,8 @@ function githubRepoCategory(repo) {
 }
 const githubDetailKey = repository => `github-repo:${repository}`;
 const githubErrorText = error => error instanceof TypeError
-  ? '没能连接到看板，请稍后重试。'
-  : String(error?.message || '操作没能完成，请稍后再试。');
+  ? '没能连接到 Skill Pilot，请稍后重试。'
+  : String(error?.message || '操作没有完成，请稍后重试。');
 
 /* 安装入口：卡片和详情底部共用，点一下加入安装队列；排队中、正在安装时由状态标签说明，不再显示按钮。
    只读预览时禁用并写原因。 */
@@ -6208,7 +6543,7 @@ function githubDigestStatusHtml(repo) {
     </div>`;
   }
   // 只读预览和旧分享站没有文件位置的 off 都不提示，只有“没填 AI 服务”才给设置入口。
-  if (repo.digest_status === 'off' && !teamReadOnly() && state.table && !state.table.llm_configured) {
+  if (repo.digest_status === 'off' && !teamReadOnly() && state.table && !(state.table.llm_key ?? state.table.llm_configured)) {
     return `<p class="row-note github-digest-note">在设置里填好 AI 服务，就能看到中文介绍。
       <button class="link-btn" type="button" data-goto="settings/ai">前往设置</button></p>`;
   }
@@ -6674,7 +7009,7 @@ const STORE_HEALTH_SORTS = [
   ['attention', '需关注'],
   ['rework', '返工率'],
   ['errors', '报错率'],
-  ['drift', '私改人数'],
+  ['drift', '本地改过的人数'],
   ['usage', '调用量'],
 ];
 const STORE_HEALTH_BREAKDOWN = [
@@ -6794,7 +7129,7 @@ function storeHealthRowHtml(item, days) {
         <span class="health-metric-sub">${escape(errorSub)}</span>
       </div>
     </td>
-    <td class="col-num" data-label="同事私改">
+    <td class="col-num" data-label="本地改过">
       ${storeHealthDriftHtml(item)}
     </td>
   </tr>`;
@@ -6849,7 +7184,7 @@ function storeHealthViewHtml() {
             <th class="col-num">近 ${days} 天调用</th>
             <th class="col-num">返工率</th>
             <th class="col-num">报错率</th>
-            <th class="col-num">同事私改</th>
+            <th class="col-num">本地改过</th>
           </tr>
         </thead>
         <tbody>${items.map(item => storeHealthRowHtml(item, days)).join('')}</tbody>
@@ -7048,6 +7383,8 @@ function renderTeam() {
   renderTeamRail(cards);
   renderStoreUpdateButton();
   renderStoreShelves(cards);
+  glideSegments($('store-shelves'));
+  swapContent($('store-shelves'), state.storeView);
   renderStoreAll(cards);
   const panel = $('team-tabpanel');
   if (panel) {
@@ -7601,9 +7938,9 @@ $('deliverable-dialog-body').addEventListener('click', async event => {
   if (target.closest('[data-dd-copy]')) {
     try {
       await navigator.clipboard.writeText($('deliverable-dialog-body').querySelector('.dd-command').textContent);
-      toast({text: '已复制开工指令。'});
+      showCopied(target.closest('[data-dd-copy]'));
     } catch {
-      toast({text: '没能复制，请手动选中后复制。', tone: 'warn'});
+      toast({text: COPY_FAILED, tone: 'warn'});
     }
     return;
   }
@@ -7664,6 +8001,7 @@ function renderTools() {
   if (state.page !== 'tools') return;
   const rows = toolsView.rows || [];
   const missing = rows.filter(tool => toolPresent(tool) === false);
+  $('tools-filter').hidden = !rows.length;
   renderButtons($('tools-filter'), `<button class="seg" type="button" data-tools-filter="all" aria-pressed="${!toolsView.missingOnly}">全部<span class="n">${number(rows.length)}</span></button>
     <button class="seg" type="button" data-tools-filter="missing" aria-pressed="${toolsView.missingOnly}">未检测到<span class="n">${number(missing.length)}</span></button>`, 'data-tools-filter');
   $('tools-note').textContent = toolsView.checkedAt ? `上次检查：${toolsView.checkedAt.toLocaleTimeString('zh-CN')} · 来源：团队成品写明的工具` : '';
@@ -7703,9 +8041,9 @@ $('tools-list').addEventListener('click', async event => {
   if (!button) return;
   try {
     await navigator.clipboard.writeText(button.dataset.toolsCopy);
-    toast({text: '已复制，粘贴到「终端」里运行。'});
+    showCopied(button, '已复制，到「终端」粘贴运行');
   } catch {
-    toast({text: '没能复制，请手动选中后复制。', tone: 'warn'});
+    toast({text: COPY_FAILED, tone: 'warn'});
   }
 });
 
@@ -7794,6 +8132,7 @@ function renderStoreAll(cards) {
   for (const button of $('store-sort').querySelectorAll('[data-store-sort]')) {
     button.setAttribute('aria-pressed', String(button.dataset.storeSort === state.storeSort));
   }
+  glideSelection($('store-sort'));
   const empty = state.storeMine && !base.length
     ? emptyInner('team', '暂无上架技能', `<button type="button" class="link-btn" data-store-publish${teamCanWrite() ? '' : ' disabled'}>上架技能</button>`)
     : emptyInner('search', '未找到匹配技能');
@@ -8172,6 +8511,7 @@ async function gotoStoreTag(tag, names = []) {
       toast({error_id: error.error_id, text: error.message, tone: 'error', sticky: true});
       return;
     }
+    if (state.page !== 'skills') return;   // 等的时候已经去了别的页面，不再改那边的筛选
   }
   state.tag = tag;
   hasTag = state.table?.skills.some(skill => (skill.tags || []).includes(tag));
@@ -8255,9 +8595,9 @@ function parseReplacesInput(text) {
 function replaceWhereText(item) {
   if (item.status === 'active') return item.agent_names?.length ? `已启用：${item.agent_names.join('、')}` : '已启用';
   if (item.status === 'withdrawn') return '已在技能库中（已撤下）';
-  if (item.status === 'idle') return '已在技能库中，尚未分配给 Agent';
+  if (item.status === 'idle') return '已在技能库中，还没启用';
   if (item.status === 'external') return item.agent_names?.length ? `外部工具维护（${item.agent_names.join('、')}）` : '外部工具维护';
-  return item.agent_names?.length ? `未纳入统一管理（${item.agent_names.join('、')}）` : '未纳入统一管理';
+  return item.agent_names?.length ? `还没统一管理（${item.agent_names.join('、')}）` : '还没统一管理';
 }
 
 function renderReplaceDialogList(items, choices) {
@@ -8294,7 +8634,7 @@ function updateReplaceDialogActions() {
     if (action === 'withdraw') withdrawCount += 1;
     else if (action === 'delete') deleteCount += 1;
   }
-  keep.textContent = actionable ? '全部保留' : '知道了（保留旧版）';
+  keep.textContent = actionable ? '全部保留' : '保留旧版';
   apply.hidden = !actionable;
   const parts = [];
   if (withdrawCount) parts.push(`撤下 ${withdrawCount} 个`);
@@ -8314,7 +8654,7 @@ function openReplaceDialog({installedTitles = [], items = [], note = '', revisio
   const newNames = installedTitles.length ? `「${installedTitles.join('、')}」` : '新技能';
   const oldNames = items.map(item => `「${item.title || item.name}」`).join('、');
   $('store-replace-lead').textContent = `已安装${newNames}。本机已装有被它替代的旧版${oldNames}，是否同时撤下或删除？`;
-  $('store-replace-note').textContent = note ? `作者说明：“${note}”` : '';
+  $('store-replace-note').textContent = note ? `作者说明：「${note}」` : '';
   $('store-replace-note').hidden = !note;
   $('store-replace-list').innerHTML = renderReplaceDialogList(items, choices);
   $('store-replace-message').textContent = '';
@@ -8667,7 +9007,7 @@ function storeGetHtml(card) {
     ? `<button class="btn btn-small" type="button" data-store-suggest="${escape(card.key)}"${readOnly ? ' disabled title="只读预览，不能提交改进建议"' : ''}>提交改进建议</button>` : '';
   if (local.status === 'installed') {
     if (!local.agents?.length) {
-      return box('ok', `${icon('check-circle')}<span><strong>已在技能库中，尚未分配给 Agent</strong></span>`,
+      return box('ok', `${icon('check-circle')}<span><strong>已在技能库中，还没启用</strong></span>`,
         `<button class="btn btn-primary" type="button" data-store-goto="${escape(card.name)}">前往分配</button>${suggestBtn}`);
     }
     return box('ok', `${icon('check-circle')}<span><strong>已安装</strong>，使用中：${escape(users)}</span>`,
@@ -8700,14 +9040,14 @@ function storeNeedsBlockHtml(card) {
   const needs = card.needs || [];
   if (!needs.length) return '';
   return `<div class="store-needs-box">
-    <p class="store-needs-title">安装时一起装上</p>
+    <p class="store-needs-title">会一起安装</p>
     <ul>${needs.map(item => {
       const [tone, text] = item.status === 'have' ? ['tag-ok', '已有']
         : item.status === 'with' ? ['tag', '一起装']
           : ['tag-warn', `装不了：${item.reason || '原因未知'}`];
       return `<li>${icon('link')}<span>${escape(item.title || item.name)}</span><span class="tag ${tone}"${item.reason ? ` title="${escape(item.reason)}"` : ''}>${escape(text)}</span></li>`;
     }).join('')}</ul>
-    <p class="row-note">安装这个技能时，前置依赖会自动一起装上；本机已有同名技能时沿用现有内容。</p>
+    <p class="row-note">安装这个技能时，前置依赖会自动一起安装；本机已有同名技能时沿用现有内容。</p>
   </div>`;
 }
 
@@ -8717,7 +9057,7 @@ function storeInstallHtml(card) {
   const queued = storeQueueItem(card.key);
   const withCount = (card.needs || []).filter(item => item.status === 'with').length;
   const label = withCount ? `安装（含 ${withCount} 个前置依赖）` : '安装技能';
-  const cost = `启用后，每个 Agent 的单次对话预占增加约 <b>${tokenText(card.tokens)} Token</b>${hint(TOKEN_HINT)}`;
+  const cost = `启用后，每个 Agent 的单次对话占用增加约 <b>${tokenText(card.tokens)} Token</b>${hint(TOKEN_HINT)}`;
   let status = '';
   let action = `<button class="btn btn-primary" type="button" data-store-install${readOnly ? ' disabled' : ''}>${label}</button>`;
   if (queued?.status === 'waiting') {
@@ -8931,7 +9271,7 @@ function storePackGetHtml(pack) {
     return `<section class="store-get store-get-install store-get-pack">
       <p class="store-get-line">选好要一起装的技能，安装后保存至技能库，分配给 Agent 后生效。</p>
       <ul class="pack-skill-list">${rows}</ul>
-      <p class="store-get-error" role="alert">${failed.length} 个没装上</p>
+      <p class="store-get-error" role="alert">${failed.length} 个没装成</p>
       ${foot}
     </section>`;
   }
@@ -9898,9 +10238,9 @@ $('labels-settings').addEventListener('click', () => gotoPlace('settings/ai'));
 $('llm-ask-copy').addEventListener('click', async () => {
   try {
     await navigator.clipboard.writeText(LABELS_ASK);
-    toast({text: '已复制，粘贴给你常用的 AI 就行'});
+    showCopied($('llm-ask-copy'), '已复制，粘贴给你的 Agent');
   } catch {
-    toast({text: '没能复制，请手动选中这句话', tone: 'error'});
+    toast({text: COPY_FAILED, tone: 'warn'});
   }
 });
 $('llm-fold').addEventListener('click', event => { if (event.target.closest('summary')) llmFoldTouched = true; });
@@ -10020,12 +10360,16 @@ async function refreshLog() {
 }
 
 async function refreshEverything() {
-  // Agent 名单独立读取，不阻挡写操作的完成提示；盘点数据仅在诊断块或技能详情打开时即时重读，否则按需懒加载。
+  // Agent 名单和盘点独立读取，不阻挡写操作的完成提示：盘点要翻遍整个主目录，可能十几秒。
+  // 盘点只在诊断块或技能详情打开时才在后台重读，否则用到再读。
   const tasks = [refreshTable(), refreshLog()];
   const needInventory = (state.page === 'settings' && state.settingsBlock === 'diagnostics') || Boolean(state.detail);
-  if (needInventory) tasks.push(refreshInventory());
-  else state.inventory = null;
-  if (state.page === 'cleanup' || homeVisible || state.cleanup) tasks.push(loadCleanup());
+  if (needInventory) refreshInventory({changed: true});
+  else {
+    state.inventory = null;
+    inventoryOutdated = true;   // 正在读的那次也可能是写入前的
+  }
+  if (state.page === 'cleanup' || state.cleanup) tasks.push(loadCleanup());
   await Promise.all(tasks);
   refreshAgents().catch(error => toast({error_id: error.error_id, text: error.message, tone: 'error', sticky: true}));
 }
@@ -10048,9 +10392,9 @@ function renderAgents() {
   const checked = discovery.checked_at ? `上次检查：${new Date(discovery.checked_at).toLocaleString('zh-CN')}` : '';
   // 下面还列着可以接入的，就说还有几个，不说「没有更多」。
   const joinable = (view?.suggested || []).length;
-  const found = discovery.message === '没有更多新的 agent' && joinable ? `有 ${joinable} 个 Agent 可以接入` : discovery.message;
+  const found = discovery.message === '没有更多新的 Agent' && joinable ? `有 ${joinable} 个 Agent 可以接入` : discovery.message;
   $('agents-scan-status').textContent = discovery.error || [found, checked].filter(Boolean).join(' · ')
-    || '打开看板时自动检查新安装的 Agent，也可手动重新扫描。';
+    || '每次打开都会自动检查新安装的 Agent，也可以重新扫描。';
   if (discovery.error) appendFeedback($('agents-scan-status'), discovery.error_id);
   const managed = view?.managed || [];
   const suggested = view?.suggested || [];
@@ -10256,10 +10600,10 @@ for (const id of ['rail-notes', 'agents-suggested', 'agents-ignored']) {
 
 /* 每一类的解释放进说明图标，主行只留“这一类：几个”。 */
 const JOIN_ACTIONS = [
-  ['linked', '已经在用统一仓库', '直接登记分配。'],
-  ['link', '内容一致，改成统一管理', '改为使用仓库里的那份。'],
-  ['import', '收进统一仓库', '技能库中尚未收录，将添加至技能库。'],
-  ['choose', '内容不同，需要你选', '每一条单独选，默认保留仓库里的版本。'],
+  ['linked', '已经在用技能库', '直接记下分配。'],
+  ['link', '内容一致，改成统一管理', '改为使用技能库里的那份。'],
+  ['import', '收进技能库', '技能库里还没有，会添加进去。'],
+  ['choose', '内容不同，需要你选', '每一条单独选，默认保留技能库里的版本。'],
   ['skipped', '原样留着', '这些内容不动。'],
 ];
 
@@ -10270,7 +10614,7 @@ function joinRows(plan, action) {
 function joinChoiceRow(skill) {
   const options = skill.options.map(option => `<p class="join-option"><label class="check">
     <input type="radio" name="join-choice-${escape(skill.name)}" data-join-choice="${escape(skill.name)}" value="${escape(option.id)}" ${option.id === skill.default ? 'checked' : ''}>
-    ${option.origin === 'store' ? '用统一仓库里的（默认）' : '用这个 Agent 里的'}</label>
+    ${option.origin === 'store' ? '用技能库里的（默认）' : '用这个 Agent 里的'}</label>
     <span class="mono">${pathLabel(option.path)}</span></p>`).join('');
   return `<details class="fold fold-inner join-choice" data-join-row="${escape(skill.name)}">
     <summary>${escape(skill.name)} <span class="tag tag-quiet">内容不同</span></summary>
@@ -10293,7 +10637,7 @@ function renderJoin(plan) {
   const skipped = plan.skipped || [];
   $('join-skipped-box').hidden = !skipped.length;
   $('join-skipped').innerHTML = skipped.map(item => `<p class="mono">${pathLabel(item.path)} · ${escape(item.reason)}</p>`).join('');
-  $('join-message').textContent = `${(plan.skills || []).length} 个技能会登记给 ${(plan.profiles || []).map(profile => profile.name).join('、')}。`;
+  $('join-message').textContent = `${(plan.skills || []).length} 个技能会分配给 ${(plan.profiles || []).map(profile => profile.name).join('、')}。`;
   $('join-apply').disabled = false;
 }
 
@@ -10373,15 +10717,15 @@ function renderDetail(assignmentsOnly = false) {
     const on = jobChange ? jobChange.enabled : assignedAfter(skill.name, agent.id);
     const pending = !job && on !== assignedNow(skill.name, agent.id);
     let text;
-    if (job) text = job.status === 'running' ? '处理中：已提交，正在写入' : '排队中：已提交，等待处理';
-    else if (pending) text = pendingNote(skill.name, agent.id);
+    if (job && !jobCalm(job)) text = job.status === 'running' ? '处理中：已提交，正在写入' : '排队中：已提交，等待处理';
+    else if (rowWaits(pending)) text = pendingNote(skill.name, agent.id);
     else if (!on) text = cellNote(skill, agent) || (disabledFor.has(agent.id) ? `${agent.name} 中已停用` : '未启用');
     else text = '已启用';
     if (skill.plugin_notes?.[agent.id]) text += '。' + skill.plugin_notes[agent.id];
-    return `<div class="who-row${pending ? ' is-pending' : ''}${job ? ' is-job' : ''}">
+    return `<div class="who-row${rowWaits(pending) ? ' is-pending' : ''}${job ? ' is-job' : ''}">
       <span class="who-name">${swatch(agent.id)}${escape(agent.name)}</span>
-      <p${pending ? ' class="is-pending"' : ''}>${escape(text)}</p>
-      ${switchHtml(skill, agent, on, pending, locked || Boolean(job), job)}
+      <p${rowWaits(pending) ? ' class="is-pending"' : ''}>${escape(text)}</p>
+      ${switchHtml(skill, agent, on, rowWaits(pending), locked || Boolean(job), job)}
     </div>`;
   }).join('');
 
@@ -10394,13 +10738,13 @@ function renderDetail(assignmentsOnly = false) {
     let text;
     if (project.missing) text = '未找到文件夹';
     else if (project.blocked) text = '位置需核对';
-    else if (job) text = job.status === 'running' ? '处理中：已提交，正在写入' : '排队中：已提交，等待处理';
-    else if (pending) text = on ? '待应用：即将启用到此项目' : '待应用：即将从此项目撤下（保留本地文件）';
+    else if (job && !jobCalm(job)) text = job.status === 'running' ? '处理中：已提交，正在写入' : '排队中：已提交，等待处理';
+    else if (rowWaits(pending)) text = on ? '待应用：即将启用到此项目' : '待应用：即将从此项目撤下（保留本地文件）';
     else text = on ? '已启用' : '未启用';
-    return `<div class="who-row${pending ? ' is-pending' : ''}${job ? ' is-job' : ''}">
+    return `<div class="who-row${rowWaits(pending) ? ' is-pending' : ''}${job ? ' is-job' : ''}">
       <span class="who-name">${icon('folder')}${escape(project.name)}</span>
-      <p${pending ? ' class="is-pending"' : ''}>${escape(text)}</p>
-      ${projectSwitchHtml(skill, project, on, pending, locked || unavailable || Boolean(job), job)}
+      <p${rowWaits(pending) ? ' class="is-pending"' : ''}>${escape(text)}</p>
+      ${projectSwitchHtml(skill, project, on, rowWaits(pending), locked || unavailable || Boolean(job), job)}
     </div>`;
   }).join('');
 
@@ -10489,15 +10833,15 @@ function renderDetail(assignmentsOnly = false) {
       : `<p class="detail-desc">${escape(skill.description)}</p>`}
 
     <h3 class="sub-title">其他</h3>
-    <p><button class="btn btn-small btn-quiet" data-release="${escape(skill.name)}" ${locked ? 'disabled' : ''}>退出托管并保留入口</button></p>
+    <p><button class="btn btn-small btn-quiet" data-release="${escape(skill.name)}" ${locked ? 'disabled' : ''}>不再管理（保留原文件）</button></p>
     <dl class="detail-list">
       <dt>来源</dt><dd>${escape(skill.source_label || '未记录')}</dd>
       <dt>本地修改</dt><dd>${skill.local_modified ? `${icon('edit')} 已修改${hint('此技能已有本地修改，更新前需选择保留的内容。')}` : `${icon('check-circle')} 未修改`}</dd>
-      <dt>更新提醒</dt><dd class="row-wrap">${['all', 'description', 'off'].map(mode => {
-        const label = {all: '全部提醒', description: '仅说明变动时提醒', off: '暂不提醒'}[mode];
+      <dt>更新提醒</dt><dd><div class="segmented watch-modes" role="group" aria-label="更新提醒">${['all', 'description', 'off'].map(mode => {
+        const label = {all: '全部提醒', description: '说明变了才提醒', off: '不提醒'}[mode];
         const on = (skill.update_watch || 'all') === mode;
-        return `<button class="btn btn-small${on ? '' : ' btn-quiet'}" data-watch="${mode}" data-watch-skill="${escape(skill.name)}" ${on || locked ? 'disabled' : ''}>${escape(label)}</button>`;
-      }).join('')}</dd>
+        return `<button class="seg" type="button" data-watch="${mode}" data-watch-skill="${escape(skill.name)}" aria-pressed="${on}" ${!on && locked ? 'disabled' : ''}>${escape(label)}</button>`;
+      }).join('')}</div></dd>
       <dt>分组</dt><dd>${escape(groupOf(skill.name))}</dd>
     </dl>
 
@@ -10597,7 +10941,7 @@ function holdDetailBackground(hold) {
 }
 
 function openDetail(name) {
-  if (state.detail !== name || $('detail-panel').hidden) detailOpener = document.activeElement?.closest('#skills-list, #updates-unchecked') ? document.activeElement : null;
+  if (state.detail !== name || $('detail-panel').hidden) detailOpener = document.activeElement?.closest('#skills-list, #updates-unchecked, #cleanup-rows') ? document.activeElement : null;
   state.detail = name;
   renderDetail();
   showDetailPanel(() => state.detail === name);
@@ -10823,6 +11167,7 @@ function renderReviewDialog() {
   for (const btn of $('store-review-tabs').querySelectorAll('[data-review-role]')) {
     btn.setAttribute('aria-pressed', String(btn.dataset.reviewRole === st.role));
   }
+  glideSelection($('store-review-tabs'));
   const listEl = $('store-review-list');
   const detailEl = $('store-review-detail');
   if (st.loading) {
@@ -11005,9 +11350,11 @@ function showDetailPanel(stillOpen) {
     if (String(state.storeDetail || '').startsWith('doc:')) panel.classList.add('is-doc');
     else panel.classList.remove('is-doc');
   }
+  const already = !panel.hidden && panel.classList?.contains('is-open');
   panel.hidden = false;
   $('panel-scrim').hidden = false;
   $('detail-body').scrollTop = 0;
+  if (already) play($('detail-body'), [{opacity: 0.2}, {opacity: 1}]);   // 面板开着换了一项：只换里面的
   requestAnimationFrame(() => {
     if (!stillOpen() || panel.hidden) return;
     panel.classList.add('is-open');
@@ -11474,7 +11821,6 @@ async function deleteStoreDoc(id, title, button) {
 function closeDetail() {
   const panel = $('detail-panel');
   panel.classList.remove('is-open');
-  panel.classList.remove('is-doc');
   const storeKey = state.storeDetail;
   state.detail = null;
   state.storeDetail = null;
@@ -11483,12 +11829,11 @@ function closeDetail() {
   githubDetailSequence += 1;   // 关掉后回来的详情结果直接丢掉
   if (typeof docDetail !== 'undefined') docDetail = null;
   if (typeof docDetailSequence !== 'undefined') docDetailSequence += 1;
+  $('panel-scrim').hidden = true;
   setTimeout(() => {
     if (state.detail || state.storeDetail) return;
     panel.classList.remove('is-open');
-    panel.classList.remove('is-doc');
     panel.hidden = true;
-    $('panel-scrim').hidden = true;
   }, 200);
   holdDetailBackground(false);
   if (storeKey) {
@@ -11849,7 +12194,7 @@ async function deleteDiscussionItem(targetType, targetKey, commentId, button) {
   const isOwn = Boolean(targetRow && myId && targetRow.author?.id === myId);
   const confirmed = await confirmDialog({
     title: '删除这条留言',
-    lines: [isOwn ? '删除后可在讨论区上方点击“撤销恢复”重新发出。' : '删除后其他成员将不再看到这条留言，且无法恢复。'],
+    lines: [isOwn ? '删除后可在讨论区上方点「撤销恢复」重新发出。' : '删除后其他成员将不再看到这条留言，且无法恢复。'],
     okText: '删除留言',
     danger: true,
   });
@@ -12007,13 +12352,13 @@ $('detail-body').addEventListener('click', async event => {
     try {
       const name = button.dataset.release;
       const plan = await api('/api/external/preview', {name});
-      const ok = await confirmDialog({title: '退出托管并保留入口',
-        lines: [`「${titleOf(name)}」交由 ${plan.owner} 维护。`,
-          `保留使用入口：${plan.agents.map(nameOf).join('、')}。`,
-          '清理 Skill Pilot 库内副本，保留只读展示；原应用文件保持原样。'],
-        note: '执行前会备份库内副本，可在操作记录中撤销。', okText: '退出托管'});
+      const ok = await confirmDialog({title: `不再管理「${titleOf(name)}」`,
+        lines: [`以后由 ${plan.owner} 自己维护，Skill Pilot 只展示、不改动。`,
+          `${plan.agents.map(nameOf).join('、')} 仍能照常使用。`,
+          '技能库里的这份会清掉，原应用的文件保持原样。'],
+        note: '操作前会自动备份，可在操作记录中撤销。', okText: '不再管理'});
       if (!ok) return;
-      await runWrite({button, busyText: '正在退出托管…', work: async () => {
+      await runWrite({button, busyText: '正在处理…', work: async () => {
         const result = await api('/api/external/release', {name, revision: plan.revision, plan_id: plan.plan_id, confirmed: true});
         await refreshEverything();
         return result;
@@ -12038,6 +12383,10 @@ $('detail-body').addEventListener('click', async event => {
     return;
   }
   if (button.dataset.watch) {
+    if (button.getAttribute('aria-pressed') === 'true') return;
+    const track = button.closest('.segmented');
+    for (const other of track.children) if (other.dataset.watch) other.setAttribute('aria-pressed', String(other === button));
+    glideSelection(track);
     const mode = button.dataset.watch;
     const name = button.dataset.watchSkill;
     const words = {
@@ -12045,23 +12394,16 @@ $('detail-body').addEventListener('click', async event => {
       description: '仅在技能说明变动时提醒，辅助资料变动不提醒',
       off: '暂停更新提醒',
     };
-    const ok = await confirmDialog({
-      title: '更新提醒',
-      lines: [`「${titleOf(name)}」：${words[mode]}。`, '其他技能不变。'],
-      note: '可以撤销。下次检查更新时生效。',
-      okText: '保存',
-    });
-    if (!ok) return;
     await runWrite({
-      button,
       busyText: '正在保存…',
       work: async () => {
         await api('/api/updates/watch', {name, mode, revision: state.table.revision, confirmed: true});
         await refreshEverything();
         return true;
       },
-      success: () => ({text: `「${titleOf(name)}」${words[mode]}`}),
+      success: () => ({text: `「${titleOf(name)}」${words[mode]}，下次检查更新时生效。`}),
     });
+    if (state.detail === name) renderDetail();
     return;
   }
   if (await handleUpdateButton(button)) return;
@@ -12070,20 +12412,8 @@ $('detail-body').addEventListener('click', async event => {
   if (addName) {
     const requires = $('dep-select')?.value;
     if (!requires) return;
-    const ok = await confirmDialog({
-      title: '添加依赖项',
-      lines: [`启用「${titleOf(addName)}」时，将一并启用「${titleOf(requires)}」。当前已启用「${titleOf(addName)}」的 Agent 也将分配该依赖。`],
-      note: '支持撤销。', okText: '添加依赖',
-    });
-    if (!ok) return;
     await decideDependency(addName, requires, true, button);
   } else if (removeName) {
-    const ok = await confirmDialog({
-      title: '移除依赖项',
-      lines: [`启用「${titleOf(removeName)}」时，将不再自动启用「${titleOf(button.dataset.depName)}」。当前分配保持不变。`],
-      note: '可以撤销。', okText: '移除',
-    });
-    if (!ok) return;
     await decideDependency(removeName, button.dataset.depName, false, button);
   }
 });
@@ -12098,7 +12428,9 @@ async function decideDependency(skill, requires, confirmed, button) {
       return result;
     },
     success: result => ({
-      text: confirmed ? '已添加前置依赖' : '已移除前置依赖',
+      text: confirmed ? `以后启用「${titleOf(skill)}」会一并启用「${titleOf(requires)}」，正在用它的 Agent 也已启用。`
+        : `启用「${titleOf(skill)}」不再自动启用「${titleOf(requires)}」，现在的分配不变。`,
+      undo: result?.id ? undoButton => undoOperation(result.id, {skills: [skill, requires], message: result.message, button: undoButton}) : null,
       reminder: confirmed ? newSessionReminderText(result?.new_session_agents || []) : '',
       reminderSource: confirmed && result?.id ? {operationIds: [result.id], agents: result.new_session_agents || [], kind: 'enable'} : null,
     }),
@@ -12116,6 +12448,7 @@ let installInspectSequence = 0;   // 读取的先后顺序：后发的记更大�
 let installInspectedUrl = '';     // 已经读过（或正在读）的链接，同一个链接不重复读
 let installReadingUrl = '';       // 正在读的链接，避免同一个链接同时读两次
 let installInspectTimer = null;   // 输入停下来之后再读
+let linkBatch = null;             // 一次粘贴多个链接时的批量卡片：{links: [{id, key}], duplicates, ignored, over, queued, expanded}
 let installTargets = new Set();   // 卡片上勾的「同时启用到」；默认不勾，只装进技能库，每读一个新链接清空
 const INSTALL_URL_PATTERN = /^https:\/\/github\.com\/\S+\/\S+/;
 
@@ -12208,8 +12541,36 @@ const installDismissButton = () =>
 /* 左栏安装区：粘贴框下面按状态显示一张卡片（正在读取 / 概要 / 没读成），读取不挡住页面。 */
 function renderInstallRail() {
   const card = $('install-card');
+  const kind = linkBatch ? 'batch' : installReadingUrl ? 'reading' : installReadError ? 'error' : railReview ? 'review' : '';
+  if (card.dataset.kind === kind) { paintInstallRail(card); return; }
+  const shown = Boolean(card.dataset.kind);
+  card.dataset.kind = kind;
+  if (shown && kind) resize(card, 'height', () => paintInstallRail(card));
+  else paintInstallRail(card);
+  // 粘贴框在左栏最下面，卡片常在窗口外：展开以后把它带到眼前。
+  if (kind) setTimeout(() => {
+    if (card.dataset.kind === kind) card.scrollIntoView({behavior: prefersReducedMotion() ? 'auto' : 'smooth', block: 'nearest'});
+  }, prefersReducedMotion() ? 0 : motionMs('base') + 30);
+}
+
+/* 左栏比窗口高时，跟着页面滚到底边露出来再停住；一直钉着顶边的话，下面的粘贴框和安装卡片够不着。 */
+function fitRail() {
+  const rail = document.querySelector('#page-skills .rail');
+  rail.style.setProperty('--rail-top', `${Math.min(16, innerHeight - rail.offsetHeight - 16)}px`);
+}
+new ResizeObserver(fitRail).observe(document.querySelector('#page-skills .rail'));
+addEventListener('resize', fitRail);
+
+function paintInstallRail(card) {
   const writable = Boolean(state.table?.write_allowed) && !writeBusy && !jobsBlocked();
   $('install-url').disabled = !writable;
+  if (linkBatch) {
+    const focused = card.contains(document.activeElement) ? linkBatchFocusKey(document.activeElement) : '';
+    card.hidden = false;
+    card.innerHTML = linkBatchCard(linkBatch, writable);
+    if (focused) card.querySelector(focused)?.focus();
+    return;
+  }
   if (installReadingUrl) {
     card.hidden = false;
     card.innerHTML = `<p class="rail-note-title"><strong>正在读取…</strong></p>
@@ -12240,6 +12601,7 @@ function renderInstallRail() {
 
 /* 收起卡片。装好了连粘贴框一起清空；用户点关闭只收卡片，链接留着还能再按回车重读。 */
 function clearInstallRail(clearUrl = false) {
+  linkBatch = null;
   railReview = null;
   installReadError = '';
   installInspectedUrl = '';
@@ -12268,10 +12630,12 @@ function openInstall(review = null) {
    同一个链接读过就不再读；读取中换了链接，旧的结果回来直接丢掉。 */
 async function inspectInstall(force = false) {
   const url = $('install-url').value.trim();
+  if (startLinkBatch(url)) return;
   if (!url || url === installReadingUrl) return;
   if (!force && (url === installInspectedUrl || !INSTALL_URL_PATTERN.test(url))) return;
   installInspectedUrl = url;
   installReadingUrl = url;
+  linkBatch = null;   // 换成读这一个；上一批已经在装的，在后台任务里继续
   const sequence = ++installInspectSequence;
   railReview = null;
   installReadError = '';
@@ -12312,12 +12676,213 @@ async function installAllReady(button) {
   if (railReview?.id === review.id) clearInstallRail(true);
 }
 
+/* ==================== 一次粘贴多个 GitHub 链接：识别、去重，逐个加入安装队列 ==================== */
+
+const GITHUB_LINK_LIMIT = 20;   // 和后台一致：一次最多这么多个
+
+/* 一段文字里的一个 GitHub 链接 → 「作者/仓库」或「作者/仓库/tree/分支/文件夹」。
+   指向 SKILL.md 的文件链接按它所在的文件夹算；问题页、其他文件等不是技能链接，返回空。 */
+function githubLinkId(raw) {
+  const text = String(raw).replace(/[.,;:!?'"`)\]}>]+$/, '');
+  // 浏览器读链接时会把「..」悄悄算掉，先按原文拒绝，和后台保持一致。
+  if (/\/(\.|%2e){1,2}(\/|$)/i.test(text)) return '';
+  let url;
+  try {
+    url = new URL(text);
+  } catch {
+    return '';
+  }
+  if (!['http:', 'https:'].includes(url.protocol) || !/^(www\.)?github\.com$/i.test(url.hostname) || url.username || url.password) return '';
+  let parts;
+  try {
+    parts = url.pathname.split('/').filter(Boolean).map(decodeURIComponent);
+  } catch {
+    return '';
+  }
+  if (parts.length < 2 || parts.some(part => part === '.' || part === '..' || /[\s?#%\\]/.test(part))) return '';
+  const owner = parts[0], name = parts[1].replace(/\.git$/i, '');
+  if (!/^[A-Za-z0-9_.-]+$/.test(owner) || !/^[A-Za-z0-9_.-]+$/.test(name)) return '';
+  const repository = `${owner}/${name}`;
+  if (parts.length === 2) return repository;
+  if (parts[2] === 'tree' && parts.length >= 4) return `${repository}/tree/${parts.slice(3).join('/')}`;
+  if (parts[2] === 'blob' && parts.length >= 5 && parts.at(-1) === 'SKILL.md') return `${repository}/tree/${parts.slice(3, -1).join('/')}`;
+  return '';
+}
+
+/* 找出全部链接并去重：仓库名不分大小写，文件夹分。 */
+function githubLinksIn(text) {
+  const found = String(text || '').match(/https?:\/\/(?:www\.)?github\.com\/[^\s<>"'`，。、；：！？（）【】《》「」]+/gi) || [];
+  const links = [], seen = new Set();
+  let duplicates = 0, ignored = 0;
+  for (const raw of found) {
+    const id = githubLinkId(raw);
+    if (!id) { ignored += 1; continue; }
+    const [repository, ...folder] = id.split('/tree/');
+    const same = `${repository.toLowerCase()}\n${folder.join('/tree/')}`;
+    if (seen.has(same)) { duplicates += 1; continue; }
+    seen.add(same);
+    links.push({id, key: `github:${id}`});
+  }
+  return {links, duplicates, ignored};
+}
+
+/* 粘贴或回车时内容里有两个以上技能链接：收起单个链接的卡片，换成批量卡片。 */
+function startLinkBatch(text) {
+  const found = githubLinksIn(text);
+  if (found.links.length < 2) return false;
+  installInspectSequence += 1;   // 正在读的单个链接作废
+  clearInstallRail(true);
+  installReadingUrl = '';
+  linkBatch = {
+    links: found.links.slice(0, GITHUB_LINK_LIMIT),
+    duplicates: found.duplicates,
+    ignored: found.ignored,
+    over: Math.max(0, found.links.length - GITHUB_LINK_LIMIT),
+    queued: false,
+    expanded: false,
+  };
+  renderInstallRail();
+  return true;
+}
+
+const linkBatchTitle = id => {
+  const [repository, ...rest] = id.split('/tree/');
+  const folder = rest.join('/tree/');
+  return folder ? `${repository} · ${folder.split('/').at(-1)}` : repository;
+};
+
+/* 每个链接在安装队列里的状态；没加入或已从队列清除时为空。 */
+const linkBatchItems = batch => batch.links.map(link => ({link, item: batch.queued ? storeQueueItem(link.key) : null}));
+const linkBatchFailed = batch => linkBatchItems(batch).filter(({item}) => item?.status === 'failed').map(({link}) => link);
+
+/* 这批装好的和本来就有的技能名，去重后用来「去启用」。 */
+function linkBatchNames(batch) {
+  const names = [];
+  for (const {item} of linkBatchItems(batch)) {
+    if (item && !queueActive(item)) names.push(...(item.installed || []), ...(item.reuse || []));
+  }
+  return [...new Set(names)];
+}
+
+function linkBatchState(item) {
+  if (!item) return '';
+  if (item.status === 'waiting') return '<span class="tag tag-quiet">排队中</span>';
+  if (item.status === 'running') return '<span class="tag">正在安装</span>';
+  const installed = item.installed?.length || 0, reuse = item.reuse?.length || 0, skipped = item.skipped?.length || 0;
+  if (item.status === 'failed') {
+    return `<span class="tag ${installed ? 'tag-warn' : 'tag-danger'}">${installed ? '部分装好' : '没装成'}</span><span class="install-summary-purpose">${escape(item.message || '原因未知')}</span>`;
+  }
+  const parts = [installed && `装好 ${installed} 个`, reuse && `${reuse} 个本来就有`, skipped && `${skipped} 个同名保留本机`].filter(Boolean);
+  return `<span class="tag tag-ok">完成</span><span class="install-summary-purpose">${escape(parts.join('，') || '没有新技能')}</span>`;
+}
+
+function linkBatchCard(batch, writable) {
+  const rows = linkBatchItems(batch);
+  const preview = 3;
+  const shown = batch.expanded ? rows : rows.slice(0, preview);
+  const hidden = rows.length - shown.length;
+  const list = shown.map(({link, item}) => {
+    const status = linkBatchState(item);
+    return `<li><p class="install-summary-name" title="${escape(link.id)}">${escape(linkBatchTitle(link.id))}</p>${status ? `<p class="item-note install-summary-detail">${status}</p>` : ''}</li>`;
+  }).join('');
+  const more = hidden
+    ? '<button type="button" class="link-btn" data-link-batch-more>查看全部</button>'
+    : (batch.expanded && rows.length > preview ? '<button type="button" class="link-btn" data-link-batch-more="open">收起</button>' : '');
+  const disabled = writable ? '' : ' disabled';
+  if (!batch.queued) {
+    const notes = [
+      batch.duplicates && `去掉 ${batch.duplicates} 个重复链接`,
+      batch.ignored && `${batch.ignored} 个不是技能链接，已跳过`,
+      batch.over && `一次最多 ${GITHUB_LINK_LIMIT} 个，其余 ${batch.over} 个请下一批再粘贴`,
+    ].filter(Boolean);
+    return `<p class="rail-note-title">${icon('plus')}<strong>识别到 ${batch.links.length} 个 GitHub 链接</strong></p>
+      <ul class="install-summary">${list}</ul>
+      ${more}
+      ${notes.length ? `<p class="item-note">${escape(notes.join('；'))}。</p>` : ''}
+      <p class="item-note">逐个装进技能库：已安装的跳过，同名但内容不同的保留本机这份。</p>
+      <div class="install-actions">
+        <button class="btn btn-small btn-primary" data-link-batch-install${disabled}>全部安装</button>
+        <div class="install-actions-row">${installDismissButton()}</div>
+      </div>`;
+  }
+  const active = rows.filter(({item}) => item && queueActive(item)).length;
+  const failed = rows.filter(({item}) => item?.status === 'failed').length;
+  const names = linkBatchNames(batch);
+  const title = active ? `正在安装，还剩 ${active} 个链接` : names.length ? `这批有 ${names.length} 个技能可以启用` : '这批没有装成技能';
+  const note = !active && failed ? `<p class="item-note">${failed} 个链接没装完，装好的已保留，可只重试没装完的。</p>` : '';
+  return `<p class="rail-note-title">${icon(active ? 'plus' : failed ? 'warning' : 'check-circle')}<strong>${escape(title)}</strong></p>
+    <ul class="install-summary">${list}</ul>
+    ${more}
+    ${note}
+    <div class="install-actions">
+      ${!active && names.length ? `<button class="btn btn-small btn-primary" data-link-batch-assign${disabled}>去启用这 ${names.length} 个</button>` : ''}
+      <div class="install-actions-row">
+        ${!active && failed ? `<button class="btn btn-small" data-link-batch-retry${disabled}>重试未完成项</button>` : ''}
+        ${installDismissButton()}
+      </div>
+    </div>`;
+}
+
+/* 卡片因队列刷新重画时保住焦点：按按钮种类找回来。 */
+function linkBatchFocusKey(element) {
+  const name = ['linkBatchInstall', 'linkBatchRetry', 'linkBatchAssign', 'linkBatchMore', 'installDismiss']
+    .find(key => element.dataset?.[key] !== undefined);
+  return name ? `[data-${name.replace(/[A-Z]/g, letter => '-' + letter.toLowerCase())}]` : '';
+}
+
+async function queueLinkBatch(batch, links, button) {
+  if (!links.length || jobsBlocked()) return;
+  await withBusy(button, '正在加入…', async () => {
+    try {
+      const result = await addToStoreQueue({links: links.map(link => `https://github.com/${link.id}`)});
+      batch.queued = true;
+      // 同一个仓库可能早就在排队，用的是另一种大小写：按后台实际的那一条找进度。
+      links.forEach((link, index) => { link.key = result.links?.[index] || link.key; });
+      applyQueue(result, {force: true});
+    } catch (error) {
+      toast({error_id: error.error_id, text: error.message, tone: 'error', sticky: true});
+    }
+  });
+  if (linkBatch === batch) renderInstallRail();
+}
+
+const installLinkBatch = button => linkBatch && queueLinkBatch(linkBatch, linkBatch.links, button);
+const retryLinkBatch = button => linkBatch && queueLinkBatch(linkBatch, linkBatchFailed(linkBatch), button);
+
+/* 「去启用这 N 个」：刚装好的还不在技能表里就先补读，然后直接打开「启用到…」。 */
+async function assignLinkBatch() {
+  const names = linkBatch ? linkBatchNames(linkBatch) : [];
+  if (!names.length) return;
+  if (names.some(name => !state.skillIndex.get(name))) {
+    try {
+      await refreshTable();
+    } catch (error) {
+      toast({error_id: error.error_id, text: error.message, tone: 'error', sticky: true});
+      return;
+    }
+  }
+  if (!names.some(name => state.skillIndex.get(name))) {
+    toast({text: '技能清单尚未刷新，请稍后重试。', tone: 'error'});
+    return;
+  }
+  if (!currentAgent()) {
+    toast({text: '还没有接入 Agent，接入后才能启用。'});
+    return;
+  }
+  pickInstalledForAssign(names);
+}
+
 $('install-url').addEventListener('input', () => {
   clearTimeout(installInspectTimer);
   installInspectTimer = setTimeout(() => inspectInstall(), 600);
 });
-$('install-url').addEventListener('paste', () => {
+$('install-url').addEventListener('paste', event => {
   clearTimeout(installInspectTimer);
+  // 输入框会吞掉换行，多行粘贴的链接会连成一串；先按原文找链接，找到两个以上就走批量。
+  if (startLinkBatch(event.clipboardData?.getData('text') || '')) {
+    event.preventDefault();
+    return;
+  }
   setTimeout(() => inspectInstall(), 0);
 });
 $('install-url').addEventListener('keydown', event => {
@@ -12338,7 +12903,15 @@ $('install-rail').addEventListener('change', event => {
 $('install-rail').addEventListener('click', event => {
   const button = event.target.closest('button');
   if (!button) return;
-  if (button.dataset.installRetry !== undefined) { clearTimeout(installInspectTimer); inspectInstall(true); }
+  if (button.dataset.linkBatchInstall !== undefined) installLinkBatch(button);
+  else if (button.dataset.linkBatchRetry !== undefined) retryLinkBatch(button);
+  else if (button.dataset.linkBatchAssign !== undefined) assignLinkBatch();
+  else if (button.dataset.linkBatchMore !== undefined) {
+    linkBatch.expanded = button.dataset.linkBatchMore !== 'open';
+    renderInstallRail();
+    $('install-card').querySelector('[data-link-batch-more]')?.focus();
+  }
+  else if (button.dataset.installRetry !== undefined) { clearTimeout(installInspectTimer); inspectInstall(true); }
   else if (button.dataset.installAll !== undefined) installAllReady(button);
   else if (button.dataset.installMore !== undefined) {
     installSummaryExpanded = button.dataset.installMore !== 'open';
@@ -12359,7 +12932,7 @@ function renderInstallSkills(review) {
     if (conflict?.same_content) {
       return `<div>
         <label class="check"><input type="checkbox" data-install-skill="${escape(skill.name)}" disabled> ${escape(skill.name)}</label>
-        <p class="item-note"><span class="tag tag-quiet">${icon('check-circle')}已经装过</span>${hint('这份已经装过了，不用再装。')}</p>
+        <p class="item-note"><span class="tag tag-quiet">${icon('check-circle')}已安装</span>${hint('内容和本机这份一样，不用再装。')}</p>
       </div>`;
     }
     return `<div>
@@ -12370,7 +12943,7 @@ function renderInstallSkills(review) {
   }).join('') || '<p class="item-note">未在此链接中找到技能。</p>';
   const allInstalled = skills.length > 0 && skills.every(skill => conflicts.get(skill.name)?.same_content);
   $('install-message').textContent = !skills.length ? '未在此链接中找到技能。'
-    : allInstalled ? '这些技能都已经装过了'
+    : allInstalled ? '这些技能都已安装'
     : `找到 ${skills.length} 个技能。`;
   renderInstallApply();
   // 焦点落到「安装」上，接着按一下回车就能装；全装过时按钮点不动，焦点留在原来的位置。
@@ -12821,7 +13394,7 @@ async function handleUpdateButton(button) {
   return true;
 }
 
-/* 一次更新一个直接做（能撤销）；一次多个、或飞书整组，先列出来问一句。 */
+/* 更新能撤销，直接做；会盖掉本地修改、或要连飞书工具整组升级时，先列出来问一句。 */
 async function applyUpdates(names, button = null) {
   const review = updateState.review;
   if (!review || updateState.busy || !names.length || jobsBlocked()) return null;
@@ -12854,7 +13427,12 @@ async function applyUpdates(names, button = null) {
       mergeIds[name] = merge.id;
     }
   }
-  if (names.length > 1 || lark) {
+  const overwrites = names.length > 1 && names.some(name => {
+    const row = updateState.rows.get(name);
+    return choices[name] === 'upstream' && (row.local_modified || row.baseline_uncertain)
+      || choices[name] === 'merge' && !mergeIds[name];
+  });
+  if (overwrites || lark) {
     const items = names.map(name => {
       const row = updateState.rows.get(name);
       const notes = [
@@ -13044,7 +13622,7 @@ function renderCleanupFilters(skills) {
 function renderCleanupTabs(allSkills) {
   const nOn = allSkills.filter(skill => skillInUseNow(skill.name)).length;
   const disabled = Boolean(writeBusy) ? ' disabled' : '';
-  renderButtons($('cleanup-tabs'), `<button type="button" class="seg" data-cleanup-tab="on" aria-pressed="${state.cleanupTab === 'on'}"${disabled}>在用<span class="n">${nOn}</span></button>
+  renderButtons($('cleanup-tabs'), `<button type="button" class="seg" data-cleanup-tab="on" aria-pressed="${state.cleanupTab === 'on'}"${disabled}>已启用<span class="n">${nOn}</span></button>
     <button type="button" class="seg" data-cleanup-tab="off" aria-pressed="${state.cleanupTab === 'off'}"${disabled}>未启用<span class="n">${allSkills.length - nOn}</span></button>`, 'data-cleanup-tab');
 }
 
@@ -13072,7 +13650,7 @@ function cleanupRowHtml(skill, locked) {
   return `<tr${selected ? ' class="is-selected"' : ''}${job ? ' class="is-job"' : ''}>
     <td class="col-check"><label class="check-hit"><input type="checkbox" data-cleanup="${escape(skill.name)}"
       aria-label="${escape(label + (job ? '，' + (job.status === 'running' ? '处理中' : '排队中') : ''))}" ${selected ? 'checked' : ''} ${locked || job ? 'disabled' : ''}></label></td>
-    <td><strong>${nameHtml(skill.name)}</strong>${jobNote}${skill.summary ? `<p class="skill-desc">${escape(skill.summary)}</p>` : ''}</td>
+    <td><button type="button" class="cleanup-name" data-open="${escape(skill.name)}">${nameHtml(skill.name)}</button>${jobNote}${skill.summary ? `<p class="skill-desc">${escape(skill.summary)}</p>` : ''}</td>
     <td>${agents}</td>
     <td class="col-num">${tokenText(skill.description_tokens)}</td>
   </tr>`;
@@ -13124,10 +13702,21 @@ function renderCleanup() {
   $('cleanup-token-head').setAttribute('aria-sort', on ? 'descending' : 'none');
   $('cleanup-token-head').title = on ? '按 Token 占用从高到低排列' : '未启用栏按撤下时间从新到旧排列';
   $('cleanup-token-sort').hidden = !on;
-  $('cleanup-rows').innerHTML = !state.table
+  const body = $('cleanup-rows');
+  const scope = JSON.stringify([state.cleanupTab, state.cleanupFilters]);
+  const sameScope = cleanupScope === scope + $('cleanup-search').value;
+  const markup = !state.table
     ? '<tr><td class="empty" colspan="4">正在读取技能列表…</td></tr>'
     : rows.map(skill => cleanupRowHtml(skill, cleanupLocked())).join('')
       || `<tr><td class="empty" colspan="4">${cleanupEmptyHtml()}</td></tr>`;
+  const draw = () => { body.innerHTML = markup; };
+  if (markup === cleanupMarkup) {
+    // 读回来的和眼前一样，不重画；只把没被接受的勾选改回去。
+    for (const input of body.querySelectorAll('input[data-cleanup]')) input.checked = input.defaultChecked;
+  } else if (sameScope) rearrange(body, row => row.querySelector('[data-cleanup]')?.dataset.cleanup, draw); else draw();
+  cleanupMarkup = markup;
+  cleanupScope = scope + $('cleanup-search').value;
+  swapContent(body, scope);
   syncCleanupSelectAll(rows);
   renderCleanupActionBar();
 }
@@ -13156,6 +13745,9 @@ function keepVisibleCleanup() {
   renderCleanup();
 }
 
+let cleanupScope = '';
+let cleanupMarkup = '';
+
 /* 底部托盘：两栏各记各的选择。在用栏说能释放多少 Token；未启用栏说哪几个能恢复。 */
 function renderCleanupActionBar() {
   if (state.page !== 'cleanup') return;
@@ -13171,7 +13763,7 @@ function renderCleanupActionBar() {
     const savings = state.agents.map(agent => {
       const cost = names.filter(name => (state.saved[name] || []).includes(agent.id))
         .reduce((sum, name) => sum + (state.skillIndex.get(name)?.description_tokens || 0), 0);
-      return cost ? `${agent.name} 可释放约 ${tokenText(cost)} Token 开销` : '';
+      return cost ? `${agent.name} 可少占用约 ${tokenText(cost)} Token` : '';
     }).filter(Boolean);
     note = [savings.join('、'), '撤下后保留本地文件，随时可恢复'].filter(Boolean).join('。');
   } else if (!restorable.length) {
@@ -13199,12 +13791,12 @@ function renderCleanupActionBar() {
     buttons: state.cleanupTab === 'on' ? [
       {label: '全部取消', kind: 'btn btn-quiet', disabled: locked, action: () => { state.cleanupSelected.clear(); renderCleanup(); }},
       ...keep,
-      {label: `删除 (${names.length})`, kind: 'btn btn-danger-ink', disabled: locked, action: button => applyCleanupDelete(button)},
-      {label: `确认撤下 (${names.length})`, kind: 'btn btn-primary', disabled: locked, action: button => applyCleanup(button)},
+      {label: `删除 (${names.length})`, kind: 'btn btn-danger-ink is-apart', disabled: locked, action: button => applyCleanupDelete(button)},
+      {label: `撤下 (${names.length})`, kind: 'btn btn-primary', disabled: locked, action: button => applyCleanup(button)},
     ] : [
       {label: '全部取消', kind: 'btn btn-quiet', disabled: locked, action: () => { state.idleSelected.clear(); renderCleanup(); }},
       ...keep,
-      {label: `删除 (${names.length})`, kind: 'btn btn-danger-ink', disabled: locked, action: button => applyCleanupDelete(button)},
+      {label: `删除 (${names.length})`, kind: 'btn btn-danger-ink is-apart', disabled: locked, action: button => applyCleanupDelete(button)},
       {label: `恢复 (${restorable.length})`, kind: 'btn btn-primary', disabled: locked || !restorable.length, action: button => applyCleanupRestore(button)},
     ],
   });
@@ -13238,7 +13830,7 @@ function dropCleanupSelection(names) {
   renderCleanup();
 }
 
-/* 撤下：先请后台核对一遍（依赖、你的文件里提到的位置），确认后再提交任务。 */
+/* 撤下：先请后台核对一遍。能随时恢复，直接做；会影响别的技能、你的文件，或选中的不在眼前时才先问。 */
 async function applyCleanup(button) {
   const skills = [...state.cleanupSelected];
   if (!skills.length || cleanupLocked()) return;
@@ -13251,7 +13843,8 @@ async function applyCleanup(button) {
   }
   const files = new Set((plan.path_warnings || []).map(warning => warning.file));
   const hidden = cleanupHidden(skills);
-  const ok = await confirmDialog({
+  const surprising = hidden.length || files.size || plan.dependency_warnings?.length;
+  const ok = !surprising || await confirmDialog({
     title: '撤下这些技能',
     lines: [`将从全部 Agent 撤下这 ${skills.length} 个技能，保留本地文件，随时可恢复。`,
             cleanupHiddenLine(hidden, '撤下'),
@@ -13320,10 +13913,11 @@ async function applyCleanupDelete(button) {
 async function applyCleanupRestore(button) {
   const skills = [...state.idleSelected].filter(name => cleanupMeta(state.skillIndex.get(name)).withdrawn);
   if (!skills.length || cleanupLocked()) return;
-  const ok = await confirmDialog({
+  const hidden = cleanupHidden(skills);
+  const ok = !hidden.length || await confirmDialog({
     title: '恢复这些技能',
-    lines: [`将按撤下前的分配重新启用这 ${skills.length} 个技能。`, cleanupHiddenLine(cleanupHidden(skills), '恢复')],
-    groups: [{label: '要恢复的技能', items: cleanupConfirmItems(skills, cleanupHidden(skills))}],
+    lines: [`将按撤下前的分配重新启用这 ${skills.length} 个技能。`, cleanupHiddenLine(hidden, '恢复')],
+    groups: [{label: '要恢复的技能', items: cleanupConfirmItems(skills, hidden)}],
     note: '可通过提示条或操作记录撤销本次操作。', okText: '恢复',
   });
   if (!ok) return;
@@ -13377,6 +13971,8 @@ $('cleanup-rows').addEventListener('change', event => {
 });
 
 $('cleanup-rows').addEventListener('click', event => {
+  const open = event.target.closest('[data-open]');
+  if (open) { openDetail(open.dataset.open); return; }
   const row = event.target.closest('tr');
   if (!row || event.target.closest('input, label, button, a')) return;
   const box = row.querySelector('input[data-cleanup]');
@@ -13406,8 +14002,6 @@ function renderLog() {
   </li>`).join('') || `<li><div class="empty">${emptyInner('log', '暂无操作记录', hint('做过分配、更新、清理之后，都会记在这里。'))}</div></li>`;
 }
 
-$('log-refresh').addEventListener('click', event => withBusy(event.currentTarget, '正在刷新…', refreshLog));
-
 $('log-export').addEventListener('click', async () => {
   try {
     await withBusy($('log-export'), '正在导出…', async () => {
@@ -13425,7 +14019,7 @@ $('log-list').addEventListener('click', async event => {
   if (!button) return;
   const id = button.dataset.undo;
   const record = state.logs.find(item => item.id === id);
-  await undoOperation(id, {skills: record?.skills || [], message: record?.message || '', button});
+  await undoOperation(id, {skills: record?.skills || [], message: record?.message || '', button, ask: true});
 });
 
 /* ==================== 诊断与备份页 ==================== */
@@ -13534,7 +14128,7 @@ function renderDiagnostics() {
     <p>${candidate.skills.map(s => escape(s.name)).join('、')}</p>
   </details>`).join('')
   + (data.errors.length ? `<details class="fold fold-inner"><summary>有 ${data.errors.length} 个位置没读完整</summary>
-      <p class="item-note">系统限制或文件读取失败，已保留为“未知”，不会当作空目录。</p>
+      <p class="item-note">系统限制或文件读取失败，已保留为「未知」，不会当作空目录。</p>
       ${data.errors.map(error => `<p class="mono">${pathLabel(error.path)}<br>${escape(error.message)}</p>`).join('')}
     </details>` : '');
 }
@@ -13569,9 +14163,14 @@ function migrationChoices() {
   return (migrationPlan?.agent_catalog || []).map(item => ({id: item.id, name: item.name}));
 }
 
+/* 打开时后台还在找 Agent，名单会边找边长：取消过的勾选要留着，一个都没有时说清楚在等什么。 */
 function renderMigrationChoices() {
-  $('migration-agents').innerHTML = migrationChoices()
-    .map(item => `<label class="check"><input type="checkbox" data-migration-agent="${escape(item.id)}" checked> ${escape(item.name)}</label>`).join('');
+  const choices = migrationChoices();
+  const skipped = new Set([...document.querySelectorAll('[data-migration-agent]:not(:checked)')].map(input => input.dataset.migrationAgent));
+  $('migration-agents').innerHTML = choices
+    .map(item => `<label class="check"><input type="checkbox" data-migration-agent="${escape(item.id)}" ${skipped.has(item.id) ? '' : 'checked'}> ${escape(item.name)}</label>`).join('')
+    || `<p class="item-note" role="status">${state.agentsView?.discovery?.running ? '正在找这台电脑上的 Agent…' : '这台电脑上还没找到 Agent。装好以后重新打开 Skill Pilot，就会列在这里。'}</p>`;
+  $('migration-preview').hidden = !choices.length;
   const groups = state.agentsView?.must_select_together || [];
   $('migration-groups').textContent = groups.map(group => {
     const names = group.map(nameOf);
@@ -13634,7 +14233,7 @@ function renderMigrationStatus() {
     $('migration-done-text').innerHTML = `${icon('check-circle')}<span>整理完成</span>${hint('可在设置的 Agent 页面接入新 Agent。')}`;
   } else {
     renderMigrationChoices();
-    migrationStep('select');
+    if ($('migration-review').hidden && $('migration-select').hidden) migrationStep('select');   // 名单更新不打断正在选、正在核对的
   }
   return migrated;
 }
@@ -13705,13 +14304,13 @@ async function finishMigration(title, result) {
   $('migration-result').textContent = title;
   $('migration-result-detail').textContent = result.message;
   migrationStep('complete');
-  await refreshInventory();
+  refreshInventory({changed: true});
   await refreshAgents().catch(() => {});
   if (renderMigrationStatus()) {
     try {
       await refreshTable();
     } catch (error) {
-      toast({error_id: error.error_id, text: '技能清单读取失败：' + error.message + ' 关掉页面重新打开看板再试。', tone: 'error', sticky: true});
+      toast({error_id: error.error_id, text: '技能清单读取失败：' + error.message + ' 关掉页面，重新打开 Skill Pilot 再试。', tone: 'error', sticky: true});
     }
     await loadCleanup();
   } else {
@@ -13727,12 +14326,6 @@ async function finishMigration(title, result) {
 $('migration-apply').addEventListener('click', async event => {
   const button = event.currentTarget;
   if (!migrationPlan?.write_allowed) return;
-  const ok = await confirmDialog({
-    title: '开始整理',
-    lines: ['将先创建备份，再统一整理各 Agent 的技能库，保留现有技能分配。'],
-    note: '完成后可以还原成现在这样。', okText: '开始整理',
-  });
-  if (!ok) return;
   await runWrite({
     button,
     busyText: '正在整理…',
@@ -13748,39 +14341,41 @@ $('migration-apply').addEventListener('click', async event => {
   });
 });
 
+/* 还原是整库退回：整理之后新装、改过的技能会一起退掉，所以不管从哪儿点，都先说清楚再问。
+   返回是否真的还原了，没还原成时提示里的「撤销」要留着。 */
 async function restoreBackup(id, button = null) {
   const ok = await confirmDialog({
     title: '还原到整理前？',
-    lines: ['将各 Agent 的技能恢复至整理前的状态。'],
-    note: '还原本身也会记在操作记录里。', okText: '还原',
+    lines: ['将各 Agent 的技能恢复至整理前的状态，整理之后装过、改过的技能会一起退掉。'],
+    note: '还原本身也会记在操作记录里。', okText: '还原', danger: true,
   });
   if (!ok) return false;
-  await runWrite({
+  return Boolean(await runWrite({
     button,
     busyText: '正在还原…',
     onError: migrationError,
-    work: async () => {
-      const result = await api('/api/restore', {confirmed: true, backup_id: id});
-      return finishMigration('已还原到整理前', result);
-    },
+    work: async () => finishMigration('已还原到整理前', await api('/api/restore', {confirmed: true, backup_id: id})),
     success: () => ({text: '已经还原到整理前的样子'}),
-  });
-  return true;
+  }));
 }
 
 $('migration-restore').addEventListener('click', event => restoreBackup(backupId, event.currentTarget));
 
-$('migration-backups').addEventListener('click', event => withBusy(event.currentTarget, '正在读取…', async () => {
+$('migration-backups').addEventListener('toggle', async event => {
+  if (!event.currentTarget.open) return;
+  const list = $('migration-backup-list');
+  if (!list.children.length) list.innerHTML = '<p class="item-note" role="status">正在读取…</p>';
   try {
     const saved = await api('/api/backups');
-    $('migration-backup-list').innerHTML = saved.map(backup => `<div class="item-row">
+    list.innerHTML = saved.map(backup => `<div class="item-row">
       <span class="mono">${escape(backup.backup_id)}</span>
       <span class="item-end"><button class="btn btn-small" data-restore-backup="${escape(backup.backup_id)}" ${state.writeAllowed ? '' : 'disabled'}>还原这份备份</button></span>
     </div>`).join('') || '<p class="item-note">暂无整理备份。</p>';
   } catch (error) {
+    list.innerHTML = '';
     migrationError(error);
   }
-}));
+});
 
 $('migration-backup-list').addEventListener('click', event => {
   const button = event.target.closest('[data-restore-backup]');
@@ -13807,38 +14402,16 @@ async function refreshMigrationStatus() {
 /* 首页只用看板已经读到的数据，不新增接口。所有规则都在这一节里，
    下面「需要你看一眼」的 homeTodos() 只读输入、不改页面，方便用 node 单独测试。 */
 
-const HOME_WHO_DEFAULT = '悬停或点击下方 Agent，查看其启用的技能';
-const HOME_GLOW = 'rgba(47, 91, 211, 0.34)';
-const HOME_DOT_BASE = {
-  on: ['rgba(242, 244, 248, 0.9)', '0 0 0 0 rgba(255, 255, 255, 0)'],
-  n1: ['rgba(242, 244, 248, 0.55)', '0 0 0 0 rgba(255, 255, 255, 0)'],
-  idle: ['rgba(242, 244, 248, 0)', 'inset 0 0 0 1.5px rgba(242, 244, 248, 0.38)'],
-};
-
+const HOME_WHO_DEFAULT = '点下方的 Agent，看它启用了哪些技能';
 let homeIntroPlayed = false;    // 这次打开看板后，开场是否已经播过
-let homeIntroDone = false;      // 开场是否播完；鼠标效果等它播完才生效
 let homeIntroPending = false;
 let homeIntroTimeline = null;
-let homeFadeTimeline = null;
 let homeMotionMedia = null;
 let homeMotionOn = false;
-let homeScrollBuilt = false;
-let homeScrollTriggers = [];
-let homeDotSwell = [];
 let homeDots = [];
-let homeDotOffsets = [];
-let homeDotOrigin = [0, 0];
-let homeDotCenters = [];
-let homeMeasureQueued = false;
-let homeMeasureForce = false;
-let homeLayoutEpoch = 0;
-let homeHeroRect = null;
-let homeCtaRect = null;
 let homeAgents = [];
 let homeAgentCards = [];
-let homeClusters = [];
 let homeFocusedAgent = null;
-let homeCleanupAsked = false;
 
 const homeDur = value => homeMotionOn ? value : 0;
 const homeNumber = value => Number(value || 0).toLocaleString('zh-CN');
@@ -13926,6 +14499,19 @@ function homeTodos(input) {
     });
   }
 
+  const fresh = Number(data.new_skills || 0);
+  if (fresh > 0) {
+    items.push({
+      key: 'new-skills',
+      icon: 'inbox',
+      tone: 'warm',
+      title: `发现 ${homeNumber(fresh)} 个还没统一管理的新技能`,
+      text: '统一管理后，可以启用到其他 Agent，也能检查更新。',
+      label: '前往处理',
+      target: 'skills',
+    });
+  }
+
   const review = updates.review;
   const checking = Boolean(updates.starting || review?.running);
   if (checking) {
@@ -13990,19 +14576,6 @@ function homeTodos(input) {
     });
   }
 
-  const withdrawn = Number(data.withdrawn || 0);
-  if (withdrawn > 0) {
-    items.push({
-      key: 'withdrawn',
-      icon: 'undo',
-      tone: 'calm',
-      title: `已有 ${homeNumber(withdrawn)} 个技能处于闲置状态`,
-      text: '已从所有 Agent 中撤下，不再占用上下文，随时可恢复。',
-      label: '查看闲置技能',
-      target: 'cleanup',
-    });
-  }
-
   // 连上团队后不再占一条：团队页在导航里本来就看得到，不算要处理的事。
   if (data.team && !data.team.member) {
     items.push({
@@ -14027,10 +14600,10 @@ function homeTodosInput() {
   return {
     program: {...programUpdate, failedAction: programFailedAction},
     updates: {review: updateState.review, count: updatesCount, starting: updateState.starting, locked: Boolean(writeBusy)},
+    new_skills: new Set((state.table?.new_skills || []).map(skill => skill.name)).size,
     suggested,
     llm_configured: Boolean(state.table?.llm_configured),
     labels_pending: Number(state.table?.labels_pending || 0),
-    withdrawn: (state.cleanup?.withdrawn || []).length,
     team: state.team,
   };
 }
@@ -14040,7 +14613,7 @@ function renderHomeGuide() {
   $('home-guide-title').textContent = fresh ? '首次启动：整理本地技能库' : '技能清单尚未读取';
   $('home-guide-text').textContent = fresh
     ? '将本机已有的分散技能统一归集，一站式管理分配与更新。整理前将自动创建完整备份，随时可一键还原。'
-    : '暂时无法读取技能清单。请前往技能页重试，或重新打开看板。';
+    : '暂时无法读取技能清单。请前往技能页重试，或重新打开 Skill Pilot。';
   $('home-organize').textContent = fresh ? '开始整理技能库 →' : '前往技能管理 →';
 }
 
@@ -14094,7 +14667,7 @@ function renderHomeMap() {
       const kind = totalUsing >= 2 ? 'on' : totalUsing === 1 ? 'n1' : 'idle';
       const label = titleOf(skill.name);
       const allUsing = [...usingAgents, ...usingProjects];
-      const who = allUsing.length ? `使用中：${allUsing.join('、')}` : '暂未分配给任何 Agent 或项目';
+      const who = allUsing.length ? `已启用：${allUsing.join('、')}` : '还没在任何 Agent 或项目启用';
       return `<button type="button" class="home-dot ${kind}" tabindex="-1" data-home-skill="${escape(skill.name)}" data-kind="${kind}" aria-label="${escape(`${label}：${who}`)}"></button>`;
     }).join('');
     return `<div class="home-cluster">
@@ -14102,8 +14675,7 @@ function renderHomeMap() {
       <div class="home-dots">${dots}</div>
     </div>`;
   }).join('');
-  box.setAttribute('aria-label', `${homeNumber(skills.length)} 个技能按分组排列，${homeNumber(inUse)} 个已分配使用`);
-  homeClusters = [...box.querySelectorAll('.home-cluster')];
+  box.setAttribute('aria-label', `${homeNumber(skills.length)} 个技能按分组排列，${homeNumber(inUse)} 个已启用`);
   homeDots = [...box.querySelectorAll('.home-dot')];
   homeFocusedAgent = null;
 }
@@ -14117,16 +14689,17 @@ function renderHomeAgents() {
     return;
   }
   const max = Math.max(1, ...homeAgents.map(agent => agent.tokens));
-  box.innerHTML = homeAgents.map(agent => {
+  box.querySelector('.home-empty')?.remove();
+  renderButtons(box, homeAgents.map(agent => {
     const width = Math.max(agent.tokens ? 2 : 0, agent.tokens / max * 100).toFixed(1);
     return `<button type="button" class="home-agent" data-home-agent="${escape(agent.id)}" style="--c:${agent.color}">
       <span class="home-agent-top"><span class="home-agent-name" title="${escape(agent.name)}"><span class="swatch" aria-hidden="true"></span><span class="home-agent-label">${escape(agent.name)}</span></span>${agent.activation ? `<span class="home-agent-act" title="${escape(agent.activation)}">${escape(agent.activation)}</span>` : ''}</span>
       <span class="home-agent-n">${homeNumber(agent.count)}<small>个技能</small></span>
       <span class="home-bar"><i style="--w:${width}%"></i></span>
-      <span class="home-agent-tok">单次对话开销约 <b>${tokenText(agent.tokens)} Token</b></span>
+      <span class="home-agent-tok">单次对话占用约 <b>${tokenText(agent.tokens)} Token</b></span>
       ${agent.shared.length ? `<span class="home-agent-share">和 ${escape(agent.shared.join('、'))} 共用</span>` : ''}
     </button>`;
-  }).join('');
+  }).join(''), 'data-home-agent');
   homeAgentCards = [...box.querySelectorAll('.home-agent')];
   homeFocusedAgent = null;
 }
@@ -14137,7 +14710,7 @@ function renderHomeTodos() {
   if (!homeVisible) return;
   const box = $('home-todos');
   const items = homeTodos(homeTodosInput());
-  box.innerHTML = items.map(item => {
+  const markup = items.map(item => {
     const action = item.action
       ? `<button type="button" class="home-todo-go" data-home-action="${escape(item.action)}"${item.disabled ? ' disabled' : ''}>${escape(item.label)}${HOME_ARROW}</button>`
       : item.target
@@ -14148,7 +14721,15 @@ function renderHomeTodos() {
       <span class="home-todo-text"><b>${escape(item.title)}</b><span>${escape(item.text)}</span></span>
       ${action}
     </div>`;
-  }).join('') || `<div class="home-done">${icon('check-circle')}<span>所有事项均已处理完毕</span></div>`;
+  }).join('') || `<div class="home-done">${icon('check-circle')}<span>没有要处理的事</span></div>`;
+  // 要处理的事排在下半页，总览里留一个数字入口；只是建议的（接入、配置）不算进去。
+  const due = items.filter(item => item.tone === 'warm').length;
+  const jump = $('home-todo-jump');
+  jump.hidden = !due;
+  if (due) jump.textContent = `${homeNumber(due)} 件事待处理`;
+  if (box.dataset.shown === markup) return;
+  rearrange(box, row => row.dataset.key || 'done', () => { box.innerHTML = markup; });
+  box.dataset.shown = markup;
 }
 
 function homeLogTime(value) {
@@ -14183,42 +14764,28 @@ function renderHome({animate = 'none'} = {}) {
   renderHomeAgents();
   renderHomeTodos();
   renderHomeLog();
-  bindHomePointer();
-  bindHomeAgents();
   ensureHomeMotion();
-  if (homeMotionOn) buildHomeScrollReveal();
-  homePlaceGlow();
   if (animate === 'intro' && !homeIntroPlayed) homeIntroPending = true;
   if (homeIntroPending) {
     homeIntroPending = false;
     if (homeMotionOn) playHomeIntro();
-    else { homeIntroPlayed = true; homeIntroDone = true; homeSetNumbersNow(); }
-  } else if (animate === 'fade') {
-    playHomeFade();
+    else { homeIntroPlayed = true; homeSetNumbersNow(); }
   }
-  requestAnimationFrame(() => { homeMeasureDots(true); refreshHomeScroll(); });
 }
 
-/* 这次打开看板后第一次显示首页：播一次总长不到 2 秒的开场。 */
+/* 这次打开后第一次显示首页：播一次不到 1 秒的开场，从上到下依次就位；一动手就直接到位。 */
 function ensureHomeMotion() {
   if (homeMotionMedia || !window.gsap) return;
   const gsap = window.gsap;
-  if (window.ScrollTrigger) gsap.registerPlugin(window.ScrollTrigger);
   homeMotionMedia = gsap.matchMedia();
   homeMotionMedia.add('(prefers-reduced-motion: no-preference)', () => {
     homeMotionOn = true;
-    buildHomeScrollReveal();
-    return () => {
-      homeMotionOn = false;
-      killHomeScrollReveal();
-    };
+    return () => { homeMotionOn = false; };
   });
   homeMotionMedia.add('(prefers-reduced-motion: reduce)', () => {
     homeMotionOn = false;
     homeIntroPlayed = true;
-    homeIntroDone = true;
     killHomeIntro();
-    killHomeScrollReveal();
     homeSetNumbersNow();
   });
 }
@@ -14226,54 +14793,55 @@ function ensureHomeMotion() {
 function playHomeIntro() {
   if (!window.gsap || !homeMotionOn || !state.table) {
     homeIntroPlayed = true;
-    homeIntroDone = true;
     homeSetNumbersNow();
     return;
   }
   homeIntroPlayed = true;
-  homeIntroDone = false;
   homeSetNumbersZero();
   const gsap = window.gsap;
   const hero = $('home-hero');
-  const glow = hero.querySelector('.home-glow');
-  const skills = state.table.skills || [];
   const inUse = homeInUseCount();
-  const idle = skills.length - inUse;
-  const agents = state.agents.length;
+  const total = (state.table.skills || []).length;
   const labels = [hero.querySelector('.home-eyebrow'), hero.querySelector('.home-big'), $('home-who')].filter(Boolean);
   const stats = [...hero.querySelectorAll('.home-stat')];
   const names = [...hero.querySelectorAll('.home-cluster-name')];
   const bars = homeAgentCards.map(card => card.querySelector('.home-bar i')).filter(Boolean);
+  const input = new AbortController();
   const timeline = gsap.timeline({
-    defaults: {ease: 'power3.out'},
+    // power4.out 和样式里的 --ease 是同一条曲线；播完把写在元素上的样式清掉，后面的悬停、按下照常。
+    defaults: {ease: 'power4.out', duration: 0.36, clearProps: 'transform,opacity'},
     onComplete: () => {
-      homeIntroDone = true;
+      input.abort();
       homeIntroTimeline = null;
-      if (typeof homeMeasureDots === 'function') homeMeasureDots(true);
     },
   });
   homeIntroTimeline = timeline;
-  // 空数组会让 GSAP 在控制台报“target 找不到”，所以先滤掉空的目标。
+  // 空数组会让 GSAP 在控制台报「target 找不到」，所以先滤掉空的目标。
   const addFrom = (targets, vars, position) => {
     const list = (Array.isArray(targets) ? targets : [targets]).filter(Boolean);
     if (list.length) timeline.from(list, vars, position);
   };
-  addFrom(hero, {y: 30, scale: 0.98, autoAlpha: 0, duration: 0.55, ease: 'expo.out'});
-  addFrom(glow, {scale: 0.6, autoAlpha: 0, duration: 0.8, ease: 'power2.out'}, '<0.05');
-  addFrom(labels, {y: 18, autoAlpha: 0, stagger: 0.05, duration: 0.36}, '<0.1');
-  timeline.add(() => homeCountTo($('home-total'), skills.length, 0.8), '<0.05');
-  addFrom(stats, {y: 10, autoAlpha: 0, stagger: 0.04, duration: 0.3}, '<0.12');
+  const spread = (list, amount) => ({amount: Math.min(amount, list.length * 0.04)});
+  addFrom(hero, {y: 12, opacity: 0}, 0);
+  addFrom(labels, {y: 8, opacity: 0, stagger: spread(labels, 0.1)}, 0.06);
   timeline.add(() => {
-    homeCountTo($('home-in-use'), inUse, 0.6);
-    homeCountTo($('home-idle'), idle, 0.6);
-    homeCountTo($('home-agents-n'), agents, 0.6);
-  }, '<0.03');
-  addFrom([hero.querySelector('.home-map-head'), ...names], {y: 10, autoAlpha: 0, stagger: {amount: Math.min(0.24, names.length * 0.02)}, duration: 0.28}, '<0.04');
-  addFrom(homeDots, {scale: 0, autoAlpha: 0, duration: 0.4, ease: 'back.out(2.2)', stagger: {amount: 0.55, from: 'random'}}, '<0.03');
-  addFrom([$('home-note'), $('home-manage')], {y: 12, autoAlpha: 0, stagger: 0.05, duration: 0.3}, '<0.5');
-  addFrom(document.querySelector('#home-agents-sec .home-section-head'), {y: 12, autoAlpha: 0, duration: 0.3}, '<0');
-  addFrom(homeAgentCards, {y: 24, rotationX: -10, transformPerspective: 700, transformOrigin: '50% 0%', autoAlpha: 0, stagger: {amount: Math.min(0.15, Math.max(0, homeAgentCards.length - 1) * 0.05)}, duration: 0.42, ease: 'expo.out'}, '<0.05');
-  addFrom(bars, {scaleX: 0, transformOrigin: 'left center', stagger: {amount: Math.min(0.15, Math.max(0, bars.length - 1) * 0.05)}, duration: 0.5, ease: 'power2.inOut'}, '<0.1');
+    homeCountTo($('home-total'), total, 0.5);
+    homeCountTo($('home-in-use'), inUse, 0.5);
+    homeCountTo($('home-idle'), total - inUse, 0.5);
+    homeCountTo($('home-agents-n'), state.agents.length, 0.5);
+  }, 0.08);
+  addFrom(stats, {y: 6, opacity: 0, stagger: spread(stats, 0.08)}, 0.14);
+  addFrom([hero.querySelector('.home-map-head'), ...names], {opacity: 0, stagger: spread(names, 0.12)}, 0.14);
+  addFrom(homeDots, {opacity: 0, duration: 0.24, stagger: {amount: Math.min(0.26, homeDots.length * 0.01)}}, 0.18);
+  addFrom([$('home-note'), $('home-actions')], {y: 6, opacity: 0, stagger: 0.04}, 0.26);
+  addFrom([document.querySelector('#home-agents-sec .home-section-head'), ...homeAgentCards],
+    {y: 12, opacity: 0, stagger: spread(homeAgentCards, 0.12)}, 0.3);
+  addFrom([...document.querySelectorAll('#page-home .home-lower > section')], {y: 12, opacity: 0, stagger: 0.04}, 0.38);
+  addFrom(bars, {scaleX: 0, transformOrigin: 'left center', stagger: spread(bars, 0.12)}, 0.42);
+  for (const name of ['pointerdown', 'keydown', 'wheel', 'touchmove']) {
+    globalThis.addEventListener?.(name, () => { input.abort(); killHomeIntro(); homeSetNumbersNow(); },
+      {capture: true, passive: true, signal: input.signal});
+  }
 }
 
 function killHomeIntro() {
@@ -14281,173 +14849,9 @@ function killHomeIntro() {
   homeIntroTimeline = null;
   // 直接把还没播完的画面推到终点，别留下半透明或隐藏的元素；不触发中途的数字回调。
   if (timeline) { timeline.progress(1, true); timeline.kill(); }
-  homeIntroDone = true;
-  if (typeof homeMeasureDots === 'function') homeMeasureDots(true);
 }
 
-/* 从别的页面回首页：整体淡入上移 0.35 秒，不重播开场。 */
-function playHomeFade() {
-  if (!window.gsap || !homeMotionOn) return;
-  homeFadeTimeline?.kill();
-  const lower = document.querySelector('#page-home .home-lower');
-  // 下面两栏如果还在屏幕外，交给 ScrollTrigger；否则淡入会让它提前出现，滚到时再闪一下。
-  const targets = [$('home-hero'), $('home-agents-sec'),
-    lower && lower.getBoundingClientRect().top < innerHeight ? lower : null].filter(Boolean);
-  homeFadeTimeline = window.gsap.fromTo(targets,
-    {y: 12, autoAlpha: 0},
-    {y: 0, autoAlpha: 1, duration: 0.35, stagger: 0.02, ease: 'power2.out', overwrite: 'auto'});
-}
-
-/* 下面两栏滚到眼前才出现。只建一次；窗口够高、本来就在眼前时直接显示。 */
-function buildHomeScrollReveal() {
-  if (!homeVisible || homeScrollBuilt || !homeMotionOn || !window.gsap || !window.ScrollTrigger) return;
-  const lower = document.querySelector('#page-home .home-lower');
-  if (!lower) return;
-  homeScrollBuilt = true;
-  if (lower.getBoundingClientRect().top < innerHeight * 0.88) return;
-  const gsap = window.gsap;
-  const trigger = {trigger: lower, start: 'top 88%'};
-  homeScrollTriggers.push(gsap.from([...lower.querySelectorAll('.home-section-head'), ...lower.querySelectorAll('.home-panel')],
-    {y: 28, autoAlpha: 0, stagger: 0.08, duration: 0.45, ease: 'expo.out', scrollTrigger: trigger}));
-  homeScrollTriggers.push(gsap.from(lower.querySelectorAll('.home-todo'),
-    {x: -18, autoAlpha: 0, stagger: 0.06, duration: 0.4, delay: 0.05, scrollTrigger: trigger}));
-  homeScrollTriggers.push(gsap.from(lower.querySelectorAll('.home-log li'),
-    {x: 18, autoAlpha: 0, stagger: 0.06, duration: 0.4, delay: 0.08, scrollTrigger: trigger}));
-}
-
-function killHomeScrollReveal() {
-  for (const tween of homeScrollTriggers) {
-    tween.scrollTrigger?.kill();
-    tween.kill();
-  }
-  homeScrollTriggers = [];
-  homeScrollBuilt = false;
-}
-
-function homeSetScrollEnabled(enabled) {
-  for (const tween of homeScrollTriggers) {
-    const trigger = tween.scrollTrigger;
-    if (!trigger) continue;
-    if (enabled) trigger.enable();
-    else trigger.disable(false);
-  }
-}
-
-function refreshHomeScroll() {
-  if (!homeVisible || !window.ScrollTrigger) return;
-  window.ScrollTrigger.refresh();
-}
-
-/* ---------- 首页的鼠标效果：光斑、鼓起的点、agent 高亮、卡片微倾、按钮吸附 ---------- */
-
-function homePlaceGlow() {
-  const hero = $('home-hero');
-  const glow = hero?.querySelector('.home-glow');
-  if (!hero || !glow || !window.gsap || !hero.offsetWidth) return;
-  window.gsap.set(glow, {
-    left: 0, top: 0, xPercent: -50, yPercent: -50,
-    x: hero.offsetWidth * 0.72, y: hero.offsetHeight * 0.3,
-  });
-  window.gsap.set(hero, {'--glow': HOME_GLOW});
-}
-
-function homeMeasureDots(forceLayout = false) {
-  if (!homeVisible) return;
-  if (!homeDots.length) { homeDotOffsets = []; homeDotCenters = []; return; }
-  const map = $('home-map');
-  if (!map) return;
-  const mapRect = map.getBoundingClientRect();
-  homeDotOrigin = [mapRect.left, mapRect.top];
-  if (forceLayout || homeDotOffsets.length !== homeDots.length) {
-    homeDotOffsets = homeDots.map(dot => {
-      const rect = dot.getBoundingClientRect();
-      return [rect.left + rect.width / 2 - mapRect.left, rect.top + rect.height / 2 - mapRect.top];
-    });
-  }
-  homeDotCenters = homeDotOffsets;
-}
-
-function scheduleHomeMeasure(forceLayout = false) {
-  homeLayoutEpoch += 1;
-  homeHeroRect = null;
-  homeCtaRect = null;
-  if (!homeVisible) return;
-  if (forceLayout) homeMeasureForce = true;
-  if (homeMeasureQueued) return;
-  homeMeasureQueued = true;
-  requestAnimationFrame(() => {
-    const force = homeMeasureForce;
-    homeMeasureQueued = false;
-    homeMeasureForce = false;
-    homeMeasureDots(force);
-  });
-}
-
-function homeDotField(distance) {
-  return 1 + 0.75 * Math.max(0, 1 - distance / 120);
-}
-
-function bindHomePointer() {
-  if (!window.gsap) { homeDotSwell = []; return; }
-  const gsap = window.gsap;
-  homeDotSwell = homeDots.map(dot => {
-    // quickTo 只认单个属性，scale 要拆成横竖两个；静止在 1 的点不再重复触发 tween。
-    const scaleX = gsap.quickTo(dot, 'scaleX', {duration: 0.4, ease: 'power3'});
-    const scaleY = gsap.quickTo(dot, 'scaleY', {duration: 0.4, ease: 'power3'});
-    let last = 1;
-    return value => {
-      if (value === 1 && last === 1) return;
-      if (value !== 1 && Math.abs(value - last) < 0.002) return;
-      last = value;
-      scaleX(value);
-      scaleY(value);
-    };
-  });
-}
-
-function bindHomeAgents() {
-  if (!window.gsap) return;
-  const gsap = window.gsap;
-  for (const card of homeAgentCards) {
-    gsap.set(card, {transformPerspective: 700});
-    const rotateX = gsap.quickTo(card, 'rotationX', {duration: 0.5, ease: 'power3'});
-    const rotateY = gsap.quickTo(card, 'rotationY', {duration: 0.5, ease: 'power3'});
-    const lift = gsap.quickTo(card, 'y', {duration: 0.5, ease: 'power3'});
-    let rect = null;
-    let rectEpoch = -1;
-    let frame = 0;
-    let lastX = 0, lastY = 0;
-    card.addEventListener('pointerenter', () => {
-      rect = card.getBoundingClientRect();
-      rectEpoch = homeLayoutEpoch;
-    });
-    card.addEventListener('pointermove', event => {
-      if (!homeMotionOn || !homeIntroDone) return;
-      lastX = event.clientX;
-      lastY = event.clientY;
-      if (frame) return;
-      frame = requestAnimationFrame(() => {
-        frame = 0;
-        if (!rect || rectEpoch !== homeLayoutEpoch) {
-          rect = card.getBoundingClientRect();
-          rectEpoch = homeLayoutEpoch;
-        }
-        const box = rect;
-        if (!box.width || !box.height) return;
-        rotateY(((lastX - box.left) / box.width - 0.5) * 10);
-        rotateX(-((lastY - box.top) / box.height - 0.5) * 10);
-        lift(-5);
-      });
-    });
-    card.addEventListener('pointerleave', () => {
-      if (frame) { cancelAnimationFrame(frame); frame = 0; }
-      rect = null;
-      rectEpoch = -1;
-      if (!homeIntroDone) return;
-      rotateX(0); rotateY(0); lift(0);
-    });
-  }
-}
+/* ---------- 首页的指向效果：点到的放大，指着的 Agent 点亮它启用的技能 ---------- */
 
 function homeShowTip(dot) {
   const name = dot.dataset.homeSkill || '';
@@ -14458,7 +14862,7 @@ function homeShowTip(dot) {
   ];
   const tip = $('home-tip');
   if (!tip) return;
-  tip.innerHTML = `<b>${escape(skill?.title || name)}</b><span>${escape(using.length ? `使用中：${using.join('、')}` : '暂未分配给任何 Agent 或项目')}</span>`;
+  tip.innerHTML = `<b>${escape(skill?.title || name)}</b><span>${escape(using.length ? `已启用：${using.join('、')}` : '还没在任何 Agent 或项目启用')}</span>`;
   const box = dot.getBoundingClientRect();
   const width = Math.min(280, innerWidth - 16);
   tip.style.left = `${Math.max(8, Math.min(innerWidth - width - 8, box.left + box.width / 2 - width / 2))}px`;
@@ -14478,48 +14882,26 @@ function homeFocusAgent(id) {
   if (id === homeFocusedAgent) return;
   homeFocusedAgent = id;
   const agent = id ? homeAgents.find(item => item.id === id) : null;
-  if (!window.gsap) {
-    $('home-who').textContent = agent
-      ? `${agent.name} 已启用 · 单次对话预占约 ${tokenText(agent.tokens)} Token`
-      : HOME_WHO_DEFAULT;
-    return;
-  }
-  const gsap = window.gsap;
-  const total = homeSkillCount();
-  if (!agent) {
-    if (homeDots.length) gsap.to(homeDots, {
-      opacity: 1, y: 0,
-      backgroundColor: (index, element) => HOME_DOT_BASE[element.dataset.kind]?.[0] || HOME_DOT_BASE.on[0],
-      boxShadow: (index, element) => HOME_DOT_BASE[element.dataset.kind]?.[1] || HOME_DOT_BASE.on[1],
-      duration: homeDur(0.45), stagger: {amount: homeDur(0.2), from: 'end'}, overwrite: 'auto',
-    });
-    gsap.to($('home-hero'), {'--glow': HOME_GLOW, duration: homeDur(0.6), overwrite: 'auto'});
-    homeCountTo($('home-total'), total, 0.7);
-    $('home-who').textContent = HOME_WHO_DEFAULT;
-    return;
-  }
-  const using = new Set((state.table?.skills || [])
+  const hero = $('home-hero');
+  const using = agent && new Set((state.table?.skills || [])
     .filter(skill => (state.saved[skill.name] || []).includes(agent.id))
     .map(skill => skill.name));
-  const hits = homeDots.filter(dot => using.has(dot.dataset.homeSkill));
-  const rest = homeDots.filter(dot => !using.has(dot.dataset.homeSkill));
-  if (rest.length) gsap.to(rest, {
-    opacity: 0.14, y: 0,
-    backgroundColor: (index, element) => HOME_DOT_BASE[element.dataset.kind]?.[0] || HOME_DOT_BASE.on[0],
-    boxShadow: (index, element) => HOME_DOT_BASE[element.dataset.kind]?.[1] || HOME_DOT_BASE.on[1],
-    duration: homeDur(0.35), overwrite: 'auto',
-  });
-  if (hits.length) gsap.to(hits, {
-    opacity: 1, backgroundColor: agent.color,
-    boxShadow: `0 0 0 1px rgba(255, 255, 255, 0.25), 0 0 14px ${homeRgba(agent.color, 0.75)}`,
-    duration: homeDur(0.5), ease: 'power2.out', stagger: {amount: homeDur(0.45)}, overwrite: 'auto',
-  });
-  if (homeMotionOn && hits.length) {
-    gsap.fromTo(hits, {y: 0}, {y: -4, duration: 0.16, ease: 'sine.out', yoyo: true, repeat: 1, stagger: {amount: 0.45}, overwrite: false});
+  // 亮度和颜色的变化交给样式过渡：快速划过几张卡片时，每一步都从眼前的样子接着变。
+  if (agent) {
+    hero.style.setProperty('--hit', agent.color);
+    hero.style.setProperty('--glow', homeRgba(agent.color, 0.42));
+  } else {
+    hero.style.removeProperty('--glow');
   }
-  gsap.to($('home-hero'), {'--glow': homeRgba(agent.color, 0.42), duration: homeDur(0.6), overwrite: 'auto'});
-  homeCountTo($('home-total'), agent.count, 0.7);
-  $('home-who').innerHTML = `<b>${escape(agent.name)}</b> 已启用 · 单次对话预占约 ${tokenText(agent.tokens)} Token`;
+  for (const dot of homeDots) {
+    const hit = Boolean(using?.has(dot.dataset.homeSkill));
+    dot.classList.toggle('is-hit', hit);
+    dot.classList.toggle('is-dim', Boolean(using) && !hit);
+  }
+  homeCountTo($('home-total'), agent ? agent.count : homeSkillCount(), motionMs('base') / 1000);
+  $('home-who').innerHTML = agent
+    ? `<b>${escape(agent.name)}</b> 已启用 · 单次对话占用约 ${tokenText(agent.tokens)} Token`
+    : escape(HOME_WHO_DEFAULT);
 }
 
 function homeOpenGroup(group) {
@@ -14555,27 +14937,17 @@ function homeGoto(target) {
     renderSkillTable();
     return;
   }
-  // 首页「查看闲置技能」直接打开未启用栏，清掉上次留下的搜索和筛选。
-  if (target === 'cleanup') {
-    state.cleanupTab = 'off';
-    for (const key of Object.keys(state.cleanupFilters)) state.cleanupFilters[key] = '';
-    $('cleanup-search').value = '';
-    showPage('cleanup');
-    return;
-  }
   gotoPlace(target);
-}
-
-async function ensureHomeCleanup() {
-  if (state.cleanup || homeCleanupAsked || !state.table || awaitingFirstOrganization()) return;
-  homeCleanupAsked = true;
-  try { await loadCleanup(); } finally { homeCleanupAsked = false; }
 }
 
 /* ---------- 首页的一次性事件：容器不换，里面重画也不用重新绑 ---------- */
 
 $('brand-home').addEventListener('click', () => showPage('home'));
 $('home-manage').addEventListener('click', () => showPage('skills'));
+$('home-todo-jump').addEventListener('click', () => {
+  $('home-todo-sec').scrollIntoView({behavior: prefersReducedMotion() ? 'auto' : 'smooth', block: 'start'});
+  $('home-todo-title').focus({preventScroll: true});
+});
 $('home-organize').addEventListener('click', () => showPage('skills'));
 $('home-log-all').addEventListener('click', () => gotoPlace('settings/log'));
 
@@ -14608,20 +14980,10 @@ $('home-todos').addEventListener('click', event => {
 $('home-map').addEventListener('pointerover', event => {
   const dot = event.target.closest('[data-home-skill]');
   if (dot) homeShowTip(dot);
-  if (!window.gsap || !homeMotionOn) return;
-  const heading = event.target.closest('.home-cluster-name');
-  if (!heading || !homeClusters.length) return;
-  window.gsap.to(homeClusters, {
-    opacity: (index, element) => !heading || element.contains(heading) ? 1 : 0.3,
-    duration: homeDur(0.3), overwrite: 'auto',
-  });
 });
 $('home-map').addEventListener('pointerout', event => {
   const dot = event.target.closest('[data-home-skill]');
   if (dot && !dot.contains(event.relatedTarget)) homeHideTip();
-  if (!event.target.closest('.home-cluster-name')) return;
-  if (!window.gsap || !homeMotionOn || !homeClusters.length) return;
-  window.gsap.to(homeClusters, {opacity: 1, duration: homeDur(0.3), overwrite: 'auto'});
 });
 $('home-agents').addEventListener('pointerover', event => {
   const card = event.target.closest('[data-home-agent]');
@@ -14636,86 +14998,6 @@ $('home-agents').addEventListener('focusout', event => {
   if (!$('home-agents').contains(event.relatedTarget)) homeFocusAgent(null);
 });
 
-let homeMapPointerFrame = 0;
-let homeMapPointerX = 0;
-let homeMapPointerY = 0;
-
-$('home-map-wrap').addEventListener('pointerenter', () => homeMeasureDots(false));
-$('home-map-wrap').addEventListener('pointermove', event => {
-  if (!homeMotionOn || !homeIntroDone) return;
-  homeMapPointerX = event.clientX;
-  homeMapPointerY = event.clientY;
-  if (homeMapPointerFrame) return;
-  homeMapPointerFrame = requestAnimationFrame(() => {
-    homeMapPointerFrame = 0;
-    if (!homeDotOffsets.length) homeMeasureDots(true);
-    const localX = homeMapPointerX - homeDotOrigin[0];
-    const localY = homeMapPointerY - homeDotOrigin[1];
-    for (let index = 0; index < homeDots.length; index++) {
-      const offset = homeDotOffsets[index];
-      if (!offset) continue;
-      const dx = localX - offset[0];
-      const dy = localY - offset[1];
-      const distSq = dx * dx + dy * dy;
-      homeDotSwell[index]?.(distSq >= 14400 ? 1 : homeDotField(Math.sqrt(distSq)));
-    }
-  });
-});
-$('home-map-wrap').addEventListener('pointerleave', () => {
-  if (homeMapPointerFrame) { cancelAnimationFrame(homeMapPointerFrame); homeMapPointerFrame = 0; }
-  if (homeIntroDone) for (const swell of homeDotSwell) swell(1);
-});
-addEventListener('scroll', () => scheduleHomeMeasure(false), {passive: true});
-addEventListener('resize', () => scheduleHomeMeasure(true));
-
-if (window.gsap) {
-  const hero = $('home-hero');
-  const glow = hero.querySelector('.home-glow');
-  const glowX = window.gsap.quickTo(glow, 'x', {duration: 1.1, ease: 'power3'});
-  const glowY = window.gsap.quickTo(glow, 'y', {duration: 1.1, ease: 'power3'});
-  let heroFrame = 0, heroPtrX = 0, heroPtrY = 0;
-  hero.addEventListener('pointerenter', () => { homeHeroRect = hero.getBoundingClientRect(); });
-  hero.addEventListener('pointermove', event => {
-    if (!homeMotionOn) return;
-    heroPtrX = event.clientX;
-    heroPtrY = event.clientY;
-    if (heroFrame) return;
-    heroFrame = requestAnimationFrame(() => {
-      heroFrame = 0;
-      const rect = homeHeroRect || (homeHeroRect = hero.getBoundingClientRect());
-      glowX(heroPtrX - rect.left);
-      glowY(heroPtrY - rect.top);
-    });
-  });
-  hero.addEventListener('pointerleave', () => {
-    if (heroFrame) { cancelAnimationFrame(heroFrame); heroFrame = 0; }
-    homeHeroRect = null;
-  });
-
-  const cta = $('home-manage');
-  const ctaX = window.gsap.quickTo(cta, 'x', {duration: 0.4, ease: 'power3'});
-  const ctaY = window.gsap.quickTo(cta, 'y', {duration: 0.4, ease: 'power3'});
-  let ctaFrame = 0, ctaPtrX = 0, ctaPtrY = 0;
-  cta.addEventListener('pointerenter', () => { homeCtaRect = cta.getBoundingClientRect(); });
-  cta.addEventListener('pointermove', event => {
-    if (!homeMotionOn) return;
-    ctaPtrX = event.clientX;
-    ctaPtrY = event.clientY;
-    if (ctaFrame) return;
-    ctaFrame = requestAnimationFrame(() => {
-      ctaFrame = 0;
-      const rect = homeCtaRect || (homeCtaRect = cta.getBoundingClientRect());
-      ctaX((ctaPtrX - rect.left - rect.width / 2) * 0.35);
-      ctaY((ctaPtrY - rect.top - rect.height / 2) * 0.35);
-    });
-  });
-  cta.addEventListener('pointerleave', () => {
-    if (ctaFrame) { cancelAnimationFrame(ctaFrame); ctaFrame = 0; }
-    homeCtaRect = null;
-    ctaX(0); ctaY(0);
-  });
-}
-
 /* ==================== 启动 ==================== */
 
 function renderFooter() {
@@ -14728,7 +15010,7 @@ function renderFooter() {
 async function refreshProgram() {
   const response = await fetch('/api/runtime/refresh', {method: 'POST', headers});
   if (response.status === 404 || response.status === 405) {
-    toast({text: '本次需要关闭全部看板页面后重开一次，以后程序更新只需刷新。', tone: 'error', sticky: true});
+    toast({text: '这次需要关闭全部 Skill Pilot 页面后重开一次，以后程序更新只需刷新。', tone: 'error', sticky: true});
     return true;
   }
   const change = await response.json();
@@ -14827,7 +15109,7 @@ async function start() {
   try {
     if (renderMigrationStatus()) await refreshTable();
   } catch (error) {
-    toast({error_id: error.error_id, text: '技能清单读取失败：' + error.message + ' 关掉页面重新打开看板再试。', tone: 'error', sticky: true});
+    toast({error_id: error.error_id, text: '技能清单读取失败：' + error.message + ' 关掉页面，重新打开 Skill Pilot 再试。', tone: 'error', sticky: true});
   }
   await logPromise;
   refreshMigrationStatus();
@@ -14865,7 +15147,7 @@ $('diag-errors').addEventListener('click', event => {
 $('diag-copy').addEventListener('click', async () => {
   try {
     await navigator.clipboard.writeText($('diag-text').value);
-    toast({text: '诊断信息已复制。'});
+    showCopied($('diag-copy'));
   } catch {
     $('diag-text').focus(); $('diag-text').select();
     toast({text: '请复制已选中的诊断内容。'});
@@ -15332,7 +15614,8 @@ async function updateFeedbackPreview(options) {
   const previousTicket = feedbackTicket;
   feedbackTicket = '';
   if (!keepShotError) setFeedbackShotError('');
-  $('feedback-send').hidden = true;
+  clearTimeout(feedbackNoteTimer);
+  if (!options?.typed) $('feedback-send').hidden = true;
   $('feedback-send').disabled = true;
   $('feedback-preview').hidden = true;
   if (!feedbackLastPayloadText) {
@@ -15340,8 +15623,10 @@ async function updateFeedbackPreview(options) {
     $('feedback-text').value = '';
     $('feedback-summary').textContent = '';
   }
-  $('feedback-identity').textContent = '正在核对署名与诊断信息…';
-  $('feedback-message').textContent = '';
+  if (!options?.typed) {
+    $('feedback-identity').textContent = '正在核对署名与诊断信息…';
+    $('feedback-message').textContent = '';
+  }
   const note = $('feedback-note').value;
   const attachments = feedbackAttachments.map(({content_type, data}) => ({content_type, data}));
   try {
@@ -15377,6 +15662,7 @@ async function updateFeedbackPreview(options) {
     $('feedback-copy').disabled = $('feedback-export').disabled = false;
   } catch (error) {
     if (sequence !== feedbackSequence) return;
+    $('feedback-send').hidden = true;
     renderFeedbackShots();
     if (feedbackLastPayloadText) {
       $('feedback-text').value = feedbackLastPayloadText;
@@ -15459,16 +15745,21 @@ document.addEventListener('paste', event => {
   addFeedbackFiles(files);
 });
 
-$('feedback-note').addEventListener('input', () => {
+let feedbackNoteTimer = null;
+function feedbackNoteChanged() {
   ++feedbackSequence;
   const oldTicket = feedbackTicket;
   feedbackTicket = '';
   discardFeedbackTicket(oldTicket);
-  $('feedback-send').hidden = true;
-  $('feedback-preview').hidden = false;
+  // 发送按钮留在原处先不能按；停下来半秒，预览自己更新好。
+  $('feedback-send').disabled = true;
+  $('feedback-preview').hidden = !$('feedback-send').hidden;
   $('feedback-copy').disabled = $('feedback-export').disabled = true;
-  $('feedback-message').textContent = '说明已改变，请更新预览后核对。';
-});
+  $('feedback-message').textContent = '正在更新预览…';
+  clearTimeout(feedbackNoteTimer);
+  feedbackNoteTimer = setTimeout(() => { if ($('feedback-dialog').open) updateFeedbackPreview({typed: true}); }, 500);
+}
+$('feedback-note').addEventListener('input', feedbackNoteChanged);
 $('feedback-preview').addEventListener('click', () => updateFeedbackPreview());
 $('feedback-close').addEventListener('click', () => $('feedback-dialog').close());
 function handleFeedbackClose() {
@@ -15558,7 +15849,34 @@ function resetProjectPreview() {
   $('project-preview').innerHTML = '';
   $('project-dialog-error').hidden = true;
   $('project-dialog-error').textContent = '';
-  $('project-dialog-submit').textContent = '下一步：核对';
+  $('project-dialog-submit').textContent = projectDialogState.mode === 'move' ? '更改位置' : '添加';
+}
+
+/* 停下来就自动核对这个文件夹；还没填完时读不到很正常，不报错。 */
+let projectCheckTimer = null;
+function checkProjectPath() {
+  resetProjectPreview();
+  clearTimeout(projectCheckTimer);
+  projectCheckTimer = setTimeout(async () => {
+    const body = projectDialogBody();
+    if (!body || projectDialogState.busy || !$('project-dialog').open) return;
+    try {
+      const plan = await api(`/api/projects/${projectDialogState.mode}/preview`, body);
+      if (!projectDialogState.busy && JSON.stringify(projectDialogBody()) === JSON.stringify(body)) showProjectPlan(plan, body);
+    } catch { /* 按「添加」时再说清楚哪里不对 */ }
+  }, 450);
+}
+
+function projectDialogBody() {
+  const path = $('project-path').value.trim();
+  const name = $('project-name').value.trim();
+  if (!path) return null;
+  return {path, ...(name ? {name} : {}), ...(projectDialogState.mode === 'move' ? {project: projectDialogState.projectId} : {})};
+}
+
+function showProjectPlan(plan, body) {
+  projectDialogState.preview = {plan, body};
+  resize($('project-dialog').querySelector('.dialog-body'), 'height', () => renderProjectPreview(plan));
 }
 
 function openProjectDialog(mode = 'add', projectId = '') {
@@ -15586,7 +15904,7 @@ function renderProjectPreview(plan) {
   const managed = (plan.copies || []).filter(c => c.state === 'managed').length;
   const diffs = (plan.copies || []).filter(c => c.state === 'different').length;
   const others = (plan.copies || []).filter(c => c.state === 'identical' || c.state === 'project_only').length;
-  if (managed) lines.push(`<p>发现 ${managed} 个已指向技能库的入口，将自动纳管。</p>`);
+  if (managed) lines.push(`<p>发现 ${managed} 个已经在用技能库的技能，会一起管理。</p>`);
   if (diffs) lines.push(`<p class="project-preview-warn">发现 ${diffs} 个与技能库内容不同的项目副本，添加后可核对处理，原文件保持不动。</p>`);
   else if (others) lines.push(`<p>发现 ${others} 个项目内独立技能副本，将保留原文件不动。</p>`);
   for (const warning of plan.warnings || []) {
@@ -15594,37 +15912,38 @@ function renderProjectPreview(plan) {
   }
   box.innerHTML = lines.join('');
   box.hidden = false;
-  $('project-dialog-submit').textContent = projectDialogState.mode === 'move' ? '确认更改' : '确认添加';
 }
 
 async function submitProjectDialog(event) {
   event.preventDefault();
   if (projectDialogState.busy) return;
-  const rawPath = $('project-path').value.trim();
-  const rawName = $('project-name').value.trim();
+  const body = projectDialogBody();
   const errEl = $('project-dialog-error');
   errEl.hidden = true;
-  if (!rawPath) {
+  if (!body) {
     errEl.textContent = '请填写项目文件夹的位置。';
     errEl.hidden = false;
     $('project-path').focus();
     return;
   }
   const mode = projectDialogState.mode;
-  const body = {path: rawPath, ...(rawName ? {name: rawName} : {})};
-  if (mode === 'move') body.project = projectDialogState.projectId;
   const submitBtn = $('project-dialog-submit');
   projectDialogState.busy = true;
   submitBtn.disabled = true;
   try {
-    if (!projectDialogState.preview) {
-      const plan = await api(`/api/projects/${mode}/preview`, body);
-      projectDialogState.preview = {plan, body};
-      renderProjectPreview(plan);
-    } else {
-      const {plan, body: prevBody} = projectDialogState.preview;
+    const seen = JSON.stringify(projectDialogState.preview?.body) === JSON.stringify(body);
+    if (!seen) showProjectPlan(await api(`/api/projects/${mode}/preview`, body), body);
+    const {plan, body: prevBody} = projectDialogState.preview;
+    // 有要先知道的事（内容不同的副本、提醒）而人还没看到时停一下；其余一次做完。
+    const surprise = (plan.warnings || []).length || (plan.copies || []).some(copy => copy.state === 'different');
+    if (seen || !surprise) {
       const result = await runWrite({
         button: submitBtn,
+        onError: error => {
+          errEl.textContent = error.message || '没有完成，请核对位置后重试。';
+          errEl.hidden = false;
+          projectDialogState.preview = null;   // 情况可能变了，下次重新核对
+        },
         busyText: mode === 'move' ? '正在更改…' : '正在添加…',
         work: async () => {
           const applied = await api(`/api/projects/${mode}/apply`, {
@@ -15638,7 +15957,7 @@ async function submitProjectDialog(event) {
         },
         success: applied => ({
           text: mode === 'move' ? `已更新项目「${applied.project?.name || ''}」位置。` : `已添加项目「${applied.project?.name || ''}」。`,
-          undo: applied.id ? undoBtn => undoOperation(applied.id, {message: mode === 'move' ? '已撤销更改项目位置。' : '已撤销添加项目。', button: undoBtn}) : null,
+          undo: applied.id ? undoBtn => undoOperation(applied.id, {message: `${mode === 'move' ? '更改位置' : '添加项目'}「${applied.project?.name || ''}」`, button: undoBtn}) : null,
         }),
       });
       if (result) $('project-dialog').close();
@@ -15660,11 +15979,11 @@ async function removeProject(projectId, button = null) {
     const ok = await confirmDialog({
       title: `不再管理「${project.name}」`,
       lines: [
-        '将取消此项目的托管登记，并自动清理项目内指向技能库的入口。',
-        '项目自身的源码、配置和独立技能文件都会保持原样，不会被删除。',
+        '项目会从 Skill Pilot 里移除，从技能库启用到这里的技能一并撤下。',
+        '项目文件夹本身，以及它自带的技能，都不会动。',
         ...(plan.warnings || []),
       ],
-      note: '操作前会自动备份登记信息，可在操作记录中随时撤销。',
+      note: '之后可以在操作记录里撤销。',
       okText: '不再管理',
     });
     if (!ok) return;
@@ -15683,7 +16002,7 @@ async function removeProject(projectId, button = null) {
       },
       success: result => ({
         text: `已停止管理项目「${project.name}」。`,
-        undo: result.id ? undoBtn => undoOperation(result.id, {message: '已恢复项目登记。', button: undoBtn}) : null,
+        undo: result.id ? undoBtn => undoOperation(result.id, {message: `不再管理「${project.name}」`, button: undoBtn}) : null,
       }),
     });
   } catch (error) {
@@ -15784,39 +16103,44 @@ async function applyProjectCopies() {
   renderProjectCopyApply();
   const applyBtn = $('project-copy-apply');
   try {
-    await runWrite({
+    const result = await runWrite({
       button: applyBtn,
+      onError: error => { $('project-copy-message').textContent = error.message || '处理副本未能完成，请重试。'; },
       busyText: '正在处理…',
       work: async () => {
-        let lastResult = null;
-        for (let i = 0; i < selected.length; i++) {
+        const done = [];
+        try { for (let i = 0; i < selected.length; i++) {
           const item = selected[i];
           const fresh = i === 0 ? item : await api('/api/projects/copy/preview', {
             project: projectCopyState.projectId,
             entry: item.entry,
             choice: item.choice,
           });
-          lastResult = await api('/api/projects/copy/apply', {
+          const applied = await api('/api/projects/copy/apply', {
             project: projectCopyState.projectId,
             entry: item.entry,
             choice: item.choice,
             revision: fresh.revision,
             confirmed: true,
           });
+          if (applied?.id) done.unshift(applied.id);   // 撤销时从最后一处往回退
+        } } catch (error) {
+          if (done.length) error.message = `前 ${done.length} 个已处理，其余没有动：${error.message}`;
+          throw error;
+        } finally {
+          await refreshTable(true);
         }
-        await refreshTable(true);
-        return lastResult;
+        return {ids: done};
       },
       success: result => ({
         text: `已处理 ${selected.length} 个项目技能副本。`,
-        undo: selected.length === 1 && result?.id
-          ? undoBtn => undoOperation(result.id, {message: '已撤销副本切换。', button: undoBtn})
+        undo: result.ids.length
+          ? undoBtn => undoOperation(result.ids, {message: '处理项目技能副本', button: undoBtn})
           : null,
       }),
     });
-    $('project-copy-dialog').close();
-  } catch (error) {
-    $('project-copy-message').textContent = error.message || '处理副本未能完成，请重试。';
+    // 没做成时窗口留着，选好的不用重来。
+    if (result) $('project-copy-dialog').close();
   } finally {
     projectCopyState.busy = false;
     renderProjectCopyApply();
@@ -15826,8 +16150,8 @@ async function applyProjectCopies() {
 $('project-add-btn')?.addEventListener('click', () => openProjectDialog('add'));
 $('project-empty-add')?.addEventListener('click', () => openProjectDialog('add'));
 $('project-dialog-cancel')?.addEventListener('click', () => $('project-dialog').close());
-$('project-path')?.addEventListener('input', resetProjectPreview);
-$('project-name')?.addEventListener('input', resetProjectPreview);
+$('project-path')?.addEventListener('input', checkProjectPath);
+$('project-name')?.addEventListener('input', checkProjectPath);
 $('project-dialog')?.querySelector('form')?.addEventListener('submit', submitProjectDialog);
 $('project-copy-close')?.addEventListener('click', () => $('project-copy-dialog').close());
 $('project-copy-list')?.addEventListener('change', event => {
@@ -15840,3 +16164,6 @@ $('project-copy-list')?.addEventListener('change', event => {
   }
 });
 $('project-copy-apply')?.addEventListener('click', applyProjectCopies);
+
+// 脚本完整跑到这里：下次再加载不全时，可以重新自动刷新一次（见 diagnostics.js）。
+try { sessionStorage.removeItem('reloaded-for-script'); } catch { /* 没有存储也不影响使用 */ }

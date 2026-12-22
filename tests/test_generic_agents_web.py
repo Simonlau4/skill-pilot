@@ -207,12 +207,12 @@ class AgentWebTests(unittest.TestCase):
         view = self.request('/api/agents')[1]
         self.assertFalse(view['discovery']['running'])
         self.assertTrue(view['discovery']['checked_at'])
-        self.assertEqual(view['discovery']['message'], '发现 1 个新 agent')
+        self.assertEqual(view['discovery']['message'], '发现 1 个新 Agent')
         self.assertIn('workbuddy', [a['id'] for a in view['suggested']])
         self.request('/api/agents/scan', {})
         self.server.agents_thread.join(3)
         again = self.request('/api/agents')[1]
-        self.assertEqual(again['discovery']['message'], '没有更多新的 agent')
+        self.assertEqual(again['discovery']['message'], '没有更多新的 Agent')
         self.assertIn('workbuddy', [a['id'] for a in again['suggested']])
         self.assertEqual(self.fingerprint(), original)
         reopened = Dashboard({'home': str(self.home), 'deferred': True})
@@ -259,7 +259,7 @@ class AgentWebTests(unittest.TestCase):
         self.server.agents_thread.join(3)
         view = self.request('/api/agents')[1]
         self.assertEqual(view['suggested'], [])
-        self.assertEqual(view['discovery']['message'], '检查完成，没有发现新的 agent')
+        self.assertEqual(view['discovery']['message'], '检查完成，没有发现新的 Agent')
 
     def test_background_check_and_agent_view_do_not_scan_skill_contents(self):
         with patch('skill_pilot.scan.scan', side_effect=AssertionError('full scan')), \

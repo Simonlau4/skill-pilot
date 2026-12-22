@@ -930,6 +930,8 @@ class ActivationReminderStaticTests(unittest.TestCase):
             block(app, 'async function undoOperation('),
             block(app, 'function setToastReminder('),
             block(app, 'function syncToastReminders('),
+            'const TOAST_MAX = 3;',
+            block(app, 'function showToast('),
             block(app, 'function toast('),
             block(app, 'function finishJobs('),
         ]
@@ -1044,6 +1046,8 @@ const document = {createElement: makeEl};
 const $ = id => id === 'toasts' ? toastsContainer : makeEl('div');
 function autoDismiss(item, delay) { dismissDelays.push(delay); }
 function appendFeedback() {}
+const rearrange = (box, keyOf, change) => change();
+const takeAway = item => item.remove();
 
 toast({text: '普通完成'});
 assert.equal(toastsContainer.children[0].className, 'toast');
@@ -1161,7 +1165,9 @@ assert.doesNotMatch(toastsContainer.children[0].querySelector('.toast-reminder')
 const undoApiCalls = [];
 let confirmHook = async () => true;
 let tableHook = null;
-async function confirmDialog(opts) { return await confirmHook(opts); }
+let logHook = null;
+let confirmCalls = 0;
+async function confirmDialog(opts) { confirmCalls += 1; return await confirmHook(opts); }
 async function runWrite({work}) { return await work(); }
 async function refreshEverything() {}
 async function refreshUpdates() {}
@@ -1171,7 +1177,10 @@ function renderJobAvailability() {}
 function scheduleJobsPoll() {}
 function stopJobsPolling() {}
 async function api(path, body) {
-  if (path === '/api/log') return [];
+  if (path === '/api/log') {
+    if (logHook) await logHook();
+    return [];
+  }
   if (path === '/api/table') {
     if (tableHook) await tableHook();
     return {revision: 'rev-1'};
@@ -1244,7 +1253,8 @@ async function api(path, body) {
   await initUndoneToast._undoButton.click();
   assert.deepEqual(undoApiCalls, ['op9a']);
 
-  // 7d. While undo confirmDialog is OPEN, op10b becomes undone (partial) -> after user confirms, ONLY op10a is submitted!
+  // 撤销从提示条和任务卡片上按一下就做，不再先问；下面几处的等待换成按下以后读操作记录的那一刻。
+  // 7d. While undo waits for /api/log, op10b becomes undone (partial) -> ONLY op10a is submitted!
   const jobDuringConfirm = {
     id: 'j10', kind: 'assignment', status: 'done', summary: '调整分配',
     message: '将给 新对话工具 加 1 个、将给 扩展工具 加 1 个',
@@ -1261,9 +1271,11 @@ async function api(path, body) {
   finishJobs([jobDuringConfirm]);
   const confirmRaceToast = toastsContainer.children[0];
   let resolveConfirm;
-  confirmHook = () => new Promise(resolve => { resolveConfirm = resolve; });
+  confirmCalls = 0;
+  logHook = () => new Promise(resolve => { resolveConfirm = resolve; });
   undoApiCalls.length = 0;
   const pendingClick = confirmRaceToast._undoButton.click();
+  await new Promise(setImmediate);
   state.jobs = [{...jobDuringConfirm, undone_operations: ['op10b']}];
   syncToastReminders();
   state.jobs = [];
@@ -1272,7 +1284,7 @@ async function api(path, body) {
   await pendingClick;
   assert.deepEqual(undoApiCalls, ['op10a']);
 
-  // 7e. While undo confirmDialog is OPEN, ALL remaining ops become undone -> after user confirms, ZERO /api/undo calls!
+  // 7e. While undo waits for /api/log, ALL remaining ops become undone -> ZERO /api/undo calls!
   const jobAllUndoneConfirm = {
     id: 'j10e', kind: 'assignment', status: 'done', summary: '调整分配',
     message: '将给 新对话工具 加 1 个、将给 扩展工具 加 1 个',
@@ -1284,16 +1296,16 @@ async function api(path, body) {
   toastsContainer.children = [];
   finishJobs([jobAllUndoneConfirm]);
   const allUndoneRaceToast = toastsContainer.children[0];
-  confirmHook = () => new Promise(resolve => { resolveConfirm = resolve; });
   undoApiCalls.length = 0;
   const pendingAllUndone = allUndoneRaceToast._undoButton.click();
+  await new Promise(setImmediate);
   state.jobs = [{...jobAllUndoneConfirm, undone_operations: ['op10c', 'op10d']}];
   syncToastReminders();
   resolveConfirm(true);
   await pendingAllUndone;
   assert.deepEqual(undoApiCalls, []);
 
-  // 7f. Clicking Undo from a JOB CARD (no reminderSource): while confirmDialog is open,
+  // 7f. Clicking Undo from a JOB CARD (no reminderSource): while undo waits for /api/log,
   //     applyJobs poll reports op11b undone, THEN card is cleared AND logs are empty -> global state.undoneOps
   //     keeps op11b skipped and submits ONLY op11a!
   const cardJob = {
@@ -1305,15 +1317,32 @@ async function api(path, body) {
   state.jobs = [cardJob];
   state.logs = [];
   toastsContainer.children = [];
-  confirmHook = () => new Promise(resolve => { resolveConfirm = resolve; });
   undoApiCalls.length = 0;
   const pendingCardUndo = undoJob(cardJob);
+  await new Promise(setImmediate);
   applyJobs({items: [{...cardJob, undone_operations: ['op11b']}], version: 10, blocked: ''}, {force: true});
   applyJobs({items: [], version: 11, blocked: ''}, {force: true});
   state.logs = [];
   resolveConfirm(true);
   await pendingCardUndo;
   assert.deepEqual(undoApiCalls, ['op11a']);
+  assert.equal(confirmCalls, 0, '提示条和任务卡片上的撤销不再先问');
+  logHook = null;
+
+  // 7f2. 操作记录里撤销旧操作仍先问一次：问的时候那一处被别处撤销了，确认后不再重复提交；取消则什么都不做。
+  state.jobs = [];
+  confirmHook = () => new Promise(resolve => { resolveConfirm = resolve; });
+  undoApiCalls.length = 0;
+  const askedUndo = undoOperation(['op14a', 'op14b'], {ask: true});
+  await new Promise(setImmediate);
+  assert.equal(confirmCalls, 1);
+  state.undoneOps.add('op14b');
+  resolveConfirm(true);
+  await askedUndo;
+  assert.deepEqual(undoApiCalls, ['op14a']);
+  confirmHook = async () => false;
+  assert.equal(await undoOperation('op15', {ask: true}), false);
+  assert.deepEqual(undoApiCalls, ['op14a']);
   confirmHook = async () => true;
 
   // 7g. Partial undo arrives WHILE awaiting /api/table (after confirm, right before /api/undo):

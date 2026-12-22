@@ -2303,7 +2303,7 @@ def install(home, key, member_id=None):
                     skill['base_normalized_tree_sha'] = git_tree(home / '.skill-pilot/bases' / name)
             return names, names, {'installed': names, 'reuse': pending['reuse']}
         try:
-            outcome = operations._run(home, registry, agents, expected, '从团队商店装上了「' + title + '」', mutate)
+            outcome = operations._run(home, registry, agents, expected, '从团队商店安装了「' + title + '」', mutate)
         except AlreadyInstalled:
             return existing
         installed_rows = [rows[n] for n in sorted(pending['rows']) if n in rows]
@@ -2693,10 +2693,10 @@ def update_listing(home, name, connection):
     if result['errors']:
         raise ValueError('；'.join(row['name'] + '：' + row['reason'] for row in result['errors']))
     if len(result['listings']) != 1 or result['listings'][0]['name'] != name:
-        raise ValueError('有新增的前置依赖需要核对，请单独点击这个技能的“上架新版”。')
+        raise ValueError('有新增的前置依赖需要核对，请单独点击这个技能的「上架新版」。')
     row = result['listings'][0]
     if row['files']['blocked'] or not row['version']:
-        raise ValueError('技能文件不能完整上传，请单独点击“上架新版”查看原因。')
+        raise ValueError('技能文件不能完整上传，请单独点击「上架新版」查看原因。')
     # Omitting packs preserves the hub's current packs, including concurrent edits.
     saved.pop('packs', None)
     if owned[name]['source'].get('version') == row['version']:
@@ -2759,7 +2759,7 @@ def listings_remove(home, names, confirmed=True, replaced_by=None, replacement_n
         elif not existing_links:
             raise ValueError('填写替代说明时，请同时指定推荐替代的新技能。')
     if not confirmed:
-        message = f'将从分享站下架 {len(names)} 个技能：' + '、'.join(sorted(names)) + '。同事已经装上的不受影响。'
+        message = f'将从分享站下架 {len(names)} 个技能：' + '、'.join(sorted(names)) + '。同事已经安装的不受影响。'
         if replaced_by:
             target_title = rows[replaced_by].get('title', replaced_by)
             message += f'同时关联推荐替代技能「{target_title}」' + (f'（{replacement_note}）' if replacement_note else '') + '。'
@@ -3090,8 +3090,8 @@ def find(home, name, author=None):
             **({'replaces': replaces} if replaces else {}),
             **({'replacement_note': replacement_note} if replacement_note else {}),
             **({'replaced_local': replaced_local} if replaced_local else {}),
-            'message': f'将从团队商店装上「{title}」（{base_result["author"]} 上架）' +
-                       ('，一起装上它需要的 ' + '、'.join(extra) if extra else '') + '。'}
+            'message': f'将从团队商店安装「{title}」（{base_result["author"]} 上架）' +
+                       ('，一起安装它需要的 ' + '、'.join(extra) if extra else '') + '。'}
 
 
 def _resolve_replace_actions(replaced_local, raw_actions):
@@ -3132,7 +3132,7 @@ def _resolve_replace_actions(replaced_local, raw_actions):
 def install_named(home, name, author=None, agents=(), confirmed=False, replace_actions=None):
     agents = list(dict.fromkeys(agents))
     if not set(agents) <= set(operations.load(home)[2]):
-        raise ValueError('请选择已接入的 agent，可以先运行 skill-pilot status 查看编号。')
+        raise ValueError('请选择已接入的 Agent，可以先运行 skill-pilot status 查看编号。')
     plan = find(home, name, author)
     plan['agents'] = agents
     replaced_local = plan.get('replaced_local', [])
@@ -3147,7 +3147,7 @@ def install_named(home, name, author=None, agents=(), confirmed=False, replace_a
     if agents:
         plan['message'] += '然后分配给 ' + '、'.join(agents) + '，会一起带上它需要的技能。'
     elif plan['installed']:
-        plan['message'] += '只装进技能库，暂不分配给 agent；要直接用，加 --agent <编号>。'
+        plan['message'] += '只装进技能库，暂不分配给 Agent；要直接用，加 --agent <编号>。'
     if replaced_local:
         old_titles = '、'.join(item['title'] for item in replaced_local)
         plan['message'] += f'本机已装有被替代的旧版：{old_titles}。'

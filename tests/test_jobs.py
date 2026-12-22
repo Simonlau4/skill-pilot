@@ -836,7 +836,7 @@ class JobTests(unittest.TestCase):
 
     def test_sync_rollback_stops_waiting_jobs_before_releasing_write_lock(self):
         entered, release = threading.Event(), threading.Event()
-        def rollback(*args):
+        def rollback(*args, **kw):
             entered.set()
             release.wait(8)
             raise operations.RollbackError('自动恢复失败')

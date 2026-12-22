@@ -113,7 +113,7 @@ class TeamCommandTests(unittest.TestCase):
         self.assertEqual(team.find(self.home, 'acme-local', author='示例成员 A')['installed'], [])
         before = self.library(self.other)
         with patch.object(team, 'install', side_effect=AssertionError('must not install')):
-            with self.assertRaisesRegex(ValueError, '已接入的 agent'):
+            with self.assertRaisesRegex(ValueError, '已接入的 Agent'):
                 team.install_named(self.other, '示例本地技能', agents=['codex'], confirmed=True)
             preview = team.install_named(self.other, '示例本地技能', agents=['claude'])
         self.assertTrue(preview['needs_confirmation'])
@@ -216,8 +216,8 @@ class LocalInstallTests(unittest.TestCase):
     def test_agent_roots_store_and_folders_without_skills_are_refused(self):
         self.skill('.claude/skills/fresh', 'fresh')
         (self.home / 'Empty folder').mkdir()
-        for folder, message in ((self.home / '.claude/skills/fresh', '收编'), (self.home / '.codex/skills/other', '统一仓库'),
-                                (self.home / '.skill-pilot/store/other', '统一仓库'), (self.home / 'Empty folder', 'SKILL.md'),
+        for folder, message in ((self.home / '.claude/skills/fresh', '统一管理'), (self.home / '.codex/skills/other', '技能库'),
+                                (self.home / '.skill-pilot/store/other', '已经在技能库里'), (self.home / 'Empty folder', 'SKILL.md'),
                                 (self.home / 'Missing', '找不到')):
             with self.assertRaisesRegex(ValueError, message):
                 operations.inspect_local(folder, self.home)

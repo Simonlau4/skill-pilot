@@ -121,6 +121,7 @@ function createElement(tag) {
     remove(name) {
       node.className = node.className.split(/\s+/).filter(part => part && part !== name).join(' ');
     },
+    contains(name) { return node.className.split(/\s+/).includes(name); },
   };
   node.hasAttribute = name => node.attrs.has(name);
   node.setAttribute = (name, value) => {

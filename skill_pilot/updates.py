@@ -70,7 +70,7 @@ def skill_state(home, name, skill):
 
 
 UNCHECKED_REASONS = {
-    'self_made': ('自制技能', '来源已标为“自制”，由你自行维护，不检查外部更新。如有外部原版，需先核对来源。'),
+    'self_made': ('自制技能', '来源已标为「自制」，由你自行维护，不检查外部更新。如有外部原版，需先核对来源。'),
     'local': ('本机维护', '来源是本机源码或本机文档，需从本机原稿维护，不检查外部更新。'),
     'unknown': ('来源未记录', '没有记录可用于检查更新的来源；需先找到原作者的来源并补记。'),
     'unsupported': ('暂不支持检查', '已记录来源，但当前不支持从该来源检查更新；需到原来源核对版本。'),
@@ -398,7 +398,7 @@ def set_watch(name, mode, expected=None, home=None, confirmed=False):
         raise ValueError('请选择照常提醒、只看说明，或先不提醒。')
     home, registry, agents = operations.load(home)
     if not isinstance(name, str) or name not in registry['skills']:
-        raise ValueError('这个技能不在登记表里，请刷新后再选。')
+        raise ValueError('技能库里没有这个技能，请刷新后再选。')
     def mutate(current, checked):
         skill = current['skills'][name]
         if mode == 'all':
