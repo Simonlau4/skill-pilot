@@ -42,6 +42,7 @@ ACTIVITY_UNSUPPORTED_COOLDOWN = 3600
 OPEN_PAGE_TIMEOUT = 24 * 3600
 ACTIVE_JOBS = {'waiting', 'running'}
 TEAM_JOBS = {'team_install', 'github_install'}
+GITHUB_LINK_LIMIT = 20   # 一次粘贴最多装这么多个链接
 DEMO_SANDBOX = 'allow-scripts allow-same-origin'
 DEMO_PAGE = ('<!doctype html><html lang="zh-CN"><head><meta charset="utf-8">'
              '<meta name="viewport" content="width=device-width, initial-scale=1"><title>成品演示</title>'
@@ -204,6 +205,8 @@ def job_parameters(body):
         if not text(body.get('repository')):
             raise JobInputError('请选择要安装的 GitHub 最近热门仓库。')
         result['repository'] = body['repository']
+        if body.get('link') is True:
+            result['link'] = True   # 用户粘贴的链接，不限于最近热门
         return result
     if kind == 'assignment':
         value = body.get('changes')
@@ -660,7 +663,7 @@ class Dashboard(ThreadingHTTPServer):
         return review
 
     def team_queue_status(self):
-        fields = {'id', 'kind', 'key', 'name', 'title', 'repository', 'status', 'message', 'installed', 'reuse',
+        fields = {'id', 'kind', 'key', 'name', 'title', 'repository', 'link', 'status', 'message', 'installed', 'reuse',
                   'skipped', 'operation', 'tag', 'pack', 'pack_title', 'error_id',
                   'replaced_local', 'replacement_note', 'replace_revision', 'replace_review'}
         with self.jobs_lock:
@@ -745,6 +748,9 @@ class Dashboard(ThreadingHTTPServer):
             if kind == 'github_install':
                 repository = parameters['repository']
                 title = (team_info or {}).get('title') or repository
+                if parameters.get('link'):
+                    item['link'] = True
+                    if (team_info or {}).get('tag_name'): item['_tag_name'] = team_info['tag_name']
                 item.update(key='github:' + repository, repository=repository, title=title,
                             summary='安装「' + title + '」', installed=[], reuse=[], skipped=[], operation=None,
                             message='等待安装。')
@@ -791,6 +797,8 @@ class Dashboard(ThreadingHTTPServer):
             parameters = job_parameters(parameters)
             if parameters['kind'] != 'github_install':
                 return self._add_job(parameters, previous, previous)
+        if parameters.get('link'):
+            return self._queue_github_link(parameters['repository'])
         return self.queue_github(parameters['repository'])
 
     def clear_jobs(self, team_only=False):
@@ -865,6 +873,53 @@ class Dashboard(ThreadingHTTPServer):
             previous = next((i for i in self.team_queue if i['key'] == 'github:' + repository
                              and i['status'] not in ACTIVE_JOBS), None)
             return self._add_job(parameters, previous, {'title': title})
+
+    def _queue_github_link(self, identifier):
+        """Queues one pasted GitHub link (a repository or one of its folders); returns the public job."""
+        with self.github_digests.lock:
+            digest = (self.github_digests.cache.get(identifier, {}).get('digest') or {}).get('title')
+        repository, _, folder = identifier.partition('/tree/')
+        title = digest or (repository + ' · ' + folder.rsplit('/', 1)[-1] if folder else repository)
+        tag = folder.rsplit('/', 1)[-1] if folder and not digest else None   # 文件夹链接用文件夹名作标签
+        with self.jobs_lock:
+            self._accept_jobs()
+            # 同一个仓库（不分大小写）已在队列里排着或正在装，就不再加；装完或失败的那条由这次替换。
+            same = [i for i in self.team_queue if i.get('key', '').casefold() == ('github:' + identifier).casefold()]
+            active = next((i for i in same if i['status'] in ACTIVE_JOBS), None)
+            if active:
+                return {'job': self.public_job(active), 'duplicate': True, 'version': self.jobs_version}
+            previous = same[0] if same else None
+            return self._add_job({'kind': 'github_install', 'repository': identifier, 'link': True}, previous,
+                                 {'title': title, 'tag_name': tag})
+
+    def queue_github_links(self, links):
+        """Queues pasted GitHub links in order. Each link is checked first; duplicates are queued once."""
+        if not isinstance(links, list) or not links or any(not isinstance(link, str) or not link.strip() for link in links):
+            raise JobInputError('请粘贴至少一个 GitHub 技能链接。')
+        if len(links) > GITHUB_LINK_LIMIT:
+            raise JobInputError(f'一次最多粘贴 {GITHUB_LINK_LIMIT} 个链接，请分批安装。')
+        identifiers, problems = [], []
+        for number, link in enumerate(links, 1):
+            try:
+                identifiers.append(github.link_identifier(link.strip()))
+            except ValueError as error:
+                # 只说第几个，不回显链接本身：链接里可能夹着登录信息。
+                problems.append(f'第 {number} 个' + '：' + str(error).rstrip('。'))
+        if problems:
+            raise JobInputError('有链接无法识别：' + '；'.join(problems) + '。')
+        seen, unique = set(), []
+        for identifier in identifiers:
+            repository, _, folder = identifier.partition('/tree/')
+            same = (repository.casefold(), folder)   # 仓库名不分大小写，文件夹分
+            if same not in seen:
+                seen.add(same)
+                unique.append(identifier)
+        with self.jobs_lock:
+            self._accept_jobs()
+        for identifier in unique:
+            self._queue_github_link(identifier)
+        status = self.team_queue_status()
+        return {**status, 'links': ['github:' + identifier for identifier in unique]}
 
     def queue_team_pack(self, key, keys):
         if (not isinstance(key, str) or not isinstance(keys, list) or not keys or
@@ -1499,7 +1554,7 @@ class Dashboard(ThreadingHTTPServer):
                     message += '未完成：' + '；'.join(r['name'] + '：' + r['error'].rstrip('。；') for r in failed) + '。'
                 tag = None
                 if len(installed) >= 2:
-                    name = item['title']
+                    name = item.get('_tag_name') or item['title']
                     if name == parameters['repository'] and len(name) > 20:
                         name = name.rsplit('/', 1)[-1]
                     name = name.strip()[:20].strip()
@@ -2972,6 +3027,8 @@ class Handler(BaseHTTPRequestHandler):
             if 'github' in body:
                 self.server.queue_github(body.get('github'))
                 return self.server.team_queue_status()
+            if 'links' in body:
+                return self.server.queue_github_links(body.get('links'))
             if 'pack' in body:
                 return self.server.queue_team_pack(body.get('pack'), body.get('keys'))
             return self.server.queue_team(body.get('key'))
