@@ -99,6 +99,21 @@ class WriteWaitTests(HomeCase):
         self.assertNotIn('unknown_sources', result)
         self.assertEqual(operations.load(self.home)[1]['skills']['first-window']['source']['source'], 'https://github.com/test/first-window')
 
+    def test_a_search_that_ran_out_of_budget_is_reported_and_tried_again(self):
+        write_skill(self.home / '.codex/skills/common', 'common')
+        write_skill(self.home / '.codex/skills/rare', 'rare')
+        exhausted = {'source': '来源不明', 'source_path': '', 'confidence': '低', 'evidence': '查源达到时间预算上限'}
+        replies = {'common': [exhausted, {'source': 'https://github.com/test/common'}], 'rare': [exhausted, exhausted]}
+        with patch.object(github, 'verify_source', side_effect=lambda path, name: replies[name].pop(0)):
+            for _ in range(2):
+                self.request('/api/absorb/sources', {})
+        review = self.request('/api/absorb/preview', {})
+        result = self.request('/api/absorb', {'selected': review['selected'], 'revision': review['revision'], 'confirmed': True})
+        self.assertEqual(result['unknown_sources'], ['rare'], '没查到的要说出来')
+        skills = operations.load(self.home)[1]['skills']
+        self.assertEqual(skills['common']['source']['source'], 'https://github.com/test/common', '预算用完的下次要再查')
+        self.assertEqual(skills['rare']['source']['evidence'], '查源达到时间预算上限')
+
     def test_only_the_reviewed_copies_are_adopted(self):
         write_skill(self.home / '.codex/skills/seen', 'seen')
         review = self.request('/api/absorb/preview', {})

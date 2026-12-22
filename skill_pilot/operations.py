@@ -1271,7 +1271,9 @@ def _find_source(home, path, name):
     """One failed lookup must not stop the others from being adopted: the skill works the same
     without a recorded source, and the reason stays in the record and the log."""
     try:
-        return github.verify_source(path, name), True
+        source = github.verify_source(path, name)
+        # Running out of the search budget is an answer without a source, so it is worth asking again.
+        return source, source['source'] != '来源不明'
     except (ValueError, KeyError, OSError) as error:
         from . import diagnostics
         diagnostics.record(home, 'backend', '查询技能来源', error)
