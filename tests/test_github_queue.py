@@ -541,3 +541,129 @@ class GitHubQueueTests(unittest.TestCase):
         self.assertNotIn('tag', item)
         self.assertNotIn('tag', self.ok('/api/team/queue')['items'][0])
         self.assertFalse(Path(review['temporary']).exists())
+
+    # ---- 一次粘贴多个链接：不限于最近热门，逐个排队，去重，失败只重试没装完的 ----
+
+    def links(self, *links):
+        return self.ok('/api/team/queue', {'links': list(links)})
+
+    def test_pasted_links_install_any_repository_or_folder_once_each_in_order(self):
+        reviews = {'https://github.com/other/one': self.review('one-a', 'one-b', repository='other/one'),
+                   'https://github.com/other/two/tree/main/skills/x': self.review('two-x', repository='other/two')}
+        with patch.object(github, 'inspect', side_effect=lambda url: reviews[url]) as download:
+            with self.server.write_lock:
+                result = self.links('https://github.com/other/one', 'https://github.com/Other/One/',
+                                    'https://github.com/other/two/tree/main/skills/x',
+                                    'https://github.com/other/two/blob/main/skills/x/SKILL.md')
+                self.assertEqual(result['links'], ['github:other/one', 'github:other/two/tree/main/skills/x'])
+                queued = {i['key']: i for i in result['items']}
+                self.assertEqual(list(queued), result['links'])
+                self.assertTrue(all(i['link'] is True and i['status'] == 'waiting' for i in queued.values()))
+                self.assertEqual(queued['github:other/one']['title'], 'other/one')
+                self.assertEqual(queued['github:other/two/tree/main/skills/x']['title'], 'other/two · x')
+                # 已经排着的同一个仓库再贴一次不会多出一条。
+                self.assertEqual(len(self.links('https://github.com/OTHER/one')['items']), 2)
+            items = {i['key']: i for i in self.wait_jobs()}
+        self.assertEqual([c.args[0] for c in download.call_args_list],
+                         ['https://github.com/other/one', 'https://github.com/other/two/tree/main/skills/x'])
+        one, two = items['github:other/one'], items['github:other/two/tree/main/skills/x']
+        self.assertEqual((one['status'], one['installed'], one['tag']), ('done', ['one-a', 'one-b'], 'other/one'), one)
+        self.assertEqual((two['status'], two['installed']), ('done', ['two-x']), two)
+        registry = operations.load(self.home)[1]['skills']
+        for name in ('one-a', 'one-b', 'two-x'):
+            self.assertEqual(registry[name]['assigned_agents'], [])
+        self.assertEqual(registry['two-x']['source']['repository'], 'other/two')
+
+    def test_pasted_folder_link_with_several_skills_is_tagged_by_folder_name(self):
+        review = self.review('x-a', 'x-b', repository='other/two')
+        with patch.object(github, 'inspect', return_value=review):
+            self.links('https://github.com/other/two/tree/main/skills/x-pack', 'https://github.com/other/three')
+            items = {i['key']: i for i in self.wait_jobs()}
+        self.assertEqual(items['github:other/two/tree/main/skills/x-pack']['tag'], 'x-pack')
+
+    def test_pasted_links_skip_installed_keep_local_edits_and_retry_only_failures(self):
+        good = self.review('acme-new', 'acme-same', 'acme-different', repository='other/one', changed=['acme-different'])
+        before = store.physical_state(self.home / '.skill-pilot/store/acme-different')
+        def download(url):
+            if url.endswith('/two'):
+                raise ValueError('示例下载失败')
+            return good
+        with patch.object(github, 'inspect', side_effect=download):
+            self.links('https://github.com/other/one', 'https://github.com/other/two')
+            items = {i['key']: i for i in self.wait_jobs()}
+        one, two = items['github:other/one'], items['github:other/two']
+        self.assertEqual((one['status'], one['installed'], one['reuse'], one['skipped']),
+                         ('done', ['acme-new'], ['acme-same'], ['acme-different']), one)
+        self.assertEqual(store.physical_state(self.home / '.skill-pilot/store/acme-different'), before)
+        self.assertEqual((two['status'], two['message']), ('failed', '示例下载失败'), two)
+        self.assertIn('acme-new', operations.load(self.home)[1]['skills'])
+        # 只重试没装完的：队列里的重试和页头任务里的重试都不受最近热门限制。
+        later = self.review('two-a', repository='other/two')
+        with patch.object(github, 'inspect', return_value=later) as again:
+            self.links('https://github.com/other/two')
+            items = {i['key']: i for i in self.wait_jobs()}
+        again.assert_called_once_with('https://github.com/other/two')
+        self.assertEqual(len(items), 2)
+        self.assertEqual(items['github:other/two']['installed'], ['two-a'])
+        self.assertEqual(items['github:other/one']['id'], one['id'])
+        with patch.object(github, 'inspect', side_effect=ValueError('示例下载失败')):
+            self.links('https://github.com/other/three')
+            failed = next(i for i in self.wait_jobs() if i['key'] == 'github:other/three')
+        with patch.object(github, 'inspect', return_value=self.review('three-a', repository='other/three')):
+            self.ok('/api/jobs/retry', {'id': failed['id']})
+            retried = next(i for i in self.wait_jobs() if i['key'] == 'github:other/three')
+        self.assertEqual((retried['status'], retried['installed']), ('done', ['three-a']), retried)
+
+    def test_pasted_links_are_all_checked_before_anything_is_queued(self):
+        with patch.object(github, 'inspect') as download:
+            for value in (None, [], 'https://github.com/other/one', [''], [12],
+                          ['https://github.com/other/one', 'https://github.com/other/one/issues/3'],
+                          ['https://gitlab.com/other/one'], ['file:///tmp/skills'],
+                          ['https://github.com/other/one/tree/main/../../x'],
+                          ['https://user:secret@github.com/other/one'],
+                          [f'https://github.com/other/r{n}' for n in range(21)]):
+                with self.subTest(value=value):
+                    status, result = self.request('/api/team/queue', {'links': value})
+                    self.assertEqual(status, 400, result)
+                    self.assertNotIn('secret', result['error'])
+        download.assert_not_called()
+        self.assertEqual(self.ok('/api/jobs')['items'], [])
+        status, result = self.request('/api/team/queue', {'links': ['https://github.com/other/one', 'https://github.com/other/one/pulls']})
+        self.assertEqual(result['error'], '有链接无法识别：第 2 个：请使用仓库链接或 tree 文件夹链接。')
+
+    def test_pasted_link_and_trending_install_of_the_same_repository_share_one_job(self):
+        with patch.object(github, 'inspect', return_value=self.review('acme-new')):
+            with self.server.write_lock:
+                first = self.enqueue()
+                self.assertEqual(len(self.links('https://github.com/ACME/skills')['items']), 1)
+                self.assertEqual(self.ok('/api/team/queue')['items'][0]['id'], first['id'])
+            self.wait_jobs()
+
+    def test_readonly_rejects_pasted_links_without_changes(self):
+        before = store.physical_state(self.home)
+        with patch.dict(os.environ, {'SKILL_PILOT_READ_ONLY': '1'}), patch.object(github, 'inspect') as download:
+            self.assertEqual(self.request('/api/team/queue', {'links': ['https://github.com/other/one']})[0], 403)
+        download.assert_not_called()
+        self.assertEqual(self.ok('/api/jobs')['items'], [])
+        self.assertEqual(store.physical_state(self.home), before)
+
+    def test_job_endpoint_link_flag_does_not_bypass_the_trending_check(self):
+        with patch.object(github, 'inspect') as download:
+            status, result = self.request('/api/jobs', {'kind': 'github_install', 'repository': 'other/one',
+                                                        'link': True, 'confirmed': True})
+        self.assertEqual(status, 409, result)
+        download.assert_not_called()
+
+
+class GitHubLinkIdentifierTests(unittest.TestCase):
+    def test_short_forms(self):
+        for url, expected in [('https://github.com/a/b', 'a/b'), ('https://github.com/a/b.git', 'a/b'),
+                              ('https://github.com/a/b/', 'a/b'), ('https://github.com/a/b/tree/main/s/x', 'a/b/tree/main/s/x'),
+                              ('https://github.com/a/b/blob/main/s/x/SKILL.md', 'a/b/tree/main/s/x')]:
+            self.assertEqual(github.link_identifier(url), expected)
+        for url in ('https://github.com/a/b/issues/3', 'https://github.com/a/b/blob/main/README.md', 'https://gitlab.com/a/b',
+                    'file:///tmp/x', 'http://github.com/a/b', 'https://github.com/a/b/tree/main/x%20y',
+                    'https://github.com/a/b/tree/main/../c', 'https://github.com/a', 'https://github.com/a/b c',
+                    'x' * 600, None):
+            with self.subTest(url=url), self.assertRaises(ValueError):
+                github.link_identifier(url)

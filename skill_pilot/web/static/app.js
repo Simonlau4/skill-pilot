@@ -4744,6 +4744,7 @@ function applyQueue(result, {force = false} = {}) {
   if (changed) {
     if (state.page === 'team') renderTeam();
     else renderStoreQueue();
+    if (linkBatch?.queued) renderInstallRail();
     if (state.storeDetail) renderStoreDetail();
     // 团队安装也是后台任务之一，页头任务列表要跟着出现和结束。
     readJobs();
@@ -4754,7 +4755,7 @@ function applyQueue(result, {force = false} = {}) {
 
 async function addToStoreQueue(item) {
   queueVersion += 1;   // 还在路上的队列读取作废，别把刚加入的盖掉
-  const body = item.github ? {github: item.github} : item.pack ? {pack: item.pack, keys: item.keys} : {key: item.key};
+  const body = item.links ? {links: item.links} : item.github ? {github: item.github} : item.pack ? {pack: item.pack, keys: item.keys} : {key: item.key};
   const result = await api('/api/team/queue', body);
   queueVersion += 1;   // 写入期间发出的读取也作废，以这次返回的队列为准
   return result;
@@ -4789,7 +4790,8 @@ async function retryStoreQueue(key, button) {
   const item = storeQueueItem(key);
   await withBusy(button, '正在重试…', async () => {
     try {
-      applyQueue(await addToStoreQueue(item?.kind === 'github_install' ? {github: item.repository} : {key}), {force: true});
+      const body = item?.kind !== 'github_install' ? {key} : item.link ? {links: [`https://github.com/${item.repository}`]} : {github: item.repository};
+      applyQueue(await addToStoreQueue(body), {force: true});
     } catch (error) {
       toast({error_id: error.error_id, text: error.message, tone: 'error', sticky: true});
     }
@@ -11046,6 +11048,7 @@ let installInspectSequence = 0;   // 读取的先后顺序：后发的记更大�
 let installInspectedUrl = '';     // 已经读过（或正在读）的链接，同一个链接不重复读
 let installReadingUrl = '';       // 正在读的链接，避免同一个链接同时读两次
 let installInspectTimer = null;   // 输入停下来之后再读
+let linkBatch = null;             // 一次粘贴多个链接时的批量卡片：{links: [{id, key}], duplicates, ignored, over, queued, expanded}
 let installTargets = new Set();   // 卡片上勾的「同时启用到」；默认不勾，只装进技能库，每读一个新链接清空
 const INSTALL_URL_PATTERN = /^https:\/\/github\.com\/\S+\/\S+/;
 
@@ -11140,6 +11143,13 @@ function renderInstallRail() {
   const card = $('install-card');
   const writable = Boolean(state.table?.write_allowed) && !writeBusy && !jobsBlocked();
   $('install-url').disabled = !writable;
+  if (linkBatch) {
+    const focused = card.contains(document.activeElement) ? linkBatchFocusKey(document.activeElement) : '';
+    card.hidden = false;
+    card.innerHTML = linkBatchCard(linkBatch, writable);
+    if (focused) card.querySelector(focused)?.focus();
+    return;
+  }
   if (installReadingUrl) {
     card.hidden = false;
     card.innerHTML = `<p class="rail-note-title"><strong>正在读取…</strong></p>
@@ -11170,6 +11180,7 @@ function renderInstallRail() {
 
 /* 收起卡片。装好了连粘贴框一起清空；用户点关闭只收卡片，链接留着还能再按回车重读。 */
 function clearInstallRail(clearUrl = false) {
+  linkBatch = null;
   railReview = null;
   installReadError = '';
   installInspectedUrl = '';
@@ -11198,6 +11209,7 @@ function openInstall(review = null) {
    同一个链接读过就不再读；读取中换了链接，旧的结果回来直接丢掉。 */
 async function inspectInstall(force = false) {
   const url = $('install-url').value.trim();
+  if (startLinkBatch(url)) return;
   if (!url || url === installReadingUrl) return;
   if (!force && (url === installInspectedUrl || !INSTALL_URL_PATTERN.test(url))) return;
   installInspectedUrl = url;
@@ -11242,12 +11254,211 @@ async function installAllReady(button) {
   if (railReview?.id === review.id) clearInstallRail(true);
 }
 
+/* ==================== 一次粘贴多个 GitHub 链接：识别、去重，逐个加入安装队列 ==================== */
+
+const GITHUB_LINK_LIMIT = 20;   // 和后台一致：一次最多这么多个
+
+/* 一段文字里的一个 GitHub 链接 → 「作者/仓库」或「作者/仓库/tree/分支/文件夹」。
+   指向 SKILL.md 的文件链接按它所在的文件夹算；问题页、其他文件等不是技能链接，返回空。 */
+function githubLinkId(raw) {
+  const text = String(raw).replace(/[.,;:!?'"`)\]}>]+$/, '');
+  // 浏览器读链接时会把「..」悄悄算掉，先按原文拒绝，和后台保持一致。
+  if (/\/(\.|%2e){1,2}(\/|$)/i.test(text)) return '';
+  let url;
+  try {
+    url = new URL(text);
+  } catch {
+    return '';
+  }
+  if (!['http:', 'https:'].includes(url.protocol) || !/^(www\.)?github\.com$/i.test(url.hostname) || url.username || url.password) return '';
+  let parts;
+  try {
+    parts = url.pathname.split('/').filter(Boolean).map(decodeURIComponent);
+  } catch {
+    return '';
+  }
+  if (parts.length < 2 || parts.some(part => part === '.' || part === '..' || /[\s?#%\\]/.test(part))) return '';
+  const owner = parts[0], name = parts[1].replace(/\.git$/i, '');
+  if (!/^[A-Za-z0-9_.-]+$/.test(owner) || !/^[A-Za-z0-9_.-]+$/.test(name)) return '';
+  const repository = `${owner}/${name}`;
+  if (parts.length === 2) return repository;
+  if (parts[2] === 'tree' && parts.length >= 4) return `${repository}/tree/${parts.slice(3).join('/')}`;
+  if (parts[2] === 'blob' && parts.length >= 5 && parts.at(-1) === 'SKILL.md') return `${repository}/tree/${parts.slice(3, -1).join('/')}`;
+  return '';
+}
+
+/* 找出全部链接并去重：仓库名不分大小写，文件夹分。 */
+function githubLinksIn(text) {
+  const found = String(text || '').match(/https?:\/\/(?:www\.)?github\.com\/[^\s<>"'`，。、；：！？（）【】《》「」]+/gi) || [];
+  const links = [], seen = new Set();
+  let duplicates = 0, ignored = 0;
+  for (const raw of found) {
+    const id = githubLinkId(raw);
+    if (!id) { ignored += 1; continue; }
+    const [repository, ...folder] = id.split('/tree/');
+    const same = `${repository.toLowerCase()}\n${folder.join('/tree/')}`;
+    if (seen.has(same)) { duplicates += 1; continue; }
+    seen.add(same);
+    links.push({id, key: `github:${id}`});
+  }
+  return {links, duplicates, ignored};
+}
+
+/* 粘贴或回车时内容里有两个以上技能链接：收起单个链接的卡片，换成批量卡片。 */
+function startLinkBatch(text) {
+  const found = githubLinksIn(text);
+  if (found.links.length < 2) return false;
+  installInspectSequence += 1;   // 正在读的单个链接作废
+  clearInstallRail(true);
+  installReadingUrl = '';
+  linkBatch = {
+    links: found.links.slice(0, GITHUB_LINK_LIMIT),
+    duplicates: found.duplicates,
+    ignored: found.ignored,
+    over: Math.max(0, found.links.length - GITHUB_LINK_LIMIT),
+    queued: false,
+    expanded: false,
+  };
+  renderInstallRail();
+  return true;
+}
+
+const linkBatchTitle = id => {
+  const [repository, ...rest] = id.split('/tree/');
+  const folder = rest.join('/tree/');
+  return folder ? `${repository} · ${folder.split('/').at(-1)}` : repository;
+};
+
+/* 每个链接在安装队列里的状态；没加入或已从队列清除时为空。 */
+const linkBatchItems = batch => batch.links.map(link => ({link, item: batch.queued ? storeQueueItem(link.key) : null}));
+const linkBatchFailed = batch => linkBatchItems(batch).filter(({item}) => item?.status === 'failed').map(({link}) => link);
+
+/* 这批装好的和本来就有的技能名，去重后用来「去启用」。 */
+function linkBatchNames(batch) {
+  const names = [];
+  for (const {item} of linkBatchItems(batch)) {
+    if (item && !queueActive(item)) names.push(...(item.installed || []), ...(item.reuse || []));
+  }
+  return [...new Set(names)];
+}
+
+function linkBatchState(item) {
+  if (!item) return '';
+  if (item.status === 'waiting') return '<span class="tag tag-quiet">排队中</span>';
+  if (item.status === 'running') return '<span class="tag">正在安装</span>';
+  const installed = item.installed?.length || 0, reuse = item.reuse?.length || 0, skipped = item.skipped?.length || 0;
+  if (item.status === 'failed') {
+    return `<span class="tag ${installed ? 'tag-warn' : 'tag-danger'}">${installed ? '部分装好' : '没装上'}</span><span class="install-summary-purpose">${escape(item.message || '原因未知')}</span>`;
+  }
+  const parts = [installed && `装好 ${installed} 个`, reuse && `${reuse} 个已装过`, skipped && `${skipped} 个同名保留本机`].filter(Boolean);
+  return `<span class="tag tag-ok">完成</span><span class="install-summary-purpose">${escape(parts.join('，') || '没有新技能')}</span>`;
+}
+
+function linkBatchCard(batch, writable) {
+  const rows = linkBatchItems(batch);
+  const preview = 3;
+  const shown = batch.expanded ? rows : rows.slice(0, preview);
+  const hidden = rows.length - shown.length;
+  const list = shown.map(({link, item}) => {
+    const status = linkBatchState(item);
+    return `<li><p class="install-summary-name" title="${escape(link.id)}">${escape(linkBatchTitle(link.id))}</p>${status ? `<p class="item-note install-summary-detail">${status}</p>` : ''}</li>`;
+  }).join('');
+  const more = hidden
+    ? '<button type="button" class="link-btn" data-link-batch-more>查看全部</button>'
+    : (batch.expanded && rows.length > preview ? '<button type="button" class="link-btn" data-link-batch-more="open">收起</button>' : '');
+  const disabled = writable ? '' : ' disabled';
+  if (!batch.queued) {
+    const notes = [
+      batch.duplicates && `去掉 ${batch.duplicates} 个重复链接`,
+      batch.ignored && `${batch.ignored} 个不是技能链接，已跳过`,
+      batch.over && `一次最多 ${GITHUB_LINK_LIMIT} 个，其余 ${batch.over} 个请下一批再粘贴`,
+    ].filter(Boolean);
+    return `<p class="rail-note-title">${icon('plus')}<strong>识别到 ${batch.links.length} 个 GitHub 链接</strong></p>
+      <ul class="install-summary">${list}</ul>
+      ${more}
+      ${notes.length ? `<p class="item-note">${escape(notes.join('；'))}。</p>` : ''}
+      <p class="item-note">逐个装进技能库：已装过的跳过，同名但内容不同的保留本机这份。</p>
+      <div class="install-actions">
+        <button class="btn btn-small btn-primary" data-link-batch-install${disabled}>全部安装</button>
+        <div class="install-actions-row">${installDismissButton()}</div>
+      </div>`;
+  }
+  const active = rows.filter(({item}) => item && queueActive(item)).length;
+  const failed = rows.filter(({item}) => item?.status === 'failed').length;
+  const names = linkBatchNames(batch);
+  const title = active ? `正在安装，还剩 ${active} 个链接` : names.length ? `这批有 ${names.length} 个技能可以启用` : '这批没有装上技能';
+  const note = !active && failed ? `<p class="item-note">${failed} 个链接没装完，装好的已保留，可只重试没装完的。</p>` : '';
+  return `<p class="rail-note-title">${icon(active ? 'plus' : failed ? 'warning' : 'check-circle')}<strong>${escape(title)}</strong></p>
+    <ul class="install-summary">${list}</ul>
+    ${more}
+    ${note}
+    <div class="install-actions">
+      ${!active && names.length ? `<button class="btn btn-small btn-primary" data-link-batch-assign${disabled}>去启用这 ${names.length} 个</button>` : ''}
+      <div class="install-actions-row">
+        ${!active && failed ? `<button class="btn btn-small" data-link-batch-retry${disabled}>重试未完成项</button>` : ''}
+        ${installDismissButton()}
+      </div>
+    </div>`;
+}
+
+/* 卡片因队列刷新重画时保住焦点：按按钮种类找回来。 */
+function linkBatchFocusKey(element) {
+  const name = ['linkBatchInstall', 'linkBatchRetry', 'linkBatchAssign', 'linkBatchMore', 'installDismiss']
+    .find(key => element.dataset?.[key] !== undefined);
+  return name ? `[data-${name.replace(/[A-Z]/g, letter => '-' + letter.toLowerCase())}]` : '';
+}
+
+async function queueLinkBatch(batch, links, button) {
+  if (!links.length || jobsBlocked()) return;
+  await withBusy(button, '正在加入…', async () => {
+    try {
+      const result = await addToStoreQueue({links: links.map(link => `https://github.com/${link.id}`)});
+      batch.queued = true;
+      applyQueue(result, {force: true});
+    } catch (error) {
+      toast({error_id: error.error_id, text: error.message, tone: 'error', sticky: true});
+    }
+  });
+  if (linkBatch === batch) renderInstallRail();
+}
+
+const installLinkBatch = button => linkBatch && queueLinkBatch(linkBatch, linkBatch.links, button);
+const retryLinkBatch = button => linkBatch && queueLinkBatch(linkBatch, linkBatchFailed(linkBatch), button);
+
+/* 「去启用这 N 个」：刚装好的还不在技能表里就先补读，然后直接打开「启用到…」。 */
+async function assignLinkBatch() {
+  const names = linkBatch ? linkBatchNames(linkBatch) : [];
+  if (!names.length) return;
+  if (names.some(name => !state.skillIndex.get(name))) {
+    try {
+      await refreshTable();
+    } catch (error) {
+      toast({error_id: error.error_id, text: error.message, tone: 'error', sticky: true});
+      return;
+    }
+  }
+  if (!names.some(name => state.skillIndex.get(name))) {
+    toast({text: '技能清单尚未刷新，请稍后重试。', tone: 'error'});
+    return;
+  }
+  if (!currentAgent()) {
+    toast({text: '还没有接入 Agent，接入后才能启用。'});
+    return;
+  }
+  pickInstalledForAssign(names);
+}
+
 $('install-url').addEventListener('input', () => {
   clearTimeout(installInspectTimer);
   installInspectTimer = setTimeout(() => inspectInstall(), 600);
 });
-$('install-url').addEventListener('paste', () => {
+$('install-url').addEventListener('paste', event => {
   clearTimeout(installInspectTimer);
+  // 输入框会吞掉换行，多行粘贴的链接会连成一串；先按原文找链接，找到两个以上就走批量。
+  if (startLinkBatch(event.clipboardData?.getData('text') || '')) {
+    event.preventDefault();
+    return;
+  }
   setTimeout(() => inspectInstall(), 0);
 });
 $('install-url').addEventListener('keydown', event => {
@@ -11268,7 +11479,15 @@ $('install-rail').addEventListener('change', event => {
 $('install-rail').addEventListener('click', event => {
   const button = event.target.closest('button');
   if (!button) return;
-  if (button.dataset.installRetry !== undefined) { clearTimeout(installInspectTimer); inspectInstall(true); }
+  if (button.dataset.linkBatchInstall !== undefined) installLinkBatch(button);
+  else if (button.dataset.linkBatchRetry !== undefined) retryLinkBatch(button);
+  else if (button.dataset.linkBatchAssign !== undefined) assignLinkBatch();
+  else if (button.dataset.linkBatchMore !== undefined) {
+    linkBatch.expanded = button.dataset.linkBatchMore !== 'open';
+    renderInstallRail();
+    $('install-card').querySelector('[data-link-batch-more]')?.focus();
+  }
+  else if (button.dataset.installRetry !== undefined) { clearTimeout(installInspectTimer); inspectInstall(true); }
   else if (button.dataset.installAll !== undefined) installAllReady(button);
   else if (button.dataset.installMore !== undefined) {
     installSummaryExpanded = button.dataset.installMore !== 'open';

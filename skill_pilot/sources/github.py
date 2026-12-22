@@ -55,6 +55,27 @@ def parse_url(url):
     return clone_url, repo, '/'.join(parts[3:])
 
 
+
+def link_identifier(url):
+    """Short form of a pasted GitHub skill link: "owner/repo" or "owner/repo/tree/<ref>/<folder>".
+
+    A link to a SKILL.md file ("/blob/<ref>/<folder>/SKILL.md") means its folder. Anything else is refused,
+    so the result can be put back behind "https://github.com/" and read with inspect().
+    """
+    if not isinstance(url, str) or len(url) > 500:
+        raise ValueError('请粘贴 GitHub 仓库链接或技能文件夹链接。')
+    url = url.strip().rstrip('/')
+    parts = urllib.parse.urlsplit(url).path.strip('/').split('/')
+    if len(parts) >= 5 and parts[2] == 'blob' and parts[-1] == 'SKILL.md':
+        url = url[:url.rindex('/blob/')] + '/tree/' + '/'.join(parts[3:-1])
+    _, repository, suffix = parse_url(url)
+    if not repository or not re.fullmatch(r'[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+', repository):
+        raise ValueError('请粘贴 GitHub 仓库链接或技能文件夹链接。')
+    if suffix and not re.fullmatch(r'[^\s?#%\\]+', suffix):
+        raise ValueError('仓库链接中的位置不正确。')
+    return repository + ('/tree/' + suffix if suffix else '')
+
+
 def safe_skill(path):
     root = path.resolve()
     for base, dirs, files in os.walk(path, followlinks=False):
