@@ -1791,7 +1791,7 @@ class Dashboard(ThreadingHTTPServer):
                         failed_action = ''
                     elif self.running_version == latest_version:
                         phase = 'latest'
-                        message = 'Skill Pilot 已是最新版本'
+                        message = new_review.get('notice') or 'Skill Pilot 已是最新版本'
                         pending_version = ''
                         error_text = ''
                         failed_action = ''

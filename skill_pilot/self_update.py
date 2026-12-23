@@ -13,6 +13,7 @@ import urllib.request
 import zipfile
 import tempfile
 from datetime import datetime, timezone
+from functools import lru_cache
 from pathlib import Path
 
 from .environment import tool_environment
@@ -25,6 +26,8 @@ from .version import (OFFICIAL_DIRS, OFFICIAL_FILES, REQUIRED_FILES, _file_stamp
 SOURCE = 'https://github.com/Simonlau4/skill-pilot.git'
 BRANCH = 'main'
 OFFICIAL_API = 'https://api.github.com/repos/Simonlau4/skill-pilot/'
+CHECKS = 'actions/workflows/tests.yml/runs?branch=' + BRANCH + '&event=push&per_page=20'
+CHECK_LOOKUPS = 10
 PACKAGE_LIMIT = 64 * 1024 * 1024
 REVISION = re.compile(r'[0-9a-f]{40}')
 RECORD = '.skill-pilot-install.json'
@@ -231,10 +234,116 @@ def cache_root(home, project):
     return directory
 
 
+def check_system():
+    """The label of this computer's system in the platform checks, and its name for people."""
+    if os.name == 'nt':
+        return 'windows', 'Windows'
+    return ('macos', 'macOS') if sys.platform == 'darwin' else ('ubuntu', 'Linux')
+
+
+_check_results = {}
+
+
+def check_result(run, system):
+    """'passed', 'failed' or 'pending' for one commit on one system; other systems do not count."""
+    if run.get('status') == 'completed' and run.get('conclusion') == 'success':
+        return 'passed'
+    key = (int(run['id']), run.get('run_attempt'), system)
+    if key in _check_results:
+        return _check_results[key]
+    jobs = [job for job in official_metadata(f'actions/runs/{key[0]}/jobs?per_page=100')['jobs']
+            if any(str(label).lower().startswith(system + '-') for label in job['labels'])]
+    if jobs and all(job.get('conclusion') == 'success' for job in jobs):
+        result = 'passed'
+    elif any(job.get('status') != 'completed' for job in jobs) or not jobs and run.get('status') != 'completed':
+        return 'pending'
+    else:
+        result = 'failed'
+    _check_results[key] = result  # Settled for this attempt; a repeated run has a new attempt number.
+    return result
+
+
+@lru_cache(maxsize=16)
+def official_files(tree):
+    listing = official_metadata('git/trees/' + tree + '?recursive=1')
+    if listing.get('truncated'):
+        raise ValueError('官方文件清单没有读完整，请重新检查。')
+    return {e['path']: (e['sha'], e['mode']) for e in listing['tree']
+            if e['type'] == 'blob' and is_official_path(e['path'])}
+
+
+def same_files(project, before, remote):
+    return set(remote) == set(before['files']) and all(
+        blob_id((project / name).read_bytes()) == expected and
+        (os.name == 'nt' or bool(before['files'][name][1]) == (mode == '100755'))
+        for name, (expected, mode) in remote.items())
+
+
+def passed_revision(project, before, system):
+    """The newest official commit that passed on this system, or '' when the installed one is as new.
+
+    Also returns the result of the newest commit that is being held back, if any.
+    """
+    held, lookups = '', 0
+    try:
+        runs = [run for run in official_metadata(CHECKS)['workflow_runs']
+                if run['head_branch'] == BRANCH and run['event'] == 'push']
+        if not runs:
+            raise ValueError()
+        for run in runs:
+            revision, tree = run['head_sha'], run['head_commit']['tree_id']
+            if not REVISION.fullmatch(revision) or not REVISION.fullmatch(tree):
+                raise ValueError()
+            if revision == before.get('revision'):
+                return '', held
+            if lookups == CHECK_LOOKUPS:
+                break
+            lookups += 1
+            result = check_result(run, system)
+            if result == 'passed':
+                return revision, held
+            held = held or result
+            # A ZIP installed for the first time does not know its revision, but may already be newer.
+            if not before['checkout'] and not before.get('revision') and same_files(project, before, official_files(tree)):
+                return '', held
+    except (KeyError, TypeError, AttributeError, ValueError) as error:
+        if isinstance(getattr(error, 'diagnostic_detail', None), str):
+            raise
+        raise ValueError('没能查到新版的检查结果，先不升级。请稍后再检查，当前版本可以照常使用。') from error
+    return '', 'none'
+
+
+def includes(project, before, target, date):
+    """Whether the installed program already contains this commit, so it is never offered as an upgrade."""
+    if before['checkout']:
+        try:
+            git(project, 'merge-base', '--is-ancestor', target, before['revision'])
+            return True
+        except ValueError:
+            try:
+                git(project, 'cat-file', '-e', target + '^{commit}')
+                return False
+            except ValueError:
+                # Not on this computer: new, unless only recent history was kept here.
+                if git(project, 'rev-parse', '--is-shallow-repository') != 'true':
+                    return False
+    try:
+        return datetime.fromisoformat(date) < datetime.fromisoformat(before.get('date') or '')
+    except (ValueError, TypeError):
+        return False
+
+
+def held_notice(held, name):
+    return {'pending': f'已是可以升级到的最新版本。还有更新的版本正在 {name} 上检查，通过后会提示升级。',
+            'failed': f'已是可以升级到的最新版本。还有更新的版本没在 {name} 上检查通过，暂不提供。',
+            'none': f'最近的版本都没在 {name} 上检查通过，先不升级，当前版本可以照常使用。'}.get(held, '')
+
+
 def check(home, project=PROJECT):
     project = Path(project).resolve()
     before = installed(project)
     start_build = read_build(project)
+    notice = ''
     if SOURCE.startswith('file:'):
         target = git(project, 'ls-remote', SOURCE, 'refs/heads/' + BRANCH, timeout=20).split()[0]
         from urllib.request import url2pathname
@@ -242,8 +351,22 @@ def check(home, project=PROJECT):
         tree = git(upstream, 'rev-parse', target + '^{tree}')
         date = git(upstream, 'show', '-s', '--format=%cI', target)
     else:
-        result = official_metadata('commits?sha=' + BRANCH + '&per_page=1')[0]
-        target, tree, date = result['sha'], result['commit']['tree']['sha'], result['commit']['committer']['date']
+        system, system_name = check_system()
+        target, held = passed_revision(project, before, system)
+        if target:
+            commit = official_metadata('git/commits/' + target)
+            tree, date = commit['tree']['sha'], commit['committer']['date']
+        if not target or includes(project, before, target, date):
+            notice = held_notice(held, system_name)
+            if not before['checkout']:
+                version = start_build['version']
+                return {'before': before, 'target': before.get('revision', ''), 'tree': '',
+                        'current': before.get('date', ''), 'latest': before.get('date', ''),
+                        'current_version': version, 'latest_version': version, 'available': False,
+                        'temporary': '', 'changes': [], 'changes_total': 0, 'changes_partial': False,
+                        'notice': notice}
+            target, date = before['revision'], before['date']
+            tree = git(project, 'rev-parse', target + '^{tree}')
     if not REVISION.fullmatch(target) or not REVISION.fullmatch(tree):
         raise ValueError('没能读取 Skill Pilot 的最新版本，请检查网络后重试。')
     latest_version = format_version(date, target)
@@ -263,22 +386,15 @@ def check(home, project=PROJECT):
             remote = {name: (parts[2], parts[0]) for header, name in entries
                       if is_official_path(name) and (parts := header.split())[1] == 'blob'}
         else:
-            listing = official_metadata('git/trees/' + tree + '?recursive=1')
-            if listing.get('truncated'):
-                raise ValueError('官方文件清单没有读完整，请重新检查。')
-            remote = {e['path']: (e['sha'], e['mode']) for e in listing['tree']
-                      if e['type'] == 'blob' and is_official_path(e['path'])}
-        available = set(remote) != set(before['files']) or any(
-            blob_id((project / name).read_bytes()) != expected or
-            (os.name != 'nt' and bool(before['files'][name][1]) != (mode == '100755'))
-            for name, (expected, mode) in remote.items())
+            remote = official_files(tree)
+        available = not same_files(project, before, remote)
         if not available:
             latest_version = start_build['version']
     else:
         available = True
     review = {'before': before, 'target': target, 'tree': tree, 'current': before.get('date', ''),
               'latest': date, 'current_version': start_build['version'],
-              'latest_version': latest_version, 'available': available, 'temporary': '',
+              'latest_version': latest_version, 'available': available, 'temporary': '', 'notice': notice,
               'changes': [], 'changes_total': 0, 'changes_partial': False}
     if available and write_allowed(home):
         directory = cache_root(home, project)
@@ -422,9 +538,17 @@ def download(review, home, project=PROJECT, *, package=None):
                 depth = ('--depth', '1')
             if package is not None:
                 git(candidate, 'bundle', 'verify', str(package))
-                depth = ()
-            git(candidate, 'fetch', '--no-tags', *depth, str(package) if package is not None else SOURCE, target, timeout=120)
-            if git(candidate, 'rev-parse', target + '^{tree}') != review['tree']:
+            if package is None:
+                git(candidate, 'fetch', '--no-tags', *depth, SOURCE, target, timeout=120)
+            else:
+                # The version that passed its checks may be older than the newest one in the bundle.
+                heads = {line.split()[0] for line in git(candidate, 'bundle', 'list-heads', str(package)).splitlines()}
+                git(candidate, 'fetch', '--no-tags', str(package), *sorted(heads), timeout=120)
+            try:
+                same = git(candidate, 'rev-parse', target + '^{tree}') == review['tree']
+            except ValueError:
+                same = False
+            if not same:
                 raise ValueError('更新包与查到的官方版本不一致。')
             git(candidate, 'checkout', '--detach', target)
         if before['checkout']:
