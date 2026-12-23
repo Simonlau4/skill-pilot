@@ -2,7 +2,7 @@ from ..platform_support import rmtree
 """Loopback dashboard; every migration write requires an explicit confirmation."""
 import difflib
 import copy
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from ..platform_support import fcntl, user_home, user_id, check_directory_links
 import hashlib
 import hmac
@@ -2094,10 +2094,58 @@ class Dashboard(ThreadingHTTPServer):
                 self.agents_progress['running'] = False
 
 
+class RequestBody:
+    """Counts what a request has read, so the rest can be received before the connection closes."""
+
+    def __init__(self, stream):
+        self.stream = stream
+        self.remaining = 0
+
+    def expect(self, length):
+        self.remaining = max(0, int(length)) if re.fullmatch(r'\s*\d{1,18}\s*', length or '') else 0
+
+    def readline(self, *args):
+        return self.stream.readline(*args)
+
+    def read(self, size=-1):
+        data = self.stream.read(size)
+        self.remaining = max(0, self.remaining - len(data))
+        return data
+
+    def close(self):
+        self.stream.close()
+
+    @property
+    def closed(self):
+        return self.stream.closed
+
+    def discard_rest(self, connection, seconds=10, idle=2):
+        """Closing with unread bytes resets the connection, and the browser never sees our answer."""
+        deadline = time.monotonic() + seconds
+        previous = connection.gettimeout()
+        try:
+            while self.remaining and (left := deadline - time.monotonic()) > 0:
+                connection.settimeout(min(idle, left))
+                data = self.stream.read1(min(self.remaining, 256 * 1024))
+                if not data:
+                    break
+                self.remaining -= len(data)
+        except OSError:
+            pass  # The other side left or stopped sending; there is nobody to keep waiting for.
+        finally:
+            with suppress(OSError):
+                connection.settimeout(previous)
+
+
 class Handler(BaseHTTPRequestHandler):
+    def setup(self):
+        super().setup()
+        self.rfile = RequestBody(self.rfile)
+
     def parse_request(self):
         if not super().parse_request():
             return False
+        self.rfile.expect(self.headers.get('Content-Length'))
         # Unused browser connections must not delay applying a new program.
         with self.server.runtime_lock:
             self.server.active_requests += 1
@@ -2112,6 +2160,7 @@ class Handler(BaseHTTPRequestHandler):
         except Exception as error:
             self.reply(500, {'error': '操作没有完成，可在设置中查看诊断记录。'})
         finally:
+            self.rfile.discard_rest(self.connection)
             if self.counted_request:
                 with self.server.runtime_lock:
                     self.server.active_requests -= 1
