@@ -1,11 +1,19 @@
 name: Platform tests
 
+# A pull request is checked once per commit; pushing to its branch does not start a second run.
 on:
   push:
+    branches: [main]
   pull_request:
 
 permissions:
   contents: read
+
+# A new commit stops the older check of the same pull request. Every commit on main keeps its own
+# result, because Skill Pilot only offers users versions that passed on their system.
+concurrency:
+  group: tests-${{ github.event.pull_request.number || github.sha }}
+  cancel-in-progress: true
 
 jobs:
   unittest:
