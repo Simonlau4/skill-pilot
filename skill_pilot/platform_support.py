@@ -14,6 +14,17 @@ def readlink(path):
     return value
 
 
+def plain_path(path):
+    """Drop the \\\\?\\ prefix Windows may leave on a resolved path, so locations compare equal.
+
+    Path.resolve() keeps the prefix when a missing parent folder appears while it is resolving.
+    """
+    value = str(path)
+    if value.startswith('\\\\?\\UNC\\'):
+        return Path('\\\\' + value[8:])
+    return Path(value[4:]) if value.startswith('\\\\?\\') else Path(path)
+
+
 def rmtree(path, ignore_errors=False):
     import shutil
     import stat

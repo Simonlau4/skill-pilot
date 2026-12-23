@@ -1,5 +1,5 @@
 from .platform_support import copytree
-from .platform_support import readlink, rmtree, is_junction
+from .platform_support import plain_path, readlink, rmtree, is_junction
 """Backed-up local migration and guarded, reversible writes."""
 from .platform_support import fcntl, user_home, user_id, check_directory_links
 import hashlib
@@ -35,13 +35,14 @@ def write_allowed(home):
 
 
 def guard(path, home):
-    home = Path(home).resolve()
+    home = plain_path(Path(home).resolve())
     path = Path(str(path).removeprefix('\\\\?\\')).absolute()
     if not write_allowed(home):
         raise ValueError("当前处于只读模式或目录不受管理，文件没有改动。")
     # 先换成真实路径再比较。macOS 临时目录的 /var 指向 /private/var，
     # 未展开时会和已经展开的主目录对不上，被误判成只读或越界。
-    if not path.resolve().is_relative_to(home):
+    # Windows 上，另一个程序恰好在解析途中建好上级目录时，结果会多带 \\\\?\\ 前缀，比较前先去掉。
+    if not plain_path(path.resolve()).is_relative_to(home):
         raise ValueError("这个位置指向主目录之外，已停止操作，文件没有改动。")
     return path
 
