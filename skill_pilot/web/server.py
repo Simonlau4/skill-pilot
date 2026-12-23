@@ -26,11 +26,11 @@ from pathlib import Path
 
 from ..scan import scan
 from ..store import apply, backups, guard, preview, restore, target_home
-from .. import diagnostics, feedback, operations, updates, cleanup, labels, tags, sharing, team, self_update, extra_sources, github_digest, normalization, profiles, projects
+from .. import blob_transport, diagnostics, feedback, operations, updates, cleanup, labels, tags, sharing, team, self_update, extra_sources, github_digest, normalization, profiles, projects
 from .. import agents as agent_management, agent_discovery, skill_health, version as app_version
 from ..sources import github
 from ..environment import tool_environment
-from . import runtime
+from . import assets, runtime
 
 STATIC = Path(__file__).parent / "static"
 HEARTBEAT_TIMEOUT = 30
@@ -94,6 +94,8 @@ class DemoFiles(ThreadingHTTPServer):
 
 class DemoHandler(BaseHTTPRequestHandler):
     server_version = "SkillPilotDemo"
+    timeout = 10
+    disable_nagle_algorithm = True
 
     def log_message(self, *args):
         pass
@@ -133,48 +135,76 @@ class DemoHandler(BaseHTTPRequestHandler):
             self.send_header('Cache-Control', 'no-store')
             self.end_headers()
             return
-        failure = None
-        byte_range = self.headers.get('Range')
-        try:
-            response = team.open_deliverable_file(dashboard.home, match[2], match[3],
-                                                  urllib.parse.unquote(match[4]), byte_range)
-        except team.RequestError as error:
-            failure = (error.status if error.status in {401, 404, 416} else 502, str(error))
-        except (ValueError, OSError) as error:
-            failure = (502, str(error) if isinstance(error, ValueError) else '没能读取成品文件，请稍后重试。')
+        failure = _serve_demo_asset(self, dashboard, match, files, True)
         if failure:
-            self.reply_text(failure[0], failure[1])
-            return
-        with response:
-            html = (response.headers.get('Content-Type') or '').split(';')[0].strip().lower() == 'text/html'
-            body = response.read() + DEMO_NAVIGATION if html and not byte_range and response.status == 200 else None
-            self.send_response(response.status)
-            for name in ('Content-Type', 'Content-Length', 'Content-Range', 'Accept-Ranges'):
-                if body is not None and name == 'Content-Length':
-                    self.send_header('Content-Length', str(len(body)))
-                elif response.headers.get(name):
-                    self.send_header(name, response.headers[name])
-            self.send_header('Cache-Control', 'no-store')
-            self.send_header('Referrer-Policy', 'no-referrer')
-            self.send_header('X-Content-Type-Options', 'nosniff')
-            self.send_header('X-DNS-Prefetch-Control', 'off')
-            # Everything, nested frames included, stays within this demo's own files. The pages share this
-            # deliverable's *.localhost origin with each other only — isolated from 127.0.0.1 and other demos.
-            self.send_header('Content-Security-Policy',
-                             f"sandbox {DEMO_SANDBOX}; default-src {files} data: blob:; "
-                             f"script-src {files} 'unsafe-inline'; style-src {files} 'unsafe-inline'; "
-                             f"img-src {files} data: blob:; media-src {files} blob:; font-src {files} data:; "
-                             f"connect-src {files}; frame-src {files}; form-action 'none'; base-uri {files}")
-            self.end_headers()
-            try:
-                if body is not None:
-                    self.wfile.write(body)
-                    return
-                while chunk := response.read(1024 * 1024):
-                    self.wfile.write(chunk)
-            except (BrokenPipeError, ConnectionResetError):
-                # Videos are cancelled when scrolled away; a viewer leaving mid-file is normal.
-                self.close_connection = True
+            self.reply_text(*failure)
+
+    def parse_request(self):
+        self.protocol_version = 'HTTP/1.0'
+        return super().parse_request()
+
+    def finish(self):
+        try:
+            super().finish()
+        finally:
+            blob_transport.close()
+
+
+def _serve_demo_asset(handler, dashboard, match, files, isolated):
+    sent = False
+    for attempt in range(2):
+        try:
+            with dashboard.demo_assets.open(match[2], match[3], urllib.parse.unquote(match[4]),
+                                            handler.headers, DEMO_NAVIGATION if isolated else b'') as asset:
+                status, headers, stream = asset
+                if ((status == 304 or 'Content-Length' in headers)
+                        and handler.request_version == 'HTTP/1.1' and not handler.headers.get_all('Transfer-Encoding')
+                        and handler.headers.get_all('Content-Length', []) in ([], ['0'])
+                        and 'close' not in handler.headers.get('Connection', '').replace(' ', '').lower().split(',')):
+                    handler.connection.settimeout(10)
+                    handler.protocol_version = 'HTTP/1.1'
+                    handler.close_connection = False
+                handler.send_response(status)
+                for name, value in headers.items():
+                    handler.send_header(name, value)
+                # A top-level visit must still redirect into the sandbox, even
+                # when the browser has a fresh copy from an iframe or subresource.
+                handler.send_header('Vary', 'Sec-Fetch-Dest')
+                handler.send_header('Referrer-Policy', 'no-referrer')
+                handler.send_header('X-Content-Type-Options', 'nosniff')
+                handler.send_header('X-DNS-Prefetch-Control', 'off')
+                if not isolated:
+                    # Sandbox requests can arrive with Origin "null"; the per-session URL protects these files.
+                    handler.send_header('Access-Control-Allow-Origin', '*')
+                sandbox = DEMO_SANDBOX if isolated else 'allow-scripts'
+                nested_frames = f"frame-src {files}; " if isolated else ""
+                handler.send_header('Content-Security-Policy',
+                                    f"sandbox {sandbox}; default-src {files} data: blob:; "
+                                    f"script-src {files} 'unsafe-inline'; style-src {files} 'unsafe-inline'; "
+                                    f"img-src {files} data: blob:; media-src {files} blob:; font-src {files} data:; "
+                                    f"connect-src {files}; {nested_frames}form-action 'none'; base-uri {files}")
+                handler.end_headers()
+                sent = True
+                if stream is not None:
+                    written = 0
+                    while chunk := stream.read(1024 * 1024):
+                        handler.wfile.write(chunk)
+                        written += len(chunk)
+                    if str(written) != headers.get('Content-Length'):
+                        handler.close_connection = True
+                return None
+        except team.RequestError as error:
+            if sent:
+                handler.close_connection = True
+                return None
+            if error.status == 412 and attempt == 0:
+                continue  # Refresh a manifest that changed during this load.
+            return (error.status if error.status in {401, 404, 416} else 502, str(error))
+        except (ValueError, OSError) as error:
+            if sent or isinstance(error, (BrokenPipeError, ConnectionResetError, ConnectionAbortedError)):
+                handler.close_connection = True
+                return None
+            return 502, str(error) if isinstance(error, ValueError) else '没能读取成品文件，请稍后重试。'
 
 
 class JobInputError(ValueError):
@@ -437,6 +467,13 @@ class Dashboard(ThreadingHTTPServer):
             self.server_name, self.server_port = self.server_address
         self.origin = f"http://127.0.0.1:{self.server_port}"
         self.url = f"{self.origin}/?token={self.token}"
+        self.demo_assets = assets.DemoAssets(self.home)
+        self.static_assets = assets.StaticAssets()
+        for relative, _ in assets.STATIC_TYPES.values():
+            try:
+                self.static_assets.get(STATIC / relative, self.token, False)
+            except OSError:
+                pass  # A missing development asset can still be added after startup.
         self.demo_files = DemoFiles(self)
 
     def server_close(self):
@@ -2138,11 +2175,20 @@ class RequestBody:
 
 
 class Handler(BaseHTTPRequestHandler):
+    disable_nagle_algorithm = True
+
     def setup(self):
         super().setup()
         self.rfile = RequestBody(self.rfile)
 
+    def finish(self):
+        try:
+            super().finish()
+        finally:
+            blob_transport.close()
+
     def parse_request(self):
+        self.protocol_version = 'HTTP/1.0'
         if not super().parse_request():
             return False
         self.rfile.expect(self.headers.get('Content-Length'))
@@ -2189,7 +2235,7 @@ class Handler(BaseHTTPRequestHandler):
             token = self.headers.get("X-Skill-Pilot-Token") or token
         return secrets.compare_digest(token.encode(), self.server.token.encode())
 
-    def reply(self, status, body, content_type="application/json; charset=utf-8"):
+    def reply(self, status, body, content_type="application/json; charset=utf-8", *, headers=None):
         error = sys.exception()
         if isinstance(body, dict) and body.get('error') and status >= 400 and error is not None and not self.request_validation:
             route = urllib.parse.urlsplit(self.path).path.split('/')
@@ -2208,9 +2254,12 @@ class Handler(BaseHTTPRequestHandler):
         if not isinstance(body, bytes):
             body = json.dumps(body, ensure_ascii=False).encode()
         self.send_response(status)
-        self.send_header("Content-Type", content_type)
-        self.send_header("Content-Length", str(len(body)))
-        self.send_header("Cache-Control", "no-store")
+        if status != 304:
+            self.send_header("Content-Type", content_type)
+            self.send_header("Content-Length", str(len(body)))
+        headers = {"Cache-Control": "no-store", **(headers or {})}
+        for name, value in headers.items():
+            self.send_header(name, value)
         self.send_header("Referrer-Policy", "no-referrer")
         self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header("Content-Security-Policy", "default-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; script-src 'self'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'")
@@ -2243,43 +2292,10 @@ class Handler(BaseHTTPRequestHandler):
             self.send_header('Cache-Control', 'no-store')
             self.end_headers()
             return
-        failure = None
-        try:
-            response = team.open_deliverable_file(self.server.home, match[2], match[3],
-                                                  urllib.parse.unquote(match[4]), self.headers.get('Range'))
-        except team.RequestError as error:
-            failure = (error.status if error.status in {401, 404, 416} else 502, str(error))
-        except (ValueError, OSError) as error:
-            failure = (502, str(error) if isinstance(error, ValueError) else '没能读取成品文件，请稍后重试。')
+        failure = _serve_demo_asset(self, self.server, match, files, False)
         if failure:
-            # Outside the except block: a missing asset is a page problem, not a dashboard failure to log.
+            # A missing asset is a page problem, not a dashboard failure to log.
             self.reply(failure[0], {'error': failure[1]})
-            return
-        with response:
-            self.send_response(response.status)
-            for name in ('Content-Type', 'Content-Length', 'Content-Range', 'Accept-Ranges'):
-                if response.headers.get(name):
-                    self.send_header(name, response.headers[name])
-            self.send_header('Cache-Control', 'no-store')
-            self.send_header('Referrer-Policy', 'no-referrer')
-            self.send_header('X-Content-Type-Options', 'nosniff')
-            self.send_header('X-DNS-Prefetch-Control', 'off')
-            # Fonts and module scripts from the sandboxed page arrive with Origin "null"; the
-            # unguessable per-session address is what protects these files.
-            self.send_header('Access-Control-Allow-Origin', '*')
-            # Everything, nested frames included, stays within this demo's own files.
-            self.send_header('Content-Security-Policy',
-                             f"sandbox allow-scripts; default-src {files} data: blob:; "
-                             f"script-src {files} 'unsafe-inline'; style-src {files} 'unsafe-inline'; "
-                             f"img-src {files} data: blob:; media-src {files} blob:; font-src {files} data:; "
-                             f"connect-src {files}; form-action 'none'; base-uri {files}")
-            self.end_headers()
-            try:
-                while chunk := response.read(1024 * 1024):
-                    self.wfile.write(chunk)
-            except (BrokenPipeError, ConnectionResetError):
-                # Videos are cancelled when scrolled away; a viewer leaving mid-file is normal.
-                self.close_connection = True
 
     def send_demo_page(self, files):
         """The tab a demo opens in. Its frame may load only this demo's files: a script, link or refresh
@@ -2469,6 +2485,7 @@ class Handler(BaseHTTPRequestHandler):
                           team.catalog(self.server.home) if path == '/api/team/catalog' else
                           team.listing_candidates(self.server.home))
                 if path == '/api/team/catalog':
+                    self.server.demo_assets.invalidate()
                     result = self.server.github_digests.catalog(result)
                     for row in result.get('deliverables', []):
                         member, identity = row['member']['id'], row['id']
@@ -2523,12 +2540,18 @@ class Handler(BaseHTTPRequestHandler):
                 self.reply(200, {"comparison": "\n".join(texts)})
             except (ValueError, OSError, StopIteration) as error:
                 self.reply(409, {"error": str(error) or "这个技能已不在预览里，请重新预览。"})
-        elif path in ("/", "/app.js", "/diagnostics.js", "/app.css", "/favicon.svg",
-                      "/vendor/gsap.min.js"):
-            file = STATIC / ("index.html" if path == "/" else path.removeprefix("/"))
-            body = file.read_bytes().replace(b"__SESSION_TOKEN__", self.server.token.encode())
-            kind = {"html": "text/html", "js": "text/javascript", "css": "text/css", "svg": "image/svg+xml"}[file.suffix.removeprefix(".")]
-            self.reply(200, body, kind + "; charset=utf-8")
+        elif path in assets.STATIC_TYPES:
+            relative, kind = assets.STATIC_TYPES[path]
+            compressed = assets.accepts_gzip(self.headers.get_all('Accept-Encoding', []))
+            body, tag = self.server.static_assets.get(STATIC / relative, self.server.token, compressed)
+            # The page itself carries this session's token, so the browser never keeps a copy of it.
+            headers = {'ETag': tag, 'Cache-Control': 'no-store' if path == '/' else 'no-cache', 'Vary': 'Accept-Encoding'}
+            if compressed:
+                headers['Content-Encoding'] = 'gzip'
+            if assets.etag_matches(self.headers.get_all('If-None-Match', []), tag):
+                self.reply(304, b'', headers=headers)
+            else:
+                self.reply(200, body, kind + '; charset=utf-8', headers=headers)
             if path == "/":
                 self.server.ping_team_activity()
         else:

@@ -2583,7 +2583,7 @@ class HubStore:
             raise HubError(404, '成品里没有这个文件。')
         blob = self._blob_dir(member_id) / entry['sha256']
         kind = DELIVERABLE_TYPES.get(Path(path).suffix.lower(), 'application/octet-stream')
-        return blob.open('rb'), entry['size'], kind
+        return blob.open('rb'), entry['size'], kind, entry['sha256']
 
     def _doc_dir(self, member_id):
         return self.data / 'docs' / member_id
@@ -3040,6 +3040,7 @@ class HubStore:
 class Handler(BaseHTTPRequestHandler):
     _auth_member = None
     _auth_stamp = None
+    disable_nagle_algorithm = True
 
     def setup(self):
         super().setup()
@@ -3048,14 +3049,26 @@ class Handler(BaseHTTPRequestHandler):
     def log_message(self, *args):
         pass  # Never log headers, request paths, tokens or uploaded lists.
 
-    def _json(self, status, data):
+    def _json(self, status, data, *, revalidate=False):
         body = json.dumps(data, ensure_ascii=False).encode('utf-8')
+        tag = None
+        if revalidate:
+            tag = f'"{hashlib.sha256(body).hexdigest()}"'
+            if (not self.headers.get_all('Transfer-Encoding') and
+                    self.headers.get_all('Content-Length', []) in ([], ['0'])):
+                self._reuse_blob_connection()
+            if any(value.strip().removeprefix('W/') in (tag, '*')
+                   for line in self.headers.get_all('If-None-Match', []) for value in line.split(',')):
+                status = 304
         self.send_response(status)
-        self.send_header('Content-Type', 'application/json; charset=utf-8')
-        self.send_header('Content-Length', str(len(body)))
+        if status != 304:
+            self.send_header('Content-Type', 'application/json; charset=utf-8')
+            self.send_header('Content-Length', str(len(body)))
+        if tag:
+            self.send_header('ETag', tag)
         self.send_header('Cache-Control', 'no-store')
         self.end_headers()
-        if self.command != 'HEAD':
+        if status != 304 and self.command != 'HEAD':
             self.wfile.write(body)
 
     def send_error(self, code, message=None, explain=None):
@@ -3064,6 +3077,7 @@ class Handler(BaseHTTPRequestHandler):
     def parse_request(self):
         self._auth_member = None
         self._auth_stamp = None
+        self.protocol_version = 'HTTP/1.0'
         if not super().parse_request():
             return False
         # The base parser collapses leading slashes; only the exact target is public.
@@ -3091,6 +3105,14 @@ class Handler(BaseHTTPRequestHandler):
         self._auth_member = member
         self._auth_stamp = store._members_stamp()
         return member
+
+    def _reuse_blob_connection(self):
+        # Only completed blob operations can reuse the socket. Other routes and
+        # errors may leave a request body unread.
+        if (self.request_version == 'HTTP/1.1' and
+                'close' not in self.headers.get('Connection', '').replace(' ', '').lower().split(',')):
+            self.protocol_version = 'HTTP/1.1'
+            self.close_connection = False
 
     def _length(self, limit, too_large):
         lengths = self.headers.get_all('Content-Length', [])
@@ -3143,8 +3165,12 @@ class Handler(BaseHTTPRequestHandler):
         store = self.server.store
         with store.locked():
             self._current_member()
-            stream, size, kind = store._deliverable_file(member_id, identity, urllib.parse.unquote(path))
-        self._send_file(stream, size, kind, self.headers.get('Range'))
+            stream, size, kind, digest = store._deliverable_file(member_id, identity, urllib.parse.unquote(path))
+        etag = f'"{digest}"'
+        if self.headers.get('If-Match') not in (None, etag):
+            stream.close()
+            raise HubError(412, '成品已经更新，请重新打开。')
+        self._send_file(stream, size, kind, self.headers.get('Range'), blob=True, etag=etag)
 
     def _serve_doc_file(self, member_id, identity, path):
         store = self.server.store
@@ -3159,7 +3185,7 @@ class Handler(BaseHTTPRequestHandler):
         with store.locked():
             self._current_member()
             stream, size = store._package_file(member_id, name, version, digest)
-        self._send_file(stream, size, 'application/octet-stream', attachment=True)
+        self._send_file(stream, size, 'application/octet-stream', attachment=True, blob=True)
 
     def _serve_feedback_attachment(self, row_id, digest):
         store = self.server.store
@@ -3173,11 +3199,15 @@ class Handler(BaseHTTPRequestHandler):
         except (ConnectionAbortedError, TimeoutError, OSError):
             return
 
-    def _send_file(self, stream, size, kind, range_header=None, attachment=False, filename=None, csp=None):
+    def _send_file(self, stream, size, kind, range_header=None, attachment=False, filename=None, csp=None,
+                   *, blob=False, etag=None):
         # Stream outside the data lock; the version was checked when opening the file.
         with stream:
             span = byte_range(range_header, size)
             start, end = span or (0, size - 1)
+            if (blob and not self.headers.get_all('Transfer-Encoding') and
+                    self.headers.get_all('Content-Length', []) in ([], ['0'])):
+                self._reuse_blob_connection()
             self.send_response(206 if span else 200)
             self.send_header('Content-Type', kind)
             self.send_header('Content-Length', str(end - start + 1))
@@ -3193,6 +3223,8 @@ class Handler(BaseHTTPRequestHandler):
                 self.send_header('Accept-Ranges', 'bytes')
             if span:
                 self.send_header('Content-Range', f'bytes {start}-{end}/{size}')
+            if etag:
+                self.send_header('ETag', etag)
             self.send_header('Cache-Control', 'no-store')
             self.send_header('X-Content-Type-Options', 'nosniff')
             if csp:
@@ -3204,6 +3236,7 @@ class Handler(BaseHTTPRequestHandler):
                 while remaining > 0:
                     chunk = stream.read(min(1024 * 1024, remaining))
                     if not chunk:
+                        self.close_connection = True
                         break
                     self.wfile.write(chunk)
                     remaining -= len(chunk)
@@ -3324,7 +3357,9 @@ class Handler(BaseHTTPRequestHandler):
             if self.command not in allowed:
                 raise HubError(405, '这个地址不支持这项操作。')
             if blob:
-                self._json(200, self._receive_blob(blob[1]))
+                result = self._receive_blob(blob[1])
+                self._reuse_blob_connection()
+                self._json(200, result)
                 return
             if package and package[3]:
                 self._serve_package_file(package[1], package[2], query['version'][0], package[3])
@@ -3476,7 +3511,7 @@ class Handler(BaseHTTPRequestHandler):
                     store.finish_feedback(row['id'], 'failed')
                     raise
                 store.finish_feedback(row['id'], 'sent')
-            self._json(200, result)
+            self._json(200, result, revalidate=bool(deliverable))
         except HubError as error:
             self._json(error.status, {'error': str(error), **error.extra})
         except (ValueError, KeyError, TypeError):

@@ -16,12 +16,13 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
-from contextlib import nullcontext
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from contextlib import contextmanager, nullcontext
 from http.client import HTTPException
 from pathlib import Path, PurePosixPath
 
 from . import projects
-from . import cleanup, diagnostics, feedback, labels, normalization, operations, profiles, relations, sharing, skill_health as health, store, sync, tags, team_hub
+from . import blob_cache, blob_transport, cleanup, diagnostics, feedback, labels, normalization, operations, profiles, relations, sharing, skill_health as health, store, sync, tags, team_hub
 from .scan import SKIP_CONTENT, metadata
 from .sources import github, normalize
 from .store import git_tree, guard
@@ -106,7 +107,7 @@ def _redact(value, key):
     return value
 
 
-def _request(config, path, method='GET', data=None):
+def _request(config, path, method='GET', data=None, *, headers=None, conditional=False):
     body = json.dumps(data, ensure_ascii=False).encode('utf-8') if data is not None else None
     limit = (team_hub.MAX_JOIN_BODY if path == '/api/join' else
              team_hub.MAX_ACTIVITY_BODY if path == '/api/activity' else
@@ -147,15 +148,18 @@ def _request(config, path, method='GET', data=None):
                          '评价内容超过 64 KB。' if limit == team_hub.MAX_RATING_BODY else
                          '加入信息超过 4096 字节，请缩短后重试。')
     key = config.get('key', '')
-    headers = {'Content-Type': 'application/json', team_hub.SKILL_FILE_HEADER: '1'}
+    headers = {'Content-Type': 'application/json', team_hub.SKILL_FILE_HEADER: '1', **(headers or {})}
     if key:
         headers['Authorization'] = 'Bearer ' + key
     try:
         request = urllib.request.Request(config['url'] + path, data=body, method=method, headers=headers)
         request_timeout = (max(TIMEOUT, 30) if path in {'/api/feedback', '/api/feedback/with-attachments'} else
                            ACTIVITY_TIMEOUT if path == '/api/activity' else TIMEOUT)
-        with urllib.request.build_opener(labels.NoRedirect).open(request, timeout=request_timeout) as response:
+        opened = (blob_transport.open_response(request, timeout=max(TIMEOUT, 60)) if conditional else
+                  urllib.request.build_opener(labels.NoRedirect).open(request, timeout=request_timeout))
+        with opened as response:
             raw = response.read(MAX_BODY + 1)
+            tags = response.headers.get_all('ETag', []) if conditional else []
         if len(raw) > MAX_BODY:
             raise ValueError('分享站返回的内容超过 20 MB，请联系管理员检查。')
         def invalid_constant(value):
@@ -164,11 +168,15 @@ def _request(config, path, method='GET', data=None):
             result = json.loads(raw.decode('utf-8'), parse_constant=invalid_constant)
             if not isinstance(result, dict):
                 raise ValueError
-            return _redact(result, key)
+            result = _redact(result, key)
+            return (result, tags) if conditional else result
         except (ValueError, UnicodeError, RecursionError):
             raise RequestError(502, FORMAT_ERROR) from None
     except urllib.error.HTTPError as error:
         status = error.code
+        if conditional and status == 304:
+            with error:
+                return None, error.headers.get_all('ETag', [])
         try:
             # A batch can list more missing files than a single deliverable.
             limit = MAX_BODY if path == '/api/listings/me' else team_hub.MAX_MANIFEST_BODY
@@ -1415,7 +1423,7 @@ def _deliverable_files_one_by_one(config, member_id, identity, paths):
     remote = {}
     for relative in sorted(paths):
         try:
-            with _open_deliverable_path(config, member_id, identity, relative) as response:
+            with open_deliverable_file(config, member_id, identity, relative) as response:
                 digest, size = hashlib.sha256(), 0
                 for chunk in iter(lambda: response.read(1024 * 1024), b''):
                     digest.update(chunk)
@@ -1489,7 +1497,43 @@ def publish_deliverable(home, folder, identity, title, version='', summary='', s
             'matches': verification['matches'], 'message': f'成品「{checked["title"]}」已提交。' + verification['message']}
 
 
+def _transfer_blobs(items, transfer, max_workers=8):
+    if len(items) <= 3 or max_workers == 1:
+        try:
+            for item in items:
+                transfer(item)
+        finally:
+            blob_transport.close()
+        return
+
+    pending = iter(items)
+    lock = threading.Lock()
+    stopped = threading.Event()
+
+    def worker():
+        try:
+            while True:
+                with lock:
+                    item = next(pending, None) if not stopped.is_set() else None
+                if item is None:
+                    return
+                transfer(item)
+        except BaseException:
+            stopped.set()
+            raise
+        finally:
+            blob_transport.close()
+
+    with ThreadPoolExecutor(max_workers=max_workers) as pool:
+        for result in as_completed([pool.submit(worker) for _ in range(min(max_workers, len(items)))]):
+            result.result()
+
+
 def _upload_missing(config, route, payload, by_digest, read=None, method='PUT'):
+    def upload(digest):
+        value = by_digest[digest]
+        _upload_blob(config, digest, read(digest, *value) if read else value)
+
     uploaded = 0
     for attempt in range(3):
         try:
@@ -1505,10 +1549,9 @@ def _upload_missing(config, route, payload, by_digest, read=None, method='PUT'):
                 raise
             if attempt == 2:
                 break
-            for digest in dict.fromkeys(missing):
-                value = by_digest[digest]
-                _upload_blob(config, digest, read(digest, *value) if read else value)
-                uploaded += 1
+            unique = tuple(dict.fromkeys(missing))
+            _transfer_blobs(unique, upload)
+            uploaded += len(unique)
     raise ValueError('上传时有文件未能保存，请稍后重新上架。')
 
 
@@ -1521,7 +1564,7 @@ def _upload_blob(config, digest, data):
         with (data.open('rb') if from_file else nullcontext(data)) as stream:
             request = urllib.request.Request(config['url'] + '/api/blobs/me/' + digest, data=stream,
                                              method='PUT', headers=headers)
-            with urllib.request.build_opener(labels.NoRedirect).open(request, timeout=max(TIMEOUT, 120)) as response:
+            with blob_transport.open_response(request, timeout=max(TIMEOUT, 120)) as response:
                 response.read(team_hub.MAX_PACK_BODY)
     except urllib.error.HTTPError as error:
         with error:
@@ -1544,6 +1587,23 @@ def deliverable_detail(home, member_id, identity):
     return {'recipe': recipe}
 
 
+def deliverable_manifest(config, member_id, identity, cached=None):
+    headers = {'If-None-Match': cached[0]} if cached is not None else {}
+    row, tags = _request(config, '/api/deliverables/' + member_id + '/' + identity,
+                         headers=headers, conditional=True)
+    if row is None:
+        if cached is not None and tags == [cached[0]]:
+            return cached
+        raise RequestError(502, '分享站没有确认成品文件清单的版本。')
+    if 'files' not in row:
+        return None  # Old hubs still stream their files through the existing route.
+    tag = tags[0] if len(tags) == 1 and re.fullmatch(r'"[0-9a-f]{64}"', tags[0]) else None
+    try:
+        return tag, team_hub.clean_deliverable(row)['files']
+    except (ValueError, TypeError, AttributeError):
+        raise RequestError(502, '分享站的成品文件清单格式不正确。') from None
+
+
 def remove_deliverable(home, identity, confirmed=False):
     if not confirmed:
         return {'needs_confirmation': True, 'message': f'将从分享站下架成品「{identity}」，同事就看不到了。'}
@@ -1552,24 +1612,25 @@ def remove_deliverable(home, identity, confirmed=False):
     return {'message': f'已下架成品「{identity}」。'}
 
 
-def open_deliverable_file(home, member_id, identity, path, byte_range=None):
-    """The hub's reply for one demo file, left open for streaming; the caller closes it."""
-    return _open_deliverable_path(_connection(home), member_id, identity, path, byte_range)
-
-
-def _open_deliverable_path(config, member_id, identity, path, byte_range=None):
+@contextmanager
+def open_deliverable_file(config, member_id, identity, path, byte_range=None, *, digest=None):
+    """Stream one demo file, optionally requiring the hub's current digest to match."""
     headers = {'Authorization': 'Bearer ' + config['key']}
     if byte_range:
         headers['Range'] = byte_range
+    if digest:
+        headers['If-Match'] = f'"{digest}"'
     address = (config['url'] + '/api/deliverables/' + member_id + '/' + identity + '/' +
                urllib.parse.quote(path, safe='/'))
     try:
-        return urllib.request.build_opener(labels.NoRedirect).open(
-            urllib.request.Request(address, headers=headers), timeout=max(TIMEOUT, 60))
+        request = urllib.request.Request(address, headers=headers)
+        with blob_transport.open_response(request, timeout=max(TIMEOUT, 60)) as response:
+            yield response
     except urllib.error.HTTPError as error:
         error.close()
         raise RequestError(error.code, '成品里没有这个文件，或已经下架。' if error.code == 404 else
                            '请求的文件范围超出文件大小。' if error.code == 416 else
+                           '成品已经更新，请重新打开。' if error.code == 412 else
                            '分享站没认出你，请到设置里重新连接。' if error.code == 401 else
                            '分享站暂时没能完成操作，请稍后重试。') from None
     except (OSError, HTTPException):
@@ -2132,26 +2193,31 @@ def tag_pack(home, names, title):
     return '没能加上标签：' + '；'.join(warnings) if warnings else ''
 
 
-def _download_skill_file(config, route, version, row, path):
+def read_blob(response, digest, size, integrity_error, *, digest_error_status=502):
+    if (response.status != 200 or response.headers.get('Transfer-Encoding') or
+            response.headers.get_all('Content-Length') != [str(size)]):
+        raise RequestError(502, FORMAT_ERROR)
+    raw = response.read(size)
+    if len(raw) != size:
+        raise RequestError(502, integrity_error)
+    if hashlib.sha256(raw).hexdigest() != digest:
+        raise RequestError(digest_error_status, integrity_error)
+    return raw
+
+
+def _download_skill_file(config, route, version, row, path, cache):
     url = config['url'] + route + '/' + row['sha256'] + '?version=' + version
     headers = {'Authorization': 'Bearer ' + config['key']}
     request = urllib.request.Request(url, headers=headers)
-    hasher = hashlib.sha256()
-    remaining = row['size']
+    digest, size = row['sha256'], row['size']
     try:
-        with urllib.request.build_opener(labels.NoRedirect).open(request, timeout=max(TIMEOUT, 120)) as response:
-            if response.headers.get_all('Content-Length') != [str(remaining)]:
-                raise RequestError(502, FORMAT_ERROR)
-            with path.open('wb') as output:
-                while remaining:
-                    part = response.read(min(remaining, 1024 * 1024))
-                    if not part:
-                        raise RequestError(502, FORMAT_ERROR)
-                    hasher.update(part)
-                    output.write(part)
-                    remaining -= len(part)
-        if hasher.hexdigest() != row['sha256']:
-            raise RequestError(502, '技能有文件没有通过完整性核对，请重新安装。')
+        raw = cache.get(digest, size) if cache is not None else None
+        if raw is None:
+            with blob_transport.open_response(request, timeout=max(TIMEOUT, 120)) as response:
+                raw = read_blob(response, digest, size, '技能有文件没有通过完整性核对，请重新安装。')
+            if cache is not None:
+                cache.put(digest, raw)
+        path.write_bytes(raw)
     except urllib.error.HTTPError as error:
         with error:
             if error.code in {404, 409}:
@@ -2183,26 +2249,38 @@ def _skill_manifest(config, member, name):
     return team_hub.skill_manifest(files)
 
 
-def package(config, member, name, version, destination, manifest_out=None):
+def package(config, member, name, version, destination, manifest_out=None, *, home=None):
     route, files = _skill_package(config, member, name, version)
     manifest = isinstance(files, dict)
     destination = Path(destination)
     destination.mkdir(parents=True)
-    paths = files.items() if manifest else ((row['path'], row) for row in files)
-    downloaded = {}
-    for relative, row in paths:
-        path = destination / relative
-        path.parent.mkdir(parents=True, exist_ok=True)
-        if manifest:
+    if manifest:
+        cache = blob_cache.for_home(Path(home).resolve()) if home is not None else None
+        downloads, copies = {}, []
+        for relative, row in files.items():
+            path = destination / relative
+            path.parent.mkdir(parents=True, exist_ok=True)
             digest = row['sha256']
-            if digest in downloaded:
-                shutil.copyfile(downloaded[digest], path)
+            if digest in downloads:
+                copies.append((downloads[digest][0], path, row))
             else:
-                _download_skill_file(config, route, version, row, path)
-                downloaded[digest] = path
-        else:
+                downloads[digest] = (path, row)
+
+        def download(item):
+            path, row = item
+            _download_skill_file(config, route, version, row, path, cache)
+            path.chmod(0o755 if row['executable'] else 0o644)
+
+        _transfer_blobs(tuple(downloads.values()), download)
+        for original, path, row in copies:
+            shutil.copyfile(original, path)
+            path.chmod(0o755 if row['executable'] else 0o644)
+    else:
+        for row in files:
+            path = destination / row['path']
+            path.parent.mkdir(parents=True, exist_ok=True)
             path.write_bytes(base64.b64decode(row['content']))
-        path.chmod(0o755 if row['executable'] else 0o644)
+            path.chmod(0o755 if row['executable'] else 0o644)
     github.safe_skill(destination)
     if metadata((destination / 'SKILL.md').read_text(encoding='utf-8')).get('name') != name:
         raise ValueError('技能文件里的名称和上架的名称不一致，请联系作者。')
@@ -2239,7 +2317,7 @@ def install(home, key, member_id=None):
             path = Path(temporary) / name
             if source['kind'] == 'files' or 'version' in source:
                 manifest = {} if source['kind'] == 'files' and os.name == 'nt' else None
-                package(config, row['member']['id'], name, source['version'], path, manifest)
+                package(config, row['member']['id'], name, source['version'], path, manifest, home=home)
                 if source['kind'] == 'files':
                     origin = {'source': '团队商店', 'team': {'member': row['member']['id'],
                         'member_name': row['member']['name'], 'name': name, 'version': source['version'],
@@ -2957,7 +3035,7 @@ def suggestion_preview(home: Path, card_key: str, message: str = '', *, author: 
     base = installed_version if isinstance(installed_version, str) and re.fullmatch(r'[0-9a-f]{64}', installed_version) else published_version
     old = {}
     with tempfile.TemporaryDirectory(prefix='skill pilot suggestion ') as tmp:
-        published = package(config, target, name, published_version, Path(tmp) / 'published', manifest_out=old)
+        published = package(config, target, name, published_version, Path(tmp) / 'published', manifest_out=old, home=home)
         _preserve_windows_modes(files, old)
         blocked_existing = sorted(item['path'] for item in info['blocked'] if item['path'] in old)
         if blocked_existing:

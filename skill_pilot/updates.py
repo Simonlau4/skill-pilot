@@ -174,7 +174,7 @@ def _fetch_update(row, home, temporary, reader=None, team_config=None):
         from . import team
         config = team_config if team_config is not None else team._fetch(home)[0]
         manifest = {}
-        incoming = team.package(config, source['member'], source['name'], row['version'], temporary / 'package', manifest)
+        incoming = team.package(config, source['member'], source['name'], row['version'], temporary / 'package', manifest, home=home)
         processing = normalization.apply(incoming)
         digest = git_tree(incoming)
         return {'_upstream_path': str(incoming), 'tree_sha': digest,
