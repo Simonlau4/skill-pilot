@@ -903,6 +903,7 @@ class HubStore:
         self.data = Path(data).expanduser().resolve()
         self.github_refresh_hours = clean_github_refresh_hours(github_refresh_hours)
         self._in_flight_feedback = set()
+        self._blob_tallies = {}
 
     @contextmanager
     def locked(self):
@@ -1752,6 +1753,8 @@ class HubStore:
                 else:
                     atomic_write(path, previous[path])
             raise
+        finally:
+            self._blob_tallies.clear()
 
     def _catalog(self, member_id=None, skill_files=True):
         cards = {}
@@ -2055,11 +2058,10 @@ class HubStore:
 
     def _ensure_orphan_quota(self, member_id, incoming_bytes=0, *, protect=()):
         protected = set(protect)
-        used = (self._used_blobs(member_id) | protected) if protected else None
         extra_member = (self._inflight_by_member(member_id) + incoming_bytes) if incoming_bytes else 0
-        if self._orphan_blob_bytes(member_id, used) + extra_member > MAX_ORPHAN_BLOBS_BYTES:
+        if self._orphan_blob_bytes(member_id, protected) + extra_member > MAX_ORPHAN_BLOBS_BYTES:
             self._collect_blobs(member_id, min_age=ORPHAN_BLOB_TTL_SECONDS, protect=protected)
-            if self._orphan_blob_bytes(member_id, used) + extra_member > MAX_ORPHAN_BLOBS_BYTES:
+            if self._orphan_blob_bytes(member_id, protected) + extra_member > MAX_ORPHAN_BLOBS_BYTES:
                 raise HubError(507, '当前成员未完成的临时上传文件过多，请稍后重试。')
         if not protected:
             hub_limit = max(MAX_ORPHAN_BLOBS_BYTES, MAX_SUGGESTION_TOTAL_BYTES)
@@ -2121,18 +2123,49 @@ class HubStore:
                 used.update(f['sha256'] for f in self._package(member_id, name)['files'].values())
         return used
 
-    def _orphan_blob_bytes(self, member_id, used=None):
-        used = self._used_blobs(member_id) if used is None else used
-        total = 0
-        for folder in (self._blob_dir(member_id), self._deliverable_dir(member_id) / 'uploads'):
-            if not folder.is_dir():
-                continue
-            for entry in folder.iterdir():
-                if entry.is_file() and (folder.name == 'uploads' or entry.name not in used):
+    def _blob_stamp(self, member_id):
+        """Changes when files or lists of this member are added, replaced or removed."""
+        stamp = []
+        for path in (self._blob_dir(member_id), self._deliverable_dir(member_id) / 'items',
+                     self._doc_dir(member_id) / 'items', self.data / 'packages' / member_id,
+                     self._listing_path(member_id), self.data / 'suggestions'):
+            try:
+                info = path.stat()
+                stamp.append((info.st_ino, info.st_mtime_ns, info.st_size))
+            except FileNotFoundError:
+                stamp.append(None)
+        return stamp
+
+    def _blob_tally(self, member_id):
+        """Files nobody lists yet, by size. Kept between uploads: reading every list and file of the whole
+        hub for each arriving file made a large upload slow for everyone. Every write that can change
+        what is listed drops it; the stamp covers changes made by another process."""
+        stamp = self._blob_stamp(member_id)
+        tally = self._blob_tallies.get(member_id)
+        if tally is None or tally['stamp'] != stamp:
+            used, orphans = self._used_blobs(member_id), {}
+            blobs = self._blob_dir(member_id)
+            for entry in (os.scandir(blobs) if blobs.is_dir() else ()):
+                if entry.name not in used:
                     try:
-                        total += entry.stat().st_size
+                        if entry.is_file():
+                            orphans[entry.name] = entry.stat().st_size
                     except FileNotFoundError:
                         pass
+            tally = {'stamp': stamp, 'used': used, 'orphans': orphans, 'bytes': sum(orphans.values())}
+            self._blob_tallies[member_id] = tally
+        return tally
+
+    def _orphan_blob_bytes(self, member_id, protected=()):
+        tally = self._blob_tally(member_id)
+        total = tally['bytes'] - sum(tally['orphans'].get(digest, 0) for digest in protected)
+        uploads = self._deliverable_dir(member_id) / 'uploads'
+        for entry in (uploads.iterdir() if uploads.is_dir() else ()):
+            try:
+                if entry.is_file():
+                    total += entry.stat().st_size
+            except FileNotFoundError:
+                pass
         return total
 
     def _total_orphan_blob_bytes(self):
@@ -2144,12 +2177,23 @@ class HubStore:
         target = blobs / digest
         if not target.is_file():
             self._ensure_orphan_quota(member_id, protect=protect)
-        os.replace(temporary, target)
-        return {'sha256': digest, 'size': target.stat().st_size}
+        tally = self._blob_tally(member_id)
+        try:
+            os.replace(temporary, target)
+            size = target.stat().st_size
+            if digest not in tally['used']:
+                tally['bytes'] += size - tally['orphans'].get(digest, 0)
+                tally['orphans'][digest] = size
+            tally['stamp'] = self._blob_stamp(member_id)
+        except BaseException:
+            self._blob_tallies.pop(member_id, None)
+            raise
+        return {'sha256': digest, 'size': size}
 
     def _collect_blobs(self, member_id, min_age=0, protect=()):
         # A parallel upload of the same member may lose a blob here; its list then gets 409 with
         # `missing` and the uploader sends those again, so no reservation is kept.
+        self._blob_tallies.pop(member_id, None)
         blobs = self._blob_dir(member_id)
         used = self._used_blobs(member_id) | set(protect)
         cutoff = (datetime.now(timezone.utc).timestamp() - min_age) if min_age > 0 else None
