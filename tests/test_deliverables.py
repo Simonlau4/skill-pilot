@@ -1,4 +1,5 @@
 """Deliverables: a member uploads a static demo folder; any member can read it back."""
+from contextlib import contextmanager
 import hashlib
 import http.client
 import http.server
@@ -157,6 +158,16 @@ def find_browser():
             places += [os.path.join(os.environ[variable], 'Google', 'Chrome', 'Application', 'chrome.exe'),
                        os.path.join(os.environ[variable], 'Microsoft', 'Edge', 'Application', 'msedge.exe')]
     return next((place for place in places if os.path.isfile(place)), None)
+
+
+def launch_headless(browser, profile, url):
+    args = [browser, '--headless=new', '--disable-gpu', '--no-first-run',
+            '--no-default-browser-check', '--no-proxy-server', '--disable-extensions',
+            '--disable-background-networking', f'--user-data-dir={profile}']
+    if sys.platform == 'darwin':
+        # Keep disposable browser profiles independent of the user's Keychain.
+        args.append('--use-mock-keychain')
+    return subprocess.Popen([*args, url], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
 
 def get(server, path, headers=None, omit_host=False):
@@ -451,7 +462,7 @@ class DeliverableDashboardTests(unittest.TestCase):
         self.configure()
         root = self.folder()
         me, request = self.old_hub()
-        with me, request, patch.object(team, '_open_deliverable_path', side_effect=OSError('reset')):
+        with me, request, patch.object(team, 'open_deliverable_file', side_effect=OSError('reset')):
             result = self.publish(root)
         self.assertFalse(result['matches'])
         self.assertIn('未能从分享站核对文件', result['message'])
@@ -630,20 +641,21 @@ class DeliverableDashboardTests(unittest.TestCase):
             team.publish_deliverable(self.home, root, 'leave-' + name, '外跳检查 ' + name, confirmed=True)
         rows = {row['id']: row for row in self.ok(self.b, '/api/team/catalog')['deliverables']}
         relayed = []
-        original = team.open_deliverable_file
-        def recording(home, member, identity, path, byte_range):
-            relayed.append(identity + '/' + path)
-            return original(home, member, identity, path, byte_range)
+        original = self.b.demo_assets.open
+
+        @contextmanager
+        def recording(member, identity, path, request_headers, navigation):
+            with original(member, identity, path, request_headers, navigation) as asset:
+                # A navigation can cancel the fetch as soon as its headers arrive.
+                relayed.append(identity + '/' + path)
+                yield asset
+
         expected = {f'leave-{name}/trying.txt' for name in attempts} | {'leave-stay/after.txt'}
         urls = [elsewhere + '/control'] + [self.b.origin + rows['leave-' + name]['open_url'] for name in attempts]
-        with patch.object(team, 'open_deliverable_file', recording):
+        with patch.object(self.b.demo_assets, 'open', recording):
             # Real time, not virtual time: the demo frame runs in a process of its own. Headless
             # Chrome opens one address per run, so each page gets its own browser.
-            browsing = [subprocess.Popen([browser, '--headless=new', '--disable-gpu', '--no-first-run',
-                                          '--no-default-browser-check', '--no-proxy-server', '--disable-extensions',
-                                          '--disable-background-networking',
-                                          f'--user-data-dir={self.root / f"Browser profile {index}"}', url],
-                                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            browsing = [launch_headless(browser, self.root / f'Browser profile {index}', url)
                         for index, url in enumerate(urls)]
             try:
                 deadline = time.monotonic() + 90
@@ -685,17 +697,17 @@ class DeliverableDashboardTests(unittest.TestCase):
         team.publish_deliverable(self.home, root, 'side-by-side', '并排对照', confirmed=True)
         row = next(r for r in self.ok(self.b, '/api/team/catalog')['deliverables'] if r['id'] == 'side-by-side')
         relayed = []
-        original = team.open_deliverable_file
-        def recording(home, member, identity, path, byte_range):
-            relayed.append(path)
-            return original(home, member, identity, path, byte_range)
+        original = self.b.demo_assets.open
+
+        @contextmanager
+        def recording(member, identity, path, request_headers, navigation):
+            with original(member, identity, path, request_headers, navigation) as asset:
+                relayed.append(path)
+                yield asset
+
         expected = {'read-ok.txt', 'next-ok.txt'}
-        with patch.object(team, 'open_deliverable_file', recording):
-            process = subprocess.Popen([browser, '--headless=new', '--disable-gpu', '--no-first-run',
-                                        '--no-default-browser-check', '--no-proxy-server', '--disable-extensions',
-                                        '--disable-background-networking',
-                                        f'--user-data-dir={self.root / "Browser profile side"}', self.b.origin + row['open_url']],
-                                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        with patch.object(self.b.demo_assets, 'open', recording):
+            process = launch_headless(browser, self.root / 'Browser profile side', self.b.origin + row['open_url'])
             try:
                 deadline = time.monotonic() + 90
                 while time.monotonic() < deadline and not expected <= set(relayed):
@@ -760,8 +772,10 @@ fetch(leaked ? "leaked-b.txt" : "clean-b.txt");
         step1_done = threading.Event()
         step2_done = threading.Event()
         step3_done = threading.Event()
-        original_open = team.open_deliverable_file
-        def recording_open(home, member, identity, path, byte_range):
+        # Watch what the browser asks the dashboard for: files with the same content reach the hub only once.
+        from skill_pilot.web import assets
+        original_open = assets.DemoAssets.open
+        def recording_open(demo_assets, member, identity, path, *args):
             entry = identity + '/' + path
             relayed.append(entry)
             if not step1_done.is_set() and entry in {'iso-a/done-a.txt', 'iso-a/storage-fail-a.txt'}:
@@ -770,7 +784,7 @@ fetch(leaked ? "leaked-b.txt" : "clean-b.txt");
                 step2_done.set()
             elif step2_done.is_set() and entry in {'iso-a/persisted-a.txt', 'iso-a/done-a.txt', 'iso-a/storage-fail-a.txt'}:
                 step3_done.set()
-            return original_open(home, member, identity, path, byte_range)
+            return original_open(demo_assets, member, identity, path, *args)
 
         from skill_pilot.web import server as web_server
         original_dash_get = web_server.Handler.do_GET
@@ -829,12 +843,13 @@ fetch(leaked ? "leaked-b.txt" : "clean-b.txt");
         coord_url = f'http://127.0.0.1:{coord.server_port}/'
         profile = self.root / 'Browser profile isolation'
         try:
-            with patch.object(team, 'open_deliverable_file', recording_open), \
+            with patch.object(assets.DemoAssets, 'open', recording_open), \
                     patch.object(web_server.Handler, 'do_GET', wrapped_dash_get), \
                     patch.object(web_server.DemoHandler, 'do_GET', wrapped_demo_get):
                 process = subprocess.Popen([browser, '--headless=new', '--disable-gpu', '--no-first-run',
                                             '--no-default-browser-check', '--no-proxy-server', '--disable-extensions',
                                             '--disable-background-networking', '--disable-popup-blocking',
+                                            *(['--use-mock-keychain'] if sys.platform == 'darwin' else []),
                                             f'--user-data-dir={profile}', coord_url],
                                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
                 try:

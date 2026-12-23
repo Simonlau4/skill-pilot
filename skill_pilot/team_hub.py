@@ -903,6 +903,7 @@ class HubStore:
         self.data = Path(data).expanduser().resolve()
         self.github_refresh_hours = clean_github_refresh_hours(github_refresh_hours)
         self._in_flight_feedback = set()
+        self._blob_tallies = {}
 
     @contextmanager
     def locked(self):
@@ -1752,6 +1753,8 @@ class HubStore:
                 else:
                     atomic_write(path, previous[path])
             raise
+        finally:
+            self._blob_tallies.clear()
 
     def _catalog(self, member_id=None, skill_files=True):
         cards = {}
@@ -2055,11 +2058,10 @@ class HubStore:
 
     def _ensure_orphan_quota(self, member_id, incoming_bytes=0, *, protect=()):
         protected = set(protect)
-        used = (self._used_blobs(member_id) | protected) if protected else None
         extra_member = (self._inflight_by_member(member_id) + incoming_bytes) if incoming_bytes else 0
-        if self._orphan_blob_bytes(member_id, used) + extra_member > MAX_ORPHAN_BLOBS_BYTES:
+        if self._orphan_blob_bytes(member_id, protected) + extra_member > MAX_ORPHAN_BLOBS_BYTES:
             self._collect_blobs(member_id, min_age=ORPHAN_BLOB_TTL_SECONDS, protect=protected)
-            if self._orphan_blob_bytes(member_id, used) + extra_member > MAX_ORPHAN_BLOBS_BYTES:
+            if self._orphan_blob_bytes(member_id, protected) + extra_member > MAX_ORPHAN_BLOBS_BYTES:
                 raise HubError(507, '当前成员未完成的临时上传文件过多，请稍后重试。')
         if not protected:
             hub_limit = max(MAX_ORPHAN_BLOBS_BYTES, MAX_SUGGESTION_TOTAL_BYTES)
@@ -2121,18 +2123,49 @@ class HubStore:
                 used.update(f['sha256'] for f in self._package(member_id, name)['files'].values())
         return used
 
-    def _orphan_blob_bytes(self, member_id, used=None):
-        used = self._used_blobs(member_id) if used is None else used
-        total = 0
-        for folder in (self._blob_dir(member_id), self._deliverable_dir(member_id) / 'uploads'):
-            if not folder.is_dir():
-                continue
-            for entry in folder.iterdir():
-                if entry.is_file() and (folder.name == 'uploads' or entry.name not in used):
+    def _blob_stamp(self, member_id):
+        """Changes when files or lists of this member are added, replaced or removed."""
+        stamp = []
+        for path in (self._blob_dir(member_id), self._deliverable_dir(member_id) / 'items',
+                     self._doc_dir(member_id) / 'items', self.data / 'packages' / member_id,
+                     self._listing_path(member_id), self.data / 'suggestions'):
+            try:
+                info = path.stat()
+                stamp.append((info.st_ino, info.st_mtime_ns, info.st_size))
+            except FileNotFoundError:
+                stamp.append(None)
+        return stamp
+
+    def _blob_tally(self, member_id):
+        """Files nobody lists yet, by size. Kept between uploads: reading every list and file of the whole
+        hub for each arriving file made a large upload slow for everyone. Every write that can change
+        what is listed drops it; the stamp covers changes made by another process."""
+        stamp = self._blob_stamp(member_id)
+        tally = self._blob_tallies.get(member_id)
+        if tally is None or tally['stamp'] != stamp:
+            used, orphans = self._used_blobs(member_id), {}
+            blobs = self._blob_dir(member_id)
+            for entry in (os.scandir(blobs) if blobs.is_dir() else ()):
+                if entry.name not in used:
                     try:
-                        total += entry.stat().st_size
+                        if entry.is_file():
+                            orphans[entry.name] = entry.stat().st_size
                     except FileNotFoundError:
                         pass
+            tally = {'stamp': stamp, 'used': used, 'orphans': orphans, 'bytes': sum(orphans.values())}
+            self._blob_tallies[member_id] = tally
+        return tally
+
+    def _orphan_blob_bytes(self, member_id, protected=()):
+        tally = self._blob_tally(member_id)
+        total = tally['bytes'] - sum(tally['orphans'].get(digest, 0) for digest in protected)
+        uploads = self._deliverable_dir(member_id) / 'uploads'
+        for entry in (uploads.iterdir() if uploads.is_dir() else ()):
+            try:
+                if entry.is_file():
+                    total += entry.stat().st_size
+            except FileNotFoundError:
+                pass
         return total
 
     def _total_orphan_blob_bytes(self):
@@ -2144,12 +2177,23 @@ class HubStore:
         target = blobs / digest
         if not target.is_file():
             self._ensure_orphan_quota(member_id, protect=protect)
-        os.replace(temporary, target)
-        return {'sha256': digest, 'size': target.stat().st_size}
+        tally = self._blob_tally(member_id)
+        try:
+            os.replace(temporary, target)
+            size = target.stat().st_size
+            if digest not in tally['used']:
+                tally['bytes'] += size - tally['orphans'].get(digest, 0)
+                tally['orphans'][digest] = size
+            tally['stamp'] = self._blob_stamp(member_id)
+        except BaseException:
+            self._blob_tallies.pop(member_id, None)
+            raise
+        return {'sha256': digest, 'size': size}
 
     def _collect_blobs(self, member_id, min_age=0, protect=()):
         # A parallel upload of the same member may lose a blob here; its list then gets 409 with
         # `missing` and the uploader sends those again, so no reservation is kept.
+        self._blob_tallies.pop(member_id, None)
         blobs = self._blob_dir(member_id)
         used = self._used_blobs(member_id) | set(protect)
         cutoff = (datetime.now(timezone.utc).timestamp() - min_age) if min_age > 0 else None
@@ -2539,7 +2583,7 @@ class HubStore:
             raise HubError(404, '成品里没有这个文件。')
         blob = self._blob_dir(member_id) / entry['sha256']
         kind = DELIVERABLE_TYPES.get(Path(path).suffix.lower(), 'application/octet-stream')
-        return blob.open('rb'), entry['size'], kind
+        return blob.open('rb'), entry['size'], kind, entry['sha256']
 
     def _doc_dir(self, member_id):
         return self.data / 'docs' / member_id
@@ -2996,6 +3040,7 @@ class HubStore:
 class Handler(BaseHTTPRequestHandler):
     _auth_member = None
     _auth_stamp = None
+    disable_nagle_algorithm = True
 
     def setup(self):
         super().setup()
@@ -3004,14 +3049,26 @@ class Handler(BaseHTTPRequestHandler):
     def log_message(self, *args):
         pass  # Never log headers, request paths, tokens or uploaded lists.
 
-    def _json(self, status, data):
+    def _json(self, status, data, *, revalidate=False):
         body = json.dumps(data, ensure_ascii=False).encode('utf-8')
+        tag = None
+        if revalidate:
+            tag = f'"{hashlib.sha256(body).hexdigest()}"'
+            if (not self.headers.get_all('Transfer-Encoding') and
+                    self.headers.get_all('Content-Length', []) in ([], ['0'])):
+                self._reuse_blob_connection()
+            if any(value.strip().removeprefix('W/') in (tag, '*')
+                   for line in self.headers.get_all('If-None-Match', []) for value in line.split(',')):
+                status = 304
         self.send_response(status)
-        self.send_header('Content-Type', 'application/json; charset=utf-8')
-        self.send_header('Content-Length', str(len(body)))
+        if status != 304:
+            self.send_header('Content-Type', 'application/json; charset=utf-8')
+            self.send_header('Content-Length', str(len(body)))
+        if tag:
+            self.send_header('ETag', tag)
         self.send_header('Cache-Control', 'no-store')
         self.end_headers()
-        if self.command != 'HEAD':
+        if status != 304 and self.command != 'HEAD':
             self.wfile.write(body)
 
     def send_error(self, code, message=None, explain=None):
@@ -3020,6 +3077,7 @@ class Handler(BaseHTTPRequestHandler):
     def parse_request(self):
         self._auth_member = None
         self._auth_stamp = None
+        self.protocol_version = 'HTTP/1.0'
         if not super().parse_request():
             return False
         # The base parser collapses leading slashes; only the exact target is public.
@@ -3047,6 +3105,14 @@ class Handler(BaseHTTPRequestHandler):
         self._auth_member = member
         self._auth_stamp = store._members_stamp()
         return member
+
+    def _reuse_blob_connection(self):
+        # Only completed blob operations can reuse the socket. Other routes and
+        # errors may leave a request body unread.
+        if (self.request_version == 'HTTP/1.1' and
+                'close' not in self.headers.get('Connection', '').replace(' ', '').lower().split(',')):
+            self.protocol_version = 'HTTP/1.1'
+            self.close_connection = False
 
     def _length(self, limit, too_large):
         lengths = self.headers.get_all('Content-Length', [])
@@ -3099,8 +3165,12 @@ class Handler(BaseHTTPRequestHandler):
         store = self.server.store
         with store.locked():
             self._current_member()
-            stream, size, kind = store._deliverable_file(member_id, identity, urllib.parse.unquote(path))
-        self._send_file(stream, size, kind, self.headers.get('Range'))
+            stream, size, kind, digest = store._deliverable_file(member_id, identity, urllib.parse.unquote(path))
+        etag = f'"{digest}"'
+        if self.headers.get('If-Match') not in (None, etag):
+            stream.close()
+            raise HubError(412, '成品已经更新，请重新打开。')
+        self._send_file(stream, size, kind, self.headers.get('Range'), blob=True, etag=etag)
 
     def _serve_doc_file(self, member_id, identity, path):
         store = self.server.store
@@ -3115,7 +3185,7 @@ class Handler(BaseHTTPRequestHandler):
         with store.locked():
             self._current_member()
             stream, size = store._package_file(member_id, name, version, digest)
-        self._send_file(stream, size, 'application/octet-stream', attachment=True)
+        self._send_file(stream, size, 'application/octet-stream', attachment=True, blob=True)
 
     def _serve_feedback_attachment(self, row_id, digest):
         store = self.server.store
@@ -3129,11 +3199,15 @@ class Handler(BaseHTTPRequestHandler):
         except (ConnectionAbortedError, TimeoutError, OSError):
             return
 
-    def _send_file(self, stream, size, kind, range_header=None, attachment=False, filename=None, csp=None):
+    def _send_file(self, stream, size, kind, range_header=None, attachment=False, filename=None, csp=None,
+                   *, blob=False, etag=None):
         # Stream outside the data lock; the version was checked when opening the file.
         with stream:
             span = byte_range(range_header, size)
             start, end = span or (0, size - 1)
+            if (blob and not self.headers.get_all('Transfer-Encoding') and
+                    self.headers.get_all('Content-Length', []) in ([], ['0'])):
+                self._reuse_blob_connection()
             self.send_response(206 if span else 200)
             self.send_header('Content-Type', kind)
             self.send_header('Content-Length', str(end - start + 1))
@@ -3149,6 +3223,8 @@ class Handler(BaseHTTPRequestHandler):
                 self.send_header('Accept-Ranges', 'bytes')
             if span:
                 self.send_header('Content-Range', f'bytes {start}-{end}/{size}')
+            if etag:
+                self.send_header('ETag', etag)
             self.send_header('Cache-Control', 'no-store')
             self.send_header('X-Content-Type-Options', 'nosniff')
             if csp:
@@ -3160,6 +3236,7 @@ class Handler(BaseHTTPRequestHandler):
                 while remaining > 0:
                     chunk = stream.read(min(1024 * 1024, remaining))
                     if not chunk:
+                        self.close_connection = True
                         break
                     self.wfile.write(chunk)
                     remaining -= len(chunk)
@@ -3280,7 +3357,9 @@ class Handler(BaseHTTPRequestHandler):
             if self.command not in allowed:
                 raise HubError(405, '这个地址不支持这项操作。')
             if blob:
-                self._json(200, self._receive_blob(blob[1]))
+                result = self._receive_blob(blob[1])
+                self._reuse_blob_connection()
+                self._json(200, result)
                 return
             if package and package[3]:
                 self._serve_package_file(package[1], package[2], query['version'][0], package[3])
@@ -3432,7 +3511,7 @@ class Handler(BaseHTTPRequestHandler):
                     store.finish_feedback(row['id'], 'failed')
                     raise
                 store.finish_feedback(row['id'], 'sent')
-            self._json(200, result)
+            self._json(200, result, revalidate=bool(deliverable))
         except HubError as error:
             self._json(error.status, {'error': str(error), **error.extra})
         except (ValueError, KeyError, TypeError):

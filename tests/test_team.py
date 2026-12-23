@@ -1164,8 +1164,8 @@ class TeamTests(unittest.TestCase):
         self.publish(('acme-local',))
         package = team.package
         temporary = []
-        def download(*args):
-            path = package(*args)
+        def download(*args, **kwargs):
+            path = package(*args, **kwargs)
             temporary.append(path.parent)
             operations.apply_assign([{'skill': 'acme-other', 'agent': 'claude', 'enabled': False}], home=self.other)
             return path
@@ -1557,11 +1557,17 @@ class TeamTests(unittest.TestCase):
 
         original = team._upload_blob
         attempted = []
+        completed = []
+        lock = threading.Lock()
         def interrupted(config, digest, data):
-            attempted.append(digest)
-            if len(attempted) == 2:
-                raise ValueError('连接断开')
-            return original(config, digest, data)
+            with lock:
+                attempted.append(digest)
+                if len(attempted) == 2:
+                    raise ValueError('连接断开')
+            result = original(config, digest, data)
+            with lock:
+                completed.append(digest)
+            return result
 
         self.raw_put([listing('acme-local', 'files')])
         config = team.settings(self.home)
@@ -1574,8 +1580,9 @@ class TeamTests(unittest.TestCase):
         self.assertEqual(current()['source']['version'], previous)
         with patch.object(team, '_upload_blob', wraps=original) as upload:
             team.listings_apply(self.home, saved)
-        self.assertEqual(upload.call_count, 432)
-        self.assertNotIn(attempted[0], [call.args[1] for call in upload.call_args_list])
+        self.assertTrue(completed)
+        self.assertEqual(upload.call_count, 433 - len(completed))
+        self.assertTrue(set(completed).isdisjoint(call.args[1] for call in upload.call_args_list))
 
         # Even a same-size damaged file must abort before changing the recipient's library.
         listing_row = current()
