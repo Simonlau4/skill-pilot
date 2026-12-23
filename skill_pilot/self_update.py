@@ -291,8 +291,8 @@ def passed_revision(project, before, system):
         if not runs:
             raise ValueError()
         for run in runs:
-            revision, tree = run['head_sha'], run['head_commit']['tree_id']
-            if not REVISION.fullmatch(revision) or not REVISION.fullmatch(tree):
+            revision = run['head_sha']
+            if not REVISION.fullmatch(revision):
                 raise ValueError()
             if revision == before.get('revision'):
                 return '', held
@@ -303,9 +303,6 @@ def passed_revision(project, before, system):
             if result == 'passed':
                 return revision, held
             held = held or result
-            # A ZIP installed for the first time does not know its revision, but may already be newer.
-            if not before['checkout'] and not before.get('revision') and same_files(project, before, official_files(tree)):
-                return '', held
     except (KeyError, TypeError, AttributeError, ValueError) as error:
         if isinstance(getattr(error, 'diagnostic_detail', None), str):
             raise
@@ -333,9 +330,29 @@ def includes(project, before, target, date):
         return False
 
 
+def zip_order(project, before, target):
+    """Where a ZIP without a recorded revision stands: 'newer' than target, 'other' or 'unknown'.
+
+    Follows main itself, because a new commit may have no check listed yet.
+    """
+    try:
+        rows = {row['sha']: row for row in reversed(official_metadata('commits?sha=' + BRANCH + '&per_page=100'))}
+        revision, trees = next(reversed(rows)), []
+        while revision != target:
+            if len(trees) == CHECK_LOOKUPS:
+                return 'unknown'
+            row = rows[revision]
+            trees.append(row['commit']['tree']['sha'])
+            revision = row['parents'][0]['sha']
+    except (KeyError, IndexError, TypeError, StopIteration):
+        return 'unknown'
+    return 'newer' if any(same_files(project, before, official_files(tree)) for tree in trees) else 'other'
+
+
 def held_notice(held, name):
     return {'pending': f'已是可以升级到的最新版本。还有更新的版本正在 {name} 上检查，通过后会提示升级。',
             'failed': f'已是可以升级到的最新版本。还有更新的版本没在 {name} 上检查通过，暂不提供。',
+            'unknown': '没能确认当前版本和新版的先后，先不升级，当前版本可以照常使用。',
             'none': f'最近的版本都没在 {name} 上检查通过，先不升级，当前版本可以照常使用。'}.get(held, '')
 
 
@@ -356,7 +373,11 @@ def check(home, project=PROJECT):
         if target:
             commit = official_metadata('git/commits/' + target)
             tree, date = commit['tree']['sha'], commit['committer']['date']
-        if not target or includes(project, before, target, date):
+        order = ''
+        if target and not before['checkout'] and not (before.get('revision') and before.get('date')):
+            order = zip_order(project, before, target)
+            held = 'unknown' if order == 'unknown' else held
+        if not target or order in ('newer', 'unknown') or includes(project, before, target, date):
             notice = held_notice(held, system_name)
             if not before['checkout']:
                 version = start_build['version']

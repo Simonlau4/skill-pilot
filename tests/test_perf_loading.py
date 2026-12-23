@@ -89,6 +89,18 @@ class BlobCacheTests(unittest.TestCase):
                 release.set()
             self.assertEqual(loading_video.result(timeout=2), video)
 
+    @unittest.skipIf(os.name == 'nt', 'POSIX symlink')
+    def test_a_linked_lock_file_is_refused_and_memory_is_used(self):
+        cache = blob_cache.BlobCache(self.home)
+        cache.root.mkdir(parents=True)
+        outside = self.home / 'outside'
+        (cache.root / '.lock').symlink_to(outside)
+        raw = b'demo'
+        cache.put(demos.sha(raw), raw)
+        self.assertFalse(outside.exists())
+        self.assertFalse(cache._path(demos.sha(raw)).exists())
+        self.assertEqual(cache.get(demos.sha(raw), len(raw)), raw)
+
     def test_eviction_skips_directory_links_and_guards_deletion(self):
         cache = blob_cache.BlobCache(self.home, disk_limit=5)
         cache.root.mkdir(parents=True)

@@ -30,10 +30,11 @@ class Official:
         self.queries.append(endpoint)
         repository = self.case.upstream
         ids = {revision: number for number, revision in enumerate(self.checks, 1)}
-        if endpoint.startswith('commits?sha=main'):  # What the previous version asked for.
-            head = git(repository, 'rev-parse', 'main')
-            return [{'sha': head, 'commit': {'tree': {'sha': git(repository, 'rev-parse', 'main^{tree}')},
-                                             'committer': {'date': self.date(head)}}}]
+        if endpoint.startswith('commits?sha=main'):
+            rows = (line.split('|') for line in git(repository, 'log', '--format=%H|%T|%P|%cI', 'main').splitlines())
+            return [{'sha': sha, 'parents': [{'sha': parent} for parent in parents.split()],
+                     'commit': {'tree': {'sha': tree}, 'committer': {'date': date}}}
+                    for sha, tree, parents, date in rows]
         if endpoint.startswith('actions/workflows/tests.yml/runs?'):
             rows = []
             for revision, results in reversed(self.checks.items()):
@@ -159,6 +160,29 @@ class CheckedVersionTests(unittest.TestCase):
                     review = self.check()
                     self.assertFalse(review['available'])
                     self.assertEqual(review['latest_version'], review['current_version'])
+
+    def test_a_new_zip_whose_check_is_not_listed_yet_is_kept(self):
+        prepare(self, False)
+        good = self.official.release('Good')
+        newer = self.official.release('Just published')
+        del self.official.checks[newer]
+        original = (self.code / 'skill_pilot/added.py')
+        original.write_text(git(self.upstream, 'show', newer + ':skill_pilot/added.py') + '\n')
+        self_update.record_installation(self.code)
+        review = self.check()
+        self.assertFalse(review['available'])
+        self.assertEqual(review['latest_version'], review['current_version'])
+        # An older ZIP without a recorded revision still moves up to the checked version.
+        original.unlink()
+        self_update.record_installation(self.code)
+        self.assertEqual(self.check()['target'], good)
+        # Without the order of versions nothing is offered.
+        answer = self.official
+        with patch.object(self_update, 'official_metadata',
+                          lambda endpoint: [] if endpoint.startswith('commits?') else answer(endpoint)):
+            review = self.check()
+        self.assertFalse(review['available'])
+        self.assertIn('没能确认当前版本和新版的先后', review['notice'])
 
     def test_no_recent_pass_and_no_readable_result_offer_nothing_and_say_so(self):
         prepare(self, False)

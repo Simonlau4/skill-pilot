@@ -1,5 +1,6 @@
 """A disposable, content-addressed cache shared by team downloads and demos."""
 from collections import OrderedDict
+from contextlib import contextmanager
 from functools import lru_cache
 from pathlib import Path
 import hashlib
@@ -43,6 +44,16 @@ class BlobCache:
                 not path.resolve().is_relative_to(self.root.resolve())):
             raise ValueError('文件不在缓存文件夹里。')
 
+    @contextmanager
+    def _locked(self):
+        path = self.root / '.lock'
+        self._guard_entry(path)
+        if path.is_symlink():
+            raise ValueError('缓存的锁文件指向了其他位置。')
+        with path.open('a+b') as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            yield
+
     def get(self, digest, size):
         path = self._path(digest)
         with self.lock:
@@ -67,8 +78,7 @@ class BlobCache:
                         os.utime(path, None)
                 else:
                     # The shared lock and stat check protect a concurrent replacement.
-                    with (self.root / '.lock').open('a+b') as lock:
-                        fcntl.flock(lock, fcntl.LOCK_EX)
+                    with self._locked():
                         self._guard_entry(path)
                         if path.stat() == checked:
                             path.unlink()
@@ -97,8 +107,7 @@ class BlobCache:
     def _put_disk(self, path, raw):
         self._guard_entry(path)
         path.parent.mkdir(parents=True, exist_ok=True)
-        with (self.root / '.lock').open('a+b') as lock:
-            fcntl.flock(lock, fcntl.LOCK_EX)
+        with self._locked():
             # Other Skill Pilot processes may share this cache. Reads touch only the blob,
             # while inserts and removals also touch the root to invalidate the size tally.
             stamp = self.root.stat().st_mtime_ns
