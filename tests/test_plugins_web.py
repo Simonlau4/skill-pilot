@@ -74,6 +74,26 @@ class PluginInventoryTests(unittest.TestCase):
         self.assertEqual(personal['manual']['description'], 'Manual example')
         self.assertGreater(personal['manual']['description_tokens'], 0)
 
+    def test_plugins_describe_themselves_and_broken_manifests_are_ignored(self):
+        root = self.home / '.codex/plugins/user'
+        def manifest(name, text, kind='.codex-plugin'):
+            path = root / name / kind / 'plugin.json'
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(text, encoding='utf-8')
+        manifest('mail', '{"description": "long", "apps": "./.app.json", "interface": {"displayName": "Mail", "shortDescription": "Read\\n mail"}}')
+        manifest('mail', '{"description": "for another agent", "displayName": "Other"}', '.claude-plugin')
+        manifest('plain', '{"description": "%s"}' % ('x' * 400))
+        manifest('broken', '{not json')
+        manifest('odd', '["list"]')
+        manifest('types', '{"interface": "text", "displayName": 3, "description": {"a": 1}}')
+        about = {}
+        found = plugin_skills.installed(self.home, profiles.by_id(self.home)['codex'], about)
+        self.assertEqual(found.keys(), about.keys())
+        self.assertEqual(about['mail'], {'title': 'Mail', 'summary': 'Read mail', 'service': True})
+        self.assertEqual(len(about['plain']['summary']), 200)
+        for name in ('broken', 'odd', 'types'):
+            self.assertEqual(about[name], {'title': '', 'summary': '', 'service': False})
+
 
 class PluginWebTests(unittest.TestCase):
     skill = test_operations.OperationsTests.skill

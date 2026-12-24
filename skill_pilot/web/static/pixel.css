@@ -67,7 +67,7 @@ body { position: relative; display: flow-root; }
 }
 #tip { clip-path: var(--notch); }
 #connection { clip-path: none; }
-:is(.btn, .home-cta, .home-jump, .nav-item, .jobs-toggle, .segmented, .seg, .search-field, .tag, .tag-pick, .flag, .update-up, .switch, .selection-plate, .home-todo-ico, .fold) { clip-path: var(--nick); }
+:is(.btn, .home-cta, .home-jump, .nav-item, .jobs-toggle, .segmented, .seg, .search-field, .cleanup-filter, .tag, .tag-pick, .flag, .update-up, .switch, .selection-plate, .home-todo-ico, .fold) { clip-path: var(--nick); }
 /* 浮在页面上面的几块：没有阴影，用一圈深色像素边和底下分开。 */
 :is(.action-bar, .program-popup, .jobs-panel, .side-panel, .dialog) { box-shadow: inset 0 0 0 4px var(--shell); }
 .action-bar { background: var(--panel); }
@@ -97,8 +97,7 @@ input[type="checkbox"]:disabled { opacity: 0.5; }
 /* ---------- 页头 ---------- */
 
 .topbar-row { min-height: 56px; padding: 8px 14px; background: var(--panel); color: var(--ink); }
-.brand-mark { width: 28px; height: 18px; fill: #D97757; }
-.brand-eyes { fill: var(--ink); }
+.brand-mark { width: 32px; height: 32px; }
 .nav { padding: 0; background: none; }
 .nav-item { color: var(--ink-2); }
 .nav-item:hover { background: var(--panel-deep); color: var(--ink); }
@@ -112,13 +111,13 @@ input[type="checkbox"]:disabled { opacity: 0.5; }
 
 /* ---------- Agent 小人 ---------- */
 
-:is(.rail-name, .who-name, .install-target, .assign-to-agents .check-hit) .swatch[data-agent] {
+:is(.rail-name, .who-name, .install-target, .assign-to-agents .check-hit, .plugin-also) .swatch[data-agent] {
   width: 32px;
   height: 22px;
   background: var(--sprite) center / calc(var(--sprite-w) * 2px) calc(var(--sprite-h) * 2px) no-repeat;
   image-rendering: pixelated;
 }
-:is(.install-target, .assign-to-agents .check-hit) .swatch[data-agent] { width: 16px; height: 11px; background-size: calc(var(--sprite-w) * 1px) calc(var(--sprite-h) * 1px); }
+:is(.install-target, .assign-to-agents .check-hit, .plugin-also) .swatch[data-agent] { width: 16px; height: 11px; background-size: calc(var(--sprite-w) * 1px) calc(var(--sprite-h) * 1px); }
 @keyframes pixel-hop { 50% { transform: translateY(-6px); } }
 .rail-item:hover .swatch[data-agent] { animation: pixel-hop 500ms steps(3) infinite; }
 .agent-head h2 .swatch { display: none; }
@@ -207,6 +206,41 @@ input[type="checkbox"]:disabled { opacity: 0.5; }
 .home-tip { background: var(--shell); color: var(--shell-ink); }
 .home-tip span { color: var(--shell-ink-2); }
 
+/* ---------- 团队页的小宠物 ---------- */
+
+#team-tabpanel { position: relative; }
+#team-pets { position: absolute; z-index: 2; top: 0; left: 0; width: 100%; height: 0; pointer-events: none; }
+.pet {
+  position: absolute;
+  bottom: 0;
+  left: 0;
+  width: calc(var(--sprite-w) * 3px);
+  height: calc(var(--sprite-h) * 3px);
+  padding: 0;
+  border: 0;
+  background: var(--sprite) center / 100% 100% no-repeat;
+  image-rendering: pixelated;
+  cursor: grab;
+  pointer-events: auto;
+  touch-action: none;
+  -webkit-touch-callout: none;
+  user-select: none;
+  transform-origin: 50% 100%;
+}
+.pet.is-held { z-index: 2; cursor: grabbing; animation: pet-dangle 320ms steps(2) infinite alternate; }
+.pet.is-hurt { animation: pet-slam 600ms steps(8); }
+.pet.is-cross::before { content: ""; position: absolute; top: -15px; right: 9px; width: 3px; height: 3px; color: #D8483E; box-shadow: 3px 0, 9px 0, 0 3px, 3px 3px, 9px 3px, 12px 3px, 0 9px, 3px 9px, 9px 9px, 12px 9px, 3px 12px, 9px 12px; }
+@keyframes pet-dangle { from { transform: rotate(-9deg); } to { transform: rotate(9deg); } }
+@keyframes pet-slam { 0% { transform: scale(1.25, .5); } 35% { transform: none; } 50%, 80% { transform: translateX(-3px); } 65%, 95% { transform: translateX(3px); } 100% { transform: none; } }
+.pet::after { content: ""; position: absolute; inset: -4px; }
+.pet[hidden] { display: none; }
+.pet-say { position: absolute; z-index: 1; bottom: 0; left: 0; max-width: 300px; margin: 0; padding: 3px 10px; overflow: hidden; background: var(--shell); color: var(--shell-ink); clip-path: var(--nick); font-size: var(--fs-small); line-height: 1.5; text-overflow: ellipsis; white-space: nowrap; }
+.pet-say:empty { display: none; }
+.pet-heart { position: absolute; width: 3px; height: 3px; color: #D8483E; box-shadow: 3px 0, 12px 0, 0 3px, 3px 3px, 6px 3px, 9px 3px, 12px 3px, 15px 3px, 3px 6px, 6px 6px, 9px 6px, 12px 6px, 6px 9px, 9px 9px; animation: pet-heart 700ms steps(6) forwards; }
+.pet-bump { position: absolute; width: 3px; height: 3px; color: #F2B632; box-shadow: -12px 0, 30px 0, -6px -9px, 24px -9px, 9px -15px; animation: pet-heart 400ms steps(4) forwards; }
+@keyframes pet-heart { from { transform: translateY(6px); } to { transform: translateY(-12px); opacity: 0; } }
+.is-picked { background: var(--warn-bg) !important; }
+
 /* ---------- 技能页、插件页 ---------- */
 
 .skills-split { grid-template-columns: 248px minmax(0, 1fr); gap: 20px; }
@@ -234,12 +268,14 @@ input[type="checkbox"]:disabled { opacity: 0.5; }
 .segmented > .selection-plate { background: var(--shell); }
 .segmented .seg[aria-pressed="true"], .segmented .seg[aria-pressed="true"] .n { color: var(--shell-ink); }
 .segmented:not(:has(.selection-plate)) .seg[aria-pressed="true"] { background: var(--shell); }
+#cleanup-table th { padding-block: 4px; vertical-align: middle; }
 .filter-rail > .filters .selection-plate { background: var(--panel-deep); }
+.plugin-item { clip-path: var(--nick); }
 
 /* ---------- 一屏放完：整页不滚，风景吃掉多余高度，列表在自己的框里滚 ---------- */
 
 @media (min-width: 1024px) and (min-height: 600px) {
-  html:is([data-page="home"], [data-page="skills"], [data-page="plugins"]) {
+  html[data-page] {
     & body { display: flex; flex-direction: column; height: 100vh; overflow: hidden; }
     & .topbar { flex: none; width: 100%; }
     & .page { flex: 1; width: 100%; min-height: 0; padding-top: 16px; padding-bottom: 24px; display: flex; flex-direction: column; }
@@ -249,6 +285,7 @@ input[type="checkbox"]:disabled { opacity: 0.5; }
     & .first-run { flex: 0 1 auto; }
     & .first-run { overflow-y: auto; width: 100%; }
   }
+  html:is([data-page="cleanup"], [data-page="team"], [data-page="tools"], [data-page="settings"]) .page { padding-top: 40px; }
   .home-main { flex: 1; min-height: 0; grid-template-rows: minmax(min-content, 1fr) auto minmax(0, auto); }
   .home-hero-copy { min-height: 0; padding-bottom: 20px; }
   :is(.home-map-wrap, .home-lower) { min-height: 0; overflow-y: auto; scrollbar-width: none; }
@@ -263,12 +300,35 @@ input[type="checkbox"]:disabled { opacity: 0.5; }
   .filter-slot { position: relative; top: 0; height: 100%; }
   .filter-rail { max-height: 100%; }
   .has-action-bar .skills-results { padding-bottom: 150px; }
+  .plugin-results { display: flex; flex-direction: column; overflow: hidden; }
+  .plugin-results > .skills-results-head { flex: none; }
+  .plugin-split { flex: 1; min-height: 0; grid-template-rows: minmax(0, 1fr); align-items: stretch; }
+  .plugin-split > * { min-height: 0; overflow-y: auto; overscroll-behavior: contain; scrollbar-width: thin; }
+  .plugin-list { padding-right: 8px; }
+
+  html[data-page="cleanup"] .page { padding-top: 52px; }
+  /* 清理、工具：上面的搜索和筛选不动，名单在框里滚 */
+  #cleanup-ready:not([hidden]) { flex: 1; min-height: 0; display: flex; flex-direction: column; }
+  #cleanup-ready > *, #page-tools > * { flex: none; }
+  #cleanup-ready > .table-wrap, #page-tools > .tools-list { flex: 0 1 auto; min-height: 0; overflow-y: auto; overscroll-behavior: contain; scrollbar-width: thin; }
+  .has-action-bar #cleanup-ready > .table-wrap { padding-bottom: calc(min(220px, 24vh) + 100px); }
+
+  /* 团队、设置：左边目录不动，右边滚 */
+  .team-split:not([hidden]), .settings-split { flex: 1; min-height: 0; grid-template-rows: minmax(0, 1fr); align-items: stretch; }
+  .team-rail { max-height: 100%; }
+  .team-main { display: flex; flex-direction: column; min-height: 0; }
+  .team-main > * { flex: none; }
+  #store-queue { max-height: 40%; overflow-y: auto; }
+  .team-main > #team-tabpanel { flex: 1; min-height: 0; }
+  .settings-nav { position: static; align-self: start; max-height: 100%; overflow-y: auto; }
+  .settings-main { align-content: start; min-height: 0; }
+  :is(#team-tabpanel, .settings-main) { overflow-y: auto; overscroll-behavior: contain; scrollbar-width: thin; }
 }
 @media (min-width: 1024px) and (min-height: 600px) and (max-height: 800px) {
   .topbar { margin-top: 12px; }
   .home-main { gap: 12px 16px; }
   .home-hero-copy { padding-block: 6px 12px; }
-  .home-agent:nth-child(-n+3) { min-height: 126px; padding-block: 12px; }
+  .home-agent:nth-child(-n+3) { min-height: 140px; padding-block: 14px; }
   :is(.home-map-wrap, .home-lower) { padding: 14px 20px; }
   :is(.home-map-head, .home-section-head) { margin-bottom: 8px; }
   .home-map { row-gap: 8px; }
@@ -276,6 +336,16 @@ input[type="checkbox"]:disabled { opacity: 0.5; }
   .skills-split { gap: 12px 16px; }
   .skills-split > .agent-head { padding-block: 4px 40px; min-height: 126px; }
   .rail-item { padding-block: 6px; gap: 3px; }
+}
+/* 窗口够高：风景只占上面三分之一多一点，多出来的高度分给下面的卡片 */
+@media (min-width: 1024px) and (min-height: 860px) {
+  .home-main { grid-template-rows: minmax(min-content, calc(30vh / var(--z))) auto minmax(0, 1fr); }
+  .home-hero-copy { align-content: center; }
+  .home-agent:nth-child(-n+3) { min-height: 176px; }
+  .home-map-wrap { display: flex; flex-direction: column; }
+  .home-map { flex: 1; align-content: space-evenly; }
+  .home-dots { grid-template-columns: repeat(auto-fill, 10px); }
+  .home-dot { width: 10px; height: 10px; }
 }
 @media (min-width: 1024px) and (max-height: 700px) { .home-big-n { font-size: 60px; } .home-who { margin-top: 8px; } .home-actions { margin-top: 10px; } .home-agent:nth-child(-n+3) { min-height: 112px; padding-block: 8px; gap: 3px; } }
 @media (min-width: 1800px) and (min-height: 900px) {
@@ -308,4 +378,6 @@ input[type="checkbox"]:disabled { opacity: 0.5; }
   .home-agents { grid-template-columns: minmax(0, 1fr); }
   .home-map { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .skills-split > .agent-head { grid-template-columns: minmax(0, 1fr); }
+  #plugin-head { grid-template-columns: minmax(0, 1fr); row-gap: var(--sp-2); }
+  .shelf-head-end { min-width: 0; max-width: 100%; }
 }

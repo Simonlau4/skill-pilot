@@ -29,9 +29,62 @@ class PixelStaticTests(unittest.TestCase):
         spec.loader.exec_module(module)
         self.assertEqual((STATIC / 'pixel-digits.ttf').read_bytes(), module.build())
 
+    def test_logo_is_the_same_everywhere_and_matches_its_generator(self):
+        spec = importlib.util.spec_from_file_location('make_pixel_logo', ROOT / 'scripts' / 'make-pixel-logo.py')
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        self.assertTrue(all(len(row) == 16 for row in module.ROCKET) and len(module.ROCKET) == 16)
+        self.assertIn(module.mark(), (STATIC / 'favicon.svg').read_text(encoding='utf-8'))
+        self.assertIn(module.mark(), (STATIC / 'index.html').read_text(encoding='utf-8'))
+        self.assertEqual((ROOT / 'assets' / 'SkillPilot.svg').read_text(encoding='utf-8'), module.app_svg())
+        self.assertEqual((ROOT / 'assets' / 'SkillPilot.icns').read_bytes()[:4], b'icns')
+
     def test_dashboard_works_without_the_scenery(self):
         source = (STATIC / 'app.js').read_text(encoding='utf-8')
         self.assertEqual(re.findall(r'SPPixel(?!\?\.)', source), [])
+
+    def test_team_pets_are_real_buttons_and_never_move_when_motion_is_reduced(self):
+        html = (STATIC / 'index.html').read_text(encoding='utf-8')
+        team = html[html.index('id="team-tabpanel"'):html.index('id="store-all"')]
+        self.assertIn('id="team-pets"', team)
+        source = (STATIC / 'pixel.js').read_text(encoding='utf-8')
+        self.assertIn("document.createElement('button')", source)
+        self.assertIn('随手翻一张', source)
+        self.assertIn("say.setAttribute('role', 'status')", source)
+        # 走动只发生在动画循环里，循环本身在减少动态效果时停下。
+        self.assertEqual(source.count('movePets('), 2)
+        self.assertRegex(source, r"if \(!reduced\.matches && at - last > 66\) \{\n\s+if \(page === 'team' && paths\.length\) movePets\(")
+        self.assertIn('if (!pet || reduced.matches', source)
+        self.assertIn('if (!card || reduced.matches', source)
+
+    def test_thrown_pets_sulk_for_a_minute_and_skip_the_flight_when_motion_is_reduced(self):
+        source = (STATIC / 'pixel.js').read_text(encoding='utf-8')
+        self.assertIn('const SULK = 60,', source)
+        release = source[source.index('  function letGo()'):source.index('  function pickCard(pet)')]
+        self.assertLess(release.index('if (reduced.matches)'), release.index("mode: 'fly'"))
+        self.assertIn('if (thrown) { thrown = false; return; }', source)      # 砸完不会误点
+        self.assertIn('pet.node.style.translate =', source)                    # 转身用 scale，位置不能写在 transform 里
+        self.assertIn('touch-action: none', (STATIC / 'pixel.css').read_text(encoding='utf-8'))
+
+    def test_every_resident_on_the_team_page_has_a_figure(self):
+        source = (STATIC / 'pixel.js').read_text(encoding='utf-8')
+        sprites = source[source.index('  const SPRITES = {'):source.index('  /* 每个 Agent 的地盘')]
+        listed = source[source.index('  const RESIDENTS = ['):source.index('  // 名单比空地长')]
+        kinds = re.findall(r"\['(\w+)', '[^']+'\]", listed)
+        self.assertEqual(len(kinds), 10)
+        for kind in kinds:
+            self.assertRegex(sprites, rf"\n    {kind}: \[")
+        self.assertIn('[...next, ...RESIDENTS].map(', source)
+
+    def test_long_pages_scroll_inside_their_own_frame(self):
+        css = (STATIC / 'pixel.css').read_text(encoding='utf-8')
+        fixed = css[css.index('@media (min-width: 1024px) and (min-height: 600px) {'):]
+        self.assertIn('  html[data-page] {', fixed)
+        for frame in ('#cleanup-ready > .table-wrap', '#page-tools > .tools-list', '#team-tabpanel, .settings-main'):
+            rule = fixed[fixed.index(frame):]
+            self.assertIn('overflow-y: auto', rule[:rule.index('}')])
+        source = (STATIC / 'app.js').read_text(encoding='utf-8')
+        self.assertIn("{passive: true, capture: true}", source)   # 设置页右边自己滚时，目录高亮也要跟着走
 
     @unittest.skipUnless(shutil.which('node'), '需要 node')
     def test_every_agent_gets_a_figure(self):

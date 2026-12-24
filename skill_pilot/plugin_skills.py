@@ -1,5 +1,6 @@
 """Read installed plugins without changing their files or configuration."""
 from collections import defaultdict
+import json
 from pathlib import Path
 import tomllib
 
@@ -33,7 +34,39 @@ def _sources(root, agent, category):
             yield folder, folder.name, None
 
 
-def installed(home, profile):
+_MANIFESTS = ('.claude-plugin/plugin.json', '.codex-plugin/plugin.json', '.cursor-plugin/plugin.json', 'plugin.json')
+
+
+def _line(value, limit):
+    text = ' '.join(value.split()) if isinstance(value, str) else ''
+    return text if len(text) <= limit else text[:limit - 1].rstrip() + '…'
+
+
+def _about(packages, agent):
+    """The plugin's own display name, one-line summary and whether it connects a service."""
+    ordered = sorted(_MANIFESTS, key=lambda path: not path.startswith(f'.{agent}-'))
+    about = {'title': '', 'summary': '', 'service': False}
+    for package in packages:
+        for path in ordered:
+            manifest = package / path
+            try:
+                if not manifest.is_file() or manifest.stat().st_size > 1_000_000:
+                    continue
+                data = json.loads(manifest.read_text(encoding='utf-8'))
+            except (OSError, ValueError, RecursionError):
+                continue
+            if not isinstance(data, dict):
+                continue
+            shown = data['interface'] if isinstance(data.get('interface'), dict) else {}
+            about['title'] = about['title'] or _line(shown.get('displayName') or data.get('displayName'), 80)
+            about['summary'] = about['summary'] or _line(shown.get('shortDescription') or data.get('description'), 200)
+            about['service'] = about['service'] or bool(data.get('apps'))
+            break
+    return about
+
+
+def installed(home, profile, about=None):
+    """Skills per plugin; pass a dict as `about` to also collect how each plugin describes itself."""
     agent = profile['id']
     config_path = home / CONFIG_PATH
     config = {}
@@ -75,11 +108,12 @@ def installed(home, profile):
             if folder.parent.parent.name == 'cache':
                 packages.extend(path for path in folder.iterdir() if path.name not in _PLUGIN_CONTAINERS)
             if not skills and not any(
-                    (package / 'skills').is_dir() or any((package / manifest).is_file() for manifest in
-                        ('.claude-plugin/plugin.json', '.codex-plugin/plugin.json', '.cursor-plugin/plugin.json', 'plugin.json'))
+                    (package / 'skills').is_dir() or any((package / manifest).is_file() for manifest in _MANIFESTS)
                     for package in packages):
                 continue
             plugin = found.setdefault(owner, {})
+            if about is not None:
+                about[owner] = _about(packages, agent)
             for skill in skills:
                 name = skill['name']
                 if agent == 'codex' and is_disabled({**skill, 'name': owner + ':' + name}, rules):
