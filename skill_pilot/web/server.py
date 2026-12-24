@@ -26,7 +26,7 @@ from pathlib import Path
 
 from ..scan import scan
 from ..store import apply, backups, guard, preview, restore, target_home
-from .. import blob_transport, diagnostics, feedback, operations, updates, cleanup, labels, tags, sharing, team, self_update, extra_sources, github_digest, normalization, profiles, projects
+from .. import blob_transport, diagnostics, feedback, operations, updates, cleanup, labels, tags, sharing, team, self_update, extra_sources, look, github_digest, normalization, profiles, projects
 from .. import agents as agent_management, agent_discovery, skill_health, version as app_version
 from ..sources import github
 from ..environment import tool_environment
@@ -2543,7 +2543,8 @@ class Handler(BaseHTTPRequestHandler):
         elif path in assets.STATIC_TYPES:
             relative, kind = assets.STATIC_TYPES[path]
             compressed = assets.accepts_gzip(self.headers.get_all('Accept-Encoding', []))
-            body, tag = self.server.static_assets.get(STATIC / relative, self.server.token, compressed)
+            choices = look.load(self.server.home) if path == '/' else None
+            body, tag = self.server.static_assets.get(STATIC / relative, self.server.token, compressed, choices)
             # The page itself carries this session's token, so the browser never keeps a copy of it.
             headers = {'ETag': tag, 'Cache-Control': 'no-store' if path == '/' else 'no-cache', 'Vary': 'Accept-Encoding'}
             if compressed:
@@ -2766,7 +2767,7 @@ class Handler(BaseHTTPRequestHandler):
         read_routes.add('/api/external/preview')
         write_routes.add('/api/external/release')
         settings_routes = {'/api/settings/llm', '/api/settings/llm/test', '/api/labels/run',
-                           '/api/settings/extra-sources', '/api/tags', '/api/team/settings'}
+                           '/api/settings/extra-sources', '/api/settings/look', '/api/tags', '/api/team/settings'}
         program_routes = {'/api/program/check', '/api/program/download', '/api/program/import', '/api/program/apply'}
         if path.startswith(('/api/team/shares', '/api/team/upload/', '/api/team/import/')) or path == '/api/team/withdraw':
             self.reply(404, {'error': '没有这个团队商店操作。'})
@@ -2845,6 +2846,8 @@ class Handler(BaseHTTPRequestHandler):
                 elif path == '/api/tags':
                     result = tags.update(self.server.home, body)
                     self.reply(200, result)
+                elif path == '/api/settings/look':
+                    self.reply(200, look.save(self.server.home, body))
                 elif path == '/api/settings/extra-sources':
                     folder = body.get('path', '')
                     if not isinstance(folder, str):

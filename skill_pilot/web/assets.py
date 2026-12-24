@@ -56,13 +56,16 @@ class StaticAssets:
         self.lock = threading.Lock()
         self.entries = {}
 
-    def get(self, file, token, compressed):
+    def get(self, file, token, compressed, look=None):
+        look = look or {}
         with self.lock:
             info = file.stat()
-            signature = (file, info.st_mtime_ns, info.st_size, token)
+            signature = (file, info.st_mtime_ns, info.st_size, token, *look.values())
             cached = self.entries.get(file)
             if cached is None or cached[0] != signature:
                 raw = file.read_bytes().replace(b'__SESSION_TOKEN__', token.encode())
+                for name, value in look.items():
+                    raw = raw.replace(f'__{name.upper()}__'.encode(), value.encode())
                 zipped = gzip.compress(raw, compresslevel=6, mtime=0)
                 cached = (signature, (raw, etag(raw)), (zipped, etag(zipped)))
                 self.entries[file] = cached
