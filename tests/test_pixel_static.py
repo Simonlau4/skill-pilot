@@ -7,6 +7,7 @@ import subprocess
 import unittest
 from pathlib import Path
 
+from skill_pilot import look
 from skill_pilot.web.assets import STATIC_TYPES
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -47,6 +48,8 @@ class PixelStaticTests(unittest.TestCase):
         html = (STATIC / 'index.html').read_text(encoding='utf-8')
         team = html[html.index('id="team-tabpanel"'):html.index('id="store-all"')]
         self.assertIn('id="team-pets"', team)
+        page = (STATIC / 'index.html').read_text(encoding='utf-8')
+        self.assertIn('id="pets-switch"', page[page.index('id="page-team"'):page.index('id="team-pets"')])
         source = (STATIC / 'pixel.js').read_text(encoding='utf-8')
         self.assertIn("document.createElement('button')", source)
         self.assertIn('随手翻一张', source)
@@ -65,6 +68,41 @@ class PixelStaticTests(unittest.TestCase):
         self.assertIn('if (thrown) { thrown = false; return; }', source)      # 砸完不会误点
         self.assertIn('pet.node.style.translate =', source)                    # 转身用 scale，位置不能写在 transform 里
         self.assertIn('touch-action: none', (STATIC / 'pixel.css').read_text(encoding='utf-8'))
+
+    def test_every_character_can_cry_on_the_wall(self):
+        source = (STATIC / 'pixel.js').read_text(encoding='utf-8')
+        sprites = source[source.index('  const SPRITES = {'):source.index('  /* 哭脸')]
+        faces = source[source.index('  const CRY = {'):source.index('  // Codex 平时没有眼睛')]
+        self.assertEqual(sorted(re.findall(r'^    (\w+): \[', sprites, re.M)), sorted(re.findall(r'(\w+): \[', faces)))
+
+    def test_every_festival_choice_is_known_on_both_sides(self):
+        html = (STATIC / 'index.html').read_text(encoding='utf-8')
+        app = (STATIC / 'app.js').read_text(encoding='utf-8')
+        source = (STATIC / 'pixel.js').read_text(encoding='utf-8')
+        tabs = html[html.index('id="festival-tabs"'):html.index('id="festival-note"')]
+        self.assertEqual(sorted(re.findall(r'data-festival-choice="(\w+)"', tabs)), sorted(look.CHOICES['festival']))
+        notes = app[app.index('const FESTIVAL_NOTES = {'):app.index('function renderLook()')]
+        dressed = source[source.index('const FESTIVALS = {'):source.index('const XMAS = {')]
+        for choice in look.CHOICES['festival']:
+            self.assertRegex(notes, rf'\n  {choice}: ')
+            if choice not in ('auto', 'off'):
+                self.assertIn(f'{choice}: {{from:', dressed)
+
+    @unittest.skipUnless(shutil.which('node'), '需要 node')
+    def test_christmas_starts_and_ends_by_itself(self):
+        source = (STATIC / 'pixel.js').read_text(encoding='utf-8')
+        table = source[source.index('  const FESTIVALS = {'):source.index('  const XMAS = {')]
+        pick = source[source.index('  function pickFestival()'):source.index('  /* 帽子戴在头顶')]
+        script = '''
+const real = Date; let day, choice, festival = '';
+globalThis.document = {documentElement: {dataset: {}}};
+globalThis.Date = class extends real { constructor() { super(day); } };
+''' + table + pick + '''
+const see = (when, picked) => { day = when; choice = picked; pickFestival(); return festival; };
+console.log(JSON.stringify([see('2026-12-17T23:59:00', 'auto'), see('2026-12-18T00:00:00', 'auto'), see('2026-12-26T23:59:00', 'auto'),
+  see('2026-12-27T00:00:00', 'auto'), see('2026-12-25T12:00:00', 'off'), see('2026-07-01T12:00:00', 'christmas')]));'''
+        result = subprocess.run(['node', '-e', script], capture_output=True, text=True, check=True)
+        self.assertEqual(json.loads(result.stdout), ['', 'christmas', 'christmas', '', '', 'christmas'])
 
     def test_every_resident_on_the_team_page_has_a_figure(self):
         source = (STATIC / 'pixel.js').read_text(encoding='utf-8')

@@ -209,7 +209,8 @@ input[type="checkbox"]:disabled { opacity: 0.5; }
 /* ---------- 团队页的小宠物 ---------- */
 
 #team-tabpanel { position: relative; }
-#team-pets { position: absolute; z-index: 2; top: 0; left: 0; width: 100%; height: 0; pointer-events: none; }
+#team-ready { position: relative; }
+:is(#team-pets, #pet-walls) { position: absolute; z-index: 2; top: 0; left: 0; width: 100%; height: 0; pointer-events: none; }
 .pet {
   position: absolute;
   bottom: 0;
@@ -232,8 +233,16 @@ input[type="checkbox"]:disabled { opacity: 0.5; }
 .pet.is-cross::before { content: ""; position: absolute; top: -15px; right: 9px; width: 3px; height: 3px; color: #D8483E; box-shadow: 3px 0, 9px 0, 0 3px, 3px 3px, 9px 3px, 12px 3px, 0 9px, 3px 9px, 9px 9px, 12px 9px, 3px 12px, 9px 12px; }
 @keyframes pet-dangle { from { transform: rotate(-9deg); } to { transform: rotate(9deg); } }
 @keyframes pet-slam { 0% { transform: scale(1.25, .5); } 35% { transform: none; } 50%, 80% { transform: translateX(-3px); } 65%, 95% { transform: translateX(3px); } 100% { transform: none; } }
+.pet.is-cling { background-image: var(--cry); transform: rotate(calc(var(--lean) * 8deg)); animation: pet-cling 1800ms steps(6) infinite; }
+.pet.is-cling::before { content: ""; position: absolute; top: calc((var(--eye-y) + 1) * 3px); left: calc(var(--eye-x) * 3px); width: 3px; height: 3px; background: #4FB3F2; color: #4FB3F2; box-shadow: 0 6px, calc(var(--eye-gap) * 3px) 0, calc(var(--eye-gap) * 3px) 6px; animation: pet-tears 600ms steps(4) infinite; }
+@keyframes pet-cling { 0%, 100% { transform: rotate(calc(var(--lean) * 8deg)); } 70% { transform: rotate(calc(var(--lean) * 8deg)) translateY(9px); } }
+@keyframes pet-tears { to { transform: translateY(12px); opacity: .4; } }
 .pet::after { content: ""; position: absolute; inset: -4px; }
 .pet[hidden] { display: none; }
+html[data-festival="christmas"] .pet::after { inset: -16px -4px -4px; background: var(--hat) calc(4px + var(--hat-x) * 3px) calc(16px + var(--hat-y) * 3px) / 21px 15px no-repeat; image-rendering: pixelated; }
+html[data-festival="christmas"] .pet.is-cross::before { top: -27px; }
+html[data-festival="christmas"] #brand-home { position: relative; }
+html[data-festival="christmas"] #brand-home::before { content: ""; position: absolute; left: 9px; top: calc(50% - 25px); width: 14px; height: 10px; background: var(--hat) 0 0 / 100% 100% no-repeat; image-rendering: pixelated; }
 .pet-say { position: absolute; z-index: 1; bottom: 0; left: 0; max-width: 300px; margin: 0; padding: 3px 10px; overflow: hidden; background: var(--shell); color: var(--shell-ink); clip-path: var(--nick); font-size: var(--fs-small); line-height: 1.5; text-overflow: ellipsis; white-space: nowrap; }
 .pet-say:empty { display: none; }
 .pet-heart { position: absolute; width: 3px; height: 3px; color: #D8483E; box-shadow: 3px 0, 12px 0, 0 3px, 3px 3px, 6px 3px, 9px 3px, 12px 3px, 15px 3px, 3px 6px, 6px 6px, 9px 6px, 12px 6px, 6px 9px, 9px 9px; animation: pet-heart 700ms steps(6) forwards; }
@@ -381,3 +390,6 @@ input[type="checkbox"]:disabled { opacity: 0.5; }
   #plugin-head { grid-template-columns: minmax(0, 1fr); row-gap: var(--sp-2); }
   .shelf-head-end { min-width: 0; max-width: 100%; }
 }
+
+/* 团队页右上角的小宠物开关 */
+.pets-toggle { display: inline-flex; align-items: center; gap: 8px; margin-right: 4px; font-size: 13px; color: var(--muted); white-space: nowrap; cursor: pointer; }

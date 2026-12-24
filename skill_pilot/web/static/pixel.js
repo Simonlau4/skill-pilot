@@ -5,9 +5,9 @@
   const PALETTE = {
     c: '#D97757', C: '#B85C3E', b: '#5566E8', B: '#3F4EC4', w: '#FFFDF8', k: '#25221E', g: '#6FAE4E', y: '#F2B632',
     o: '#F0803C', r: '#E24B4B', t: '#36A89A', v: '#8A6BE0', a: '#3F86F7', d: '#2E9C8C', l: '#D8D3C8', m: '#8B857A',
-    n: '#3A3631', p: '#E58AA8', P: '#C25E80', s: '#E3F2FA',
+    n: '#3A3631', p: '#E58AA8', P: '#C25E80', s: '#E3F2FA', G: '#2F7D4F',
     e: '#A9A23C', E: '#7F7A2A', f: '#DDD072', F: '#A99A3C', u: '#9288DA', U: '#6A60B4', h: '#2F7F6B', i: '#E8B4E0', I: '#C47FBC', q: '#B83F9C',
-    j: '#9A5A2C', x: '#DDA04F', X: '#B67A31',
+    j: '#9A5A2C', x: '#DDA04F', X: '#B67A31', R: '#A93131', S: '#C3D3E4',
   };
   const SPRITES = {
     claude: ['..cccccccccc..', '..cccccccccc..', '..cckcccckcc..', 'cccckcccckcccc', 'cccccccccccccc', '..cccccccccc..', '..CCCCCCCCCC..', '..c.c....c.c..', '..c.c....c.c..'],
@@ -30,6 +30,15 @@
     beret: ['....hhhhh....', '...hhhhhhhh..', '.yyyyyyyyyyy.', 'yyyiiiiiiiyyy', 'yyyiwwiwwiyyy', 'yyyiwkiwkiyyy', '.yyiiiiiiiyy.', '.yyiirrriiyy.', '..iddddddddi.', '...dddddddd..', '...dddddddd..', '....w....w...', '....k....k...'],
     dog: ['..xxxx.........', '.xxxxxXx.......', '.rrrrrXX.....x.', '.rkrkrXX....xx.', 'kxxxxxXX...xx..', '.xxxxxxxxxxxx..', '..nnnnxxxxxxx..', '...ngnxxxxxxx..', '...xxxxxxxxxx..', '...xx.X..xx.X..', '...xx.X..xx.X..'],
   };
+  /* 哭脸：左眼、右眼在第几列，眼睛底边在第几行；后三个数是撇嘴的位置和宽度，不写就不画。 */
+  const CRY = {
+    claude: [4, 9, 3, 6, 4, 2], codex: [5, 11, 6, 7, 8, 2], antigravity: [5, 8, 3, 6, 4, 2], dsh: [3, 3, 3], cursor: [2, 8, 5, 5, 6, 2],
+    doubao: [3, 8, 3, 5, 4, 2], other: [3, 8, 5, 5, 6, 2], star: [5, 7, 4, 6, 6, 1], captain: [5, 9, 3, 6, 5, 2], soda: [3, 6, 4, 4, 7, 1],
+    phone: [2, 5, 3, 3, 5, 2], cheer: [4, 7, 2, 5, 5, 1], scope: [5, 7, 2, 6, 6, 1], coin: [5, 8, 4, 6, 5, 1], bow: [5, 9, 4, 7, 6, 1],
+    beret: [5, 8, 5, 6, 6, 1], dog: [2, 4, 3],
+  };
+  // Codex 平时没有眼睛，哭的时候把提示符换成两只流泪的眼睛。
+  const CODEX_CRY = ['.......bbbb.....', '..bbbbbbbbbbb...', '.bbbbbbbbbbbbbb.', '.bbbbbbbbbbbbbbb', 'bbbbwwwbbbwwwbbb', 'bbbbbwbbbbbwbbbb', 'bbbbbwbbbbbwbbbb', 'bbbbbbbbbbbbbbbb', '.bbbbbbbbbbbbbb.', '.bbbbbbbbbbbbbb.', '..BBBB.BBBB.BB..'];
   /* 每个 Agent 的地盘：天空三层、地面三层（边线、主色、暗部）。 */
   const TERRAIN = {
     codex: [['#A9B5F9', '#C3CDFB', '#DDE2FD'], ['#FFFDF8', '#E4E8FD', '#C9D1FB']],
@@ -48,6 +57,19 @@
     ship: ['...cccc.........', '....c...........', '....bbbbbbbb....', '...Bbbbbbkkbbc..', '.yyBbbbbkswkbcc.', 'yoyBbbbbksskbccc',
       'yoyBbbbbkSskbccc', '.yyBbbbbbkkbbcc.', '...BbbbbbbbbBc..', '....BBBBBBBB....', '....c...........', '...cccc.........'],
     star: ['..c..', 'ccccc', '.ccc.', '.c.c.'],
+  };
+  /* 节日装扮：from、to 是自动换上和换回的月日（含当天）。 */
+  const FESTIVALS = {christmas: {from: 1218, to: 1226}};
+  const XMAS = {
+    sky: [['#6FA5D3', '#97C1E3', '#C6DFEF'], ['#FFFDF8', '#EAF1F8', '#BCD0E4']],
+    hat: ['...rr..', '..rrrrw', '..rrrww', '.rrrrr.', 'SSSSSSS'],
+    pine: ['......y......', '.....yyy.....', '......G......', '.....GGG.....', '....GGrGG....', '...GGGGGGG...', '.....GGG.....', '....GyGGG....', '...GGGGGrG...',
+      '..GGGbGGGGG..', '....GGGGG....', '...GrGGGyG...', '..GGGGGGGGG..', '.GGyGGGbGGrG.', '......j......', '......j......'],
+    gift: ['..y.y..', '...y...', 'rrryrrr', 'rrryrrr', 'yyyyyyy', 'rrryrrr'],
+    parcel: ['.w.w.', '..w..', 'GGwGG', 'wwwww', 'GGwGG'],
+    // 雪橇：前面是红鼻子的驯鹿，后面满满一车礼物。
+    ship: ['...................j.j...', '...GG.yy............jj...', '..GGrGyyy...........jjj..', '..GGGryyyy...r.....jjkjj.', 'rr.GGGyyyy..rrnnnn.jjjjr.', 'rrrrrrrrrrrrrr..jjjjjjj..',
+      '.rrrrrrrrrrrr..jjjjjjj...', '.RRRRRRRRRRRR...jjjjjj...', '..y......y..y...j.j.j.j..', 'yyyyyyyyyyyyy...j.j.j.j..'],
   };
   const SKY = ['#93A1F6', '#AEB9F9', '#CBD3FB', '#E6E6F3', '#F6E9DD'];
   const BAYER = [0, 8, 2, 10, 12, 4, 14, 6, 3, 11, 1, 9, 15, 7, 13, 5];
@@ -85,6 +107,7 @@
   let side = 0;                // 导航左边露出多少格
   let width = 0, height = 0, lift = 0, nav = 17;   // nav：导航底边在第几格，画面里的东西都让到它下面
   let layers = {};
+  let choice = document.documentElement.dataset.festivalChoice || 'auto', festival = '';
   let now = 0;
   const enter = {land: 1, arch: 1, sky: 1, cast: 1};
   const pointer = {x: 0, y: 0, on: false};
@@ -96,6 +119,22 @@
     surface.width = w;
     surface.height = h;
     return surface;
+  }
+
+  function pickFestival() {
+    const today = new Date(), day = (today.getMonth() + 1) * 100 + today.getDate();
+    festival = FESTIVALS[choice] ? choice : choice === 'off' ? ''
+      : Object.keys(FESTIVALS).find(name => day >= FESTIVALS[name].from && day <= FESTIVALS[name].to) || '';
+    document.documentElement.dataset.festival = festival;
+  }
+
+  /* 帽子戴在头顶：从上往下第一段连着三格以上的地方就是头，帽檐压住它的第一行。 */
+  function crown(rows) {
+    for (let y = 0; y < rows.length; y++) {
+      const [head] = [...rows[y].matchAll(/[^.]{3,}/g)].sort((a, b) => b[0].length - a[0].length);
+      if (head) return [Math.round(head.index + head[0].length / 2 - 3.5), y - 4];
+    }
+    return [0, -4];
   }
 
   function put(target, agent, x, y, {scale = 1, flip = false} = {}) {
@@ -131,17 +170,39 @@
   /* 小人和底板写成样式变量，页面上凡是带 Agent 编号的地方都能直接用。 */
   const style = document.head.appendChild(document.createElement('style'));
   const ATTRIBUTES = ['agent', 'home-agent', 'pick-agent', 'plugin-agent', 'pet'];
+  const cap = sheet(7, 5);
+  XMAS.hat.forEach((row, y) => [...row].forEach((key, x) => {
+    if (key === '.') return;
+    cap.getContext('2d').fillStyle = PALETTE[key];
+    cap.getContext('2d').fillRect(x, y, 1, 1);
+  }));
+  const hatUrl = cap.toDataURL();
+  function weep(agent) {
+    const rows = SPRITES[agent.kind], [, , , x, y, wide] = CRY[agent.kind];
+    const face = sheet(rows[0].length, rows.length), ink = face.getContext('2d');
+    put(ink, agent, 0, 0);
+    const dot = (at, row, color) => { ink.fillStyle = color; ink.fillRect(at, row, 1, 1); };
+    if (agent.kind === 'codex') CODEX_CRY.forEach((row, j) => [...row].forEach((key, i) => { if (key !== '.') dot(i, j, PALETTE[key]); }));
+    if (wide) {
+      const color = agent.kind === 'codex' ? PALETTE.w : PALETTE.k;
+      for (let i = 0; i < wide; i++) dot(x + i, y, color);
+      dot(x - 1, y + 1, color);
+      dot(x + wide, y + 1, color);
+    }
+    return face;
+  }
+
   function setAgents(list) {
     const next = list.map(agent => ({...agent, kind: kindOf(agent)}));
     if (next.length === agents.size && next.every(agent => agents.get(agent.id)?.color === agent.color)) return;
     agents = new Map(next.map(agent => [agent.id, agent]));
     style.textContent = [...next, ...RESIDENTS].map(agent => {
-      const rows = SPRITES[agent.kind];
+      const rows = SPRITES[agent.kind], [hatX, hatY] = crown(rows);
       const figure = sheet(rows[0].length, rows.length);
       put(figure.getContext('2d'), agent, 0, 0);
-      const id = CSS.escape(agent.id);
-      return `:is(${ATTRIBUTES.map(name => `[data-${name}="${id}"]`).join(',')}){--sprite:url(${figure.toDataURL()});--sprite-w:${rows[0].length};--sprite-h:${rows.length};${agent.color ? `--tile:url(${tile(agent).toDataURL()})` : ''}}`;
-    }).join('\n');
+      const id = CSS.escape(agent.id), cry = weep(agent), [eyeA, eyeB, eyeY] = CRY[agent.kind];
+      return `:is(${ATTRIBUTES.map(name => `[data-${name}="${id}"]`).join(',')}){--sprite:url(${figure.toDataURL()});--sprite-w:${rows[0].length};--sprite-h:${rows.length};--hat-x:${hatX};--hat-y:${hatY};--cry:url(${cry.toDataURL()});--eye-x:${eyeA};--eye-y:${eyeY};--eye-gap:${eyeB - eyeA};${agent.color ? `--tile:url(${tile(agent).toDataURL()})` : ''}}`;
+    }).join('\n') + `\n:root{--hat:url(${hatUrl})}`;
     paint();
     settlePets();
   }
@@ -253,9 +314,17 @@
       const top = ground(x) + Math.round((1 - enter.land) * 20);
       for (let y = top; y < 100; y++) {
         const d = y - top;
-        g.fillStyle = d < 1 ? '#EDA98F' : bayer(x, y) < (d - 3) / 16 ? '#B85C3E' : '#D97757';
+        g.fillStyle = festival === 'christmas' && d < 3 + Math.round(Math.sin(x / 5) + Math.sin(x / 11)) ? (d < 2 ? '#FFFDF8' : '#D5E1EE') : d < 1 ? '#EDA98F' : bayer(x, y) < (d - 3) / 16 ? '#B85C3E' : '#D97757';
         g.fillRect(x, y, 1, 1);
       }
+    }
+    if (festival === 'christmas') {
+      const down = Math.round((1 - enter.land) * 24);
+      const copy = (marker()?.getBoundingClientRect().left || 0) / pixel;
+      const clear = at => width * at < copy - 8 || width * at > copy + 76;   // 不摆在左边的数字和按钮后面
+      for (const at of (width < 200 ? [0.04, 0.9] : [0.05, 0.36, 0.86, 0.95]).filter(clear)) stamp(XMAS.pine, width * at - 6, ground(Math.round(width * at)) - 15 + down);
+      for (const at of [0.31, 0.72].filter(clear)) { stamp(XMAS.gift, width * at, ground(Math.round(width * at)) - 5 + down); stamp(XMAS.parcel, width * at + 9, ground(Math.round(width * at) + 11) - 4 + down); }
+      return;
     }
     for (let x = 9; x < width; x += 37) flower(x, ground(x) - 3 + Math.round((1 - enter.land) * 24));
   }
@@ -320,10 +389,21 @@
     if (claude) {
       const x = spot.claude(), hop = Math.floor(t * 2) % 2 + jump(claude) + drop, floor = ground(x + 7);
       put(g, claude, x, floor - 9 - hop);
-      ['b', 'y', 't'].slice(0, lift < -28 ? 1 : lift < -14 ? 2 : 3).forEach((key, i) => block(x + 5, floor - 13 - hop - i * 4, 4, PALETTE[key]));
+      if (festival === 'christmas') wearHat(claude, x, floor - 9 - hop);
+      else ['b', 'y', 't'].slice(0, lift < -28 ? 1 : lift < -14 ? 2 : 3).forEach((key, i) => block(x + 5, floor - 13 - hop - i * 4, 4, PALETTE[key]));
     }
-    if (codex) put(g, codex, spot.codex(), keepBelowNav(38, 7) + Math.round(Math.sin(t) * 2) - jump(codex) - drop);
-    if (anti) put(g, anti, spot.antigravity(), keepBelowNav(46, 8) + Math.round(Math.sin(t * 0.8 + 2) * 4) - jump(anti) - drop, {flip: focused?.id !== anti.id});
+    if (codex) {
+      const y = keepBelowNav(38, 7) + Math.round(Math.sin(t) * 2) - jump(codex) - drop;
+      put(g, codex, spot.codex(), y);
+      wearHat(codex, spot.codex(), y);
+    }
+    if (anti) {
+      // 平时倒着飘；戴着圣诞帽就正过来。
+      const y = keepBelowNav(46, 8) + Math.round(Math.sin(t * 0.8 + 2) * 4) - jump(anti) - drop;
+      put(g, anti, spot.antigravity(), y, {flip: festival !== 'christmas' && focused?.id !== anti.id});
+      wearHat(anti, spot.antigravity(), y);
+    }
+    if (festival === 'christmas') drawSnow(t, 84);
     if (focused && place(focused)[2]) {
       const x = spot.guest(), tall = SPRITES[focused.kind].length;
       put(g, focused, x, ground(x + 6) + 2 - Math.round(Math.min(1, (t - focusedAt) / 0.25) * (tall + 2)) - jump(focused));
@@ -339,12 +419,35 @@
     return base + Math.round(Math.sin(x / 17) * 2);
   }
 
-  function stamp(rows, x, y) {
+  function stamp(rows, x, y, scale = 1) {
     rows.forEach((row, j) => [...row].forEach((key, i) => {
       if (key === '.') return;
       g.fillStyle = PALETTE[key];
-      g.fillRect(Math.round(x) + i, Math.round(y) + j, 1, 1);
+      g.fillRect(Math.round(x) + i * scale, Math.round(y) + j * scale, scale, scale);
     }));
+  }
+
+  const wearHat = (agent, x, y, scale = 1) => {
+    if (festival !== 'christmas') return;
+    const [left, top] = crown(SPRITES[agent.kind]);
+    stamp(XMAS.hat, x + left * scale, y + top * scale, scale);
+  };
+
+  /* 雪花从上往下慢慢飘；画面多宽就下多少，减少动态效果时停在半空。 */
+  function drawSnow(t, floor) {
+    g.fillStyle = '#FFFDF8';
+    for (let i = 0; i < width / 7; i++) {
+      const size = i % 5 ? 1 : 2;
+      g.fillRect(Math.round(wrap(i * 47.3 + Math.sin(t * 0.7 + i) * 4, width)), Math.round(wrap(t * (4 + i % 4 * 1.5) + i * 31.7, floor + 4)) - 4, size, size);
+    }
+  }
+
+  /* 珊瑚上的彩灯，一明一暗。 */
+  function lights(x, y, spots, t) {
+    spots.forEach(([i, j], at) => {
+      g.fillStyle = (Math.floor(t * 1.5) + at) % 3 ? PALETTE[['y', 'a', 'G', 'w'][at % 4]] : '#FFF3D0';
+      g.fillRect(Math.round(x) + i, Math.round(y) + j, 1, 1);
+    });
   }
 
   /* 沙地后面的一层：气泡、水母、海草，还有一艘慢慢开过去的小飞船。 */
@@ -352,8 +455,9 @@
     const right = width - side;
     if (side > 14) {
       // 从左边开进导航后面，歇一下再从右边开出来，不在后面磨蹭。
-      const lane = side + 16, at = wrap(t * 4 + side * 0.4, lane * 2 + 24);
-      if (at < lane || at > lane + 12) stamp(SEA.ship, at < lane ? at - 16 : right - 16 + at - lane - 12, Math.max(2, height - 22) + Math.sin(t));
+      const ship = festival === 'christmas' ? XMAS.ship : SEA.ship, long = ship[0].length;
+      const lane = side + long, at = wrap(t * 4 + side * 0.4, lane * 2 + 24);
+      if (at < lane || at > lane + 12) stamp(ship, at < lane ? at - long : right - long + at - lane - 12, Math.max(2, height - 22) + Math.sin(t));
     }
     for (const [x, pace] of side > 18 ? [[side * 0.24, 2], [side * 0.8, 3], [right + side * 0.3, 2.5], [right + side * 0.72, 2]] : []) {
       const rise = wrap(t * pace + x * 3, height), size = pace > 2 ? 1 : 2;
@@ -361,13 +465,14 @@
       g.fillRect(Math.round(x + Math.sin(t + x)), Math.round(height - 6 - rise), size, size);
     }
     if (side > 14) {
-      const x = right + side * 0.55 - 3, y = 4 + Math.sin(t * 0.9) * 2, sway = Math.floor(t * 2) % 2;
+      const x = right + side * 0.55 - 3, y = (festival === 'christmas' ? 7 : 4) + Math.sin(t * 0.9) * 2, sway = Math.floor(t * 2) % 2;
       stamp(SEA.jelly, x, y);
+      if (festival === 'christmas') stamp(XMAS.hat, x, y - 4);
       g.fillStyle = PALETTE.p;
       for (let i = 0; i < 3; i++) for (let j = 0; j < 3; j++) g.fillRect(Math.round(x) + 1 + i * 2 + (j + sway) % 2 - (j === 2 ? 1 : 0), Math.round(y) + 5 + j, 1, 1);
     }
     for (const [x, tall] of [[side * 0.5, 9], [side * 0.5 + 4, 6], [right + side * 0.2, 7], [right + side * 0.2 + 4, 10]]) {
-      if (side < 14) break;
+      if (side < 14 || festival === 'christmas') break;   // 圣诞时这里种的是圣诞树
       g.fillStyle = PALETTE.t;
       for (let j = 0; j < tall; j++) g.fillRect(Math.round(x + Math.sin(j * 0.9 + t * 1.2) * (j / tall) * 1.6), height - 5 - j, 2, 1);
     }
@@ -377,10 +482,18 @@
     const right = width - side, foot = x => edge('land', Math.round(x), t);
     if (side > 14) {
       stamp(SEA.coral, side * 0.2 - 4, foot(side * 0.2) - 7);
+      if (festival === 'christmas') {
+        lights(side * 0.2 - 4, foot(side * 0.2) - 7, [[1, 0], [6, 0], [3, 2], [8, 1], [0, 4], [5, 4], [2, 6]], t);
+        stamp(XMAS.pine, side * 0.55 - 6, foot(side * 0.55) - 15);
+        stamp(XMAS.pine, right + side * 0.26 - 6, foot(right + side * 0.26) - 15);
+      }
       stamp(SEA.fan, right + side * 0.72, foot(right + side * 0.72 + 3) - 4);
     }
     if (side > 40) stamp(SEA.fan, side * 0.76, foot(side * 0.76 + 3) - 4);
-    for (const at of [0.31, 0.68]) stamp(SEA.star, width * at, height - 5);
+    if (festival === 'christmas') {
+      for (const at of [0.31, 0.68]) stamp(XMAS.gift, width * at, height - 7);
+      for (const at of [0.33, 0.66]) stamp(XMAS.parcel, width * at, height - 6);
+    } else for (const at of [0.31, 0.68]) stamp(SEA.star, width * at, height - 5);
   }
 
   /* 技能页、插件页站在当前 Agent 的地盘上；其他页是一条安静的海底。 */
@@ -388,7 +501,7 @@
     g.setTransform(1, 0, 0, 1, 0, 0);
     const agent = agents.get(visiting[page]);
     const kind = agent ? agent.kind : 'land';
-    const [sky, soil] = TERRAIN[kind] || [[0.6, 0.72, 0.84].map(amount => mix(agent.color, '#FFFDF8', amount)), [mix(agent.color, '#FFFDF8', 0.4), agent.color, mix(agent.color, '#25221E', 0.3)]];
+    const [sky, soil] = kind === 'land' && festival === 'christmas' ? XMAS.sky : TERRAIN[kind] || [[0.6, 0.72, 0.84].map(amount => mix(agent.color, '#FFFDF8', amount)), [mix(agent.color, '#FFFDF8', 0.4), agent.color, mix(agent.color, '#25221E', 0.3)]];
     layer('terrain-sky', 0, () => drawSky(sky, height * 0.76));
     if (kind === 'land') drawSea(t);
     if (kind === 'codex') cloud(width * 0.55 + Math.sin(t / 6) * 8, Math.max(26, height - 25), 0.7);
@@ -405,6 +518,7 @@
         g.fillRect(x, y, 1, 1);
       }
     }
+    if (festival === 'christmas') drawSnow(t, height - 6);
     if (kind === 'land') drawReef(t);
     if (kind === 'claude') for (let x = 9; x < width; x += 29) flower(x, edge(kind, x, t) - 3);
     if (!agent) return;
@@ -416,7 +530,9 @@
     const hop = d >= 0 && d < 0.8 ? Math.round(Math.abs(Math.sin(d / 0.4 * Math.PI)) * 5) : 0;
     const floating = kind === 'codex' || kind === 'antigravity' ? Math.round(Math.sin(t * 1.5)) : 0;
     const floor = Math.min(...Array.from({length: wide}, (_, i) => edge(kind, x0 + i, t)));
-    put(g, agent, x0, floor - rows.length * 2 - hop + floating + (kind === 'codex' ? 1 : kind === 'antigravity' ? -1 : 0), {scale: 2});
+    const y0 = floor - rows.length * 2 - hop + floating + (kind === 'codex' ? 1 : kind === 'antigravity' ? -1 : 0);
+    put(g, agent, x0, y0, {scale: 2});
+    wearHat(agent, x0, y0, 2);
   }
 
   function paint() {
@@ -507,6 +623,11 @@
   const yard = document.getElementById('team-pets');
   const panel = yard?.parentElement;
   const say = yard?.appendChild(document.createElement('p'));
+  // 拎在手里和扒在墙上的小宠物放这一层，不会被名单框裁掉。
+  const ready = document.getElementById('team-ready');
+  const walls = yard && ready.appendChild(document.createElement('div'));
+  if (walls) walls.id = 'pet-walls';
+  let petsOn = document.documentElement.dataset.pets !== 'off';
   let pets = [], paths = [], picked = null, quiet = 0, nosy = 0;
   if (say) { say.className = 'pet-say'; say.setAttribute('role', 'status'); }
 
@@ -524,7 +645,7 @@
 
   function findPaths() {
     paths = [];
-    if (page !== 'team' || !panel?.offsetParent) return;
+    if (!petsOn || page !== 'team' || !panel?.offsetParent) return;
     for (const head of panel.querySelectorAll('.shelf-head, .store-all-head')) {
       if (!head.offsetParent) continue;
       const items = [...head.children].filter(item => item.offsetParent);
@@ -561,7 +682,7 @@
         node.dataset.pet = agent.id;
         node.setAttribute('aria-label', `让 ${agent.name || agent.id} 随手翻一张`);
         yard.append(node);
-        return {agent, node, wide: SPRITES[agent.kind][0].length * PET_CELL, x: null, goal: null, path: null, fast: false, rest: 0, hop: -9, air: null, cross: 0};
+        return {agent, node, wide: SPRITES[agent.kind][0].length * PET_CELL, x: null, goal: null, path: null, fast: false, rest: 0, hop: -9, air: null, wall: null, cross: 0};
       });
     }
     let next = 0;
@@ -577,20 +698,30 @@
         if (pet.goal !== null) pet.goal = within(pet, pet.goal);
       });
     });
-    pets.forEach((pet, i) => { if (i >= next) { pet.path = null; pet.air = null; } pet.node.hidden = !pet.path; });
-    if (picked?.card && !picked.card.isConnected) hush();
+    pets.forEach((pet, i) => {
+      if (i >= next) { pet.path = null; pet.air = null; }
+      if (!petsOn && pet.wall) offWall(pet);
+      if (!pet.air && !pet.wall) goHome(pet);
+      pet.node.hidden = !pet.path && !pet.wall;
+    });
+    if (picked?.card && (!petsOn || !picked.card.isConnected)) hush();
     drawPets();
   }
   const within = (pet, x) => Math.max(pet.path.left, Math.min(pet.path.right - pet.wide, x));
 
   function drawPets() {
+    if (!panel.offsetParent) return;
+    const shift = walls.firstChild ? toLayer(walls, ...corner(yard)) : null;
     for (const pet of pets) {
+      if (pet.wall) { drawOnWall(pet); continue; }
       if (!pet.path) continue;
+      const over = pet.node.parentElement === walls ? shift : {x: 0, y: 0};
       const t = clock(), d = t - pet.hop;
       const up = d >= 0 && d < 0.6 ? Math.round(Math.abs(Math.sin(d / 0.3 * Math.PI)) * 3) : pet.goal !== null && Math.floor(t * (pet.fast ? 12 : 6)) % 2;
       const x = Math.round((pet.air?.x ?? pet.x) / PET_CELL) * PET_CELL, floor = pet.air?.y ?? pet.path.floor;
-      pet.node.style.translate = `${x}px ${floor - (pet.air ? 0 : up * PET_CELL)}px`;
+      pet.node.style.translate = `${x + over.x}px ${floor + over.y - (pet.air ? 0 : up * PET_CELL)}px`;
       if (picked?.pet !== pet) continue;
+      if (say.parentElement !== yard) yard.append(say);
       // 话写在小宠物旁边，右边放不下就换到左边。
       const room = (pet.air ? panel.clientWidth : pet.path.right) - x - pet.wide - 8, wide = say.offsetWidth;
       say.style.transform = `translate(${Math.max(0, room >= wide ? x + pet.wide + 8 : x - wide - 8)}px, ${floor - 6}px)`;
@@ -601,7 +732,7 @@
     const t = clock();
     if (picked && t > quiet) hush();
     for (const pet of pets) {
-      if (!pet.path || pet.air) continue;
+      if (!pet.path || pet.air || pet.wall) continue;
       if (pet.cross && t > pet.cross) calm(pet);
       if (pet.cross && !pet.fast && t > pet.rest && dodge(pet)) continue;
       if (picked?.pet === pet && pet.goal === null || pet.node.matches(':hover, :focus-visible') && !pet.fast) continue;
@@ -610,7 +741,7 @@
         // 只在左右邻居之间的空地里走，不从别人身上穿过去。
         let from = pet.path.left, to = pet.path.right - pet.wide;
         for (const other of pets) {
-          if (other === pet || other.path !== pet.path) continue;
+          if (other === pet || other.wall || other.path !== pet.path) continue;
           if (other.x < pet.x) from = Math.max(from, other.x + other.wide + 10, (other.goal ?? 0) + other.wide + 10);
           else to = Math.min(to, other.x - pet.wide - 10, (other.goal ?? other.x) - pet.wide - 10);
         }
@@ -638,7 +769,7 @@
       if (pet.path.right - pet.goal - pet.wide >= wide) to += wide; else from -= wide;
     }
     const at = other => other.goal ?? other.x, need = group => group.reduce((sum, other) => sum + other.wide + 10, 0);
-    const near = pets.filter(other => other !== pet && other.path === pet.path).sort((a, b) => at(a) - at(b));
+    const near = pets.filter(other => other !== pet && !other.wall && other.path === pet.path).sort((a, b) => at(a) - at(b));
     const left = near.filter(other => at(other) + other.wide / 2 < pet.goal + pet.wide / 2), right = near.slice(left.length);
     const spareLeft = from - pet.path.left, spareRight = pet.path.right - to;
     // 一边站不下，就让最靠近中间的换到另一边。
@@ -681,13 +812,81 @@
   let hold = null, thrown = false, soaring = 0;
 
   /* 大屏会整体放大，屏幕上的距离要折算回排版里的距离。 */
-  function toYard(x, y) {
-    const box = yard.getBoundingClientRect(), zoom = box.width / yard.offsetWidth || 1;
+  function toLayer(layer, x, y) {
+    const box = layer.getBoundingClientRect(), zoom = box.width / layer.offsetWidth || 1;
     return {x: (x - box.left) / zoom, y: (y - box.top) / zoom};
   }
+  const toYard = (x, y) => toLayer(yard, x, y);
+  const corner = node => { const box = node.getBoundingClientRect(); return [box.left, box.top]; };
   function bounds() {
     const box = panel.getBoundingClientRect();
     return {top: toYard(0, Math.max(0, box.top)).y, bottom: toYard(0, Math.min(box.bottom, innerHeight)).y - 6};
+  }
+
+  /* 三道墙：目录左边、目录和名单中间、名单右边；窄屏目录在上面，只有左右两道。位置按墙那一层算。 */
+  function wallSpots(wide) {
+    const edge = node => { const box = node.getBoundingClientRect(); return {left: toLayer(walls, box.left, 0).x, right: toLayer(walls, box.right, 0).x}; };
+    const rail = edge(document.getElementById('team-rail')), main = edge(panel.parentElement), stacked = rail.right > main.left;
+    const spots = {
+      left: {x: Math.max(toLayer(walls, 0, 0).x + 8, (stacked ? main : rail).left + 8 - wide), face: 1},
+      right: {x: Math.min(toLayer(walls, document.documentElement.clientWidth, 0).x - 8 - wide, main.right - 8), face: -1},
+    };
+    if (!stacked) spots.middle = {x: (rail.right + main.left - wide) / 2, face: 1};
+    return spots;
+  }
+
+  function goHome(pet) {
+    if (pet.node.parentElement !== yard) yard.append(pet.node);
+  }
+
+  function offWall(pet) {
+    pet.wall = null;
+    pet.node.style.clipPath = pet.node.style.visibility = '';
+    pet.node.classList.remove('is-cling');
+    if (picked?.pet === pet) hush();
+  }
+
+  /* 目录不滚动，扒在它左边的就不动；另外两道边跟着名单一起滚，滚出名单框就看不见。 */
+  function wallRange(side) {
+    if (side === 'left') return {from: 0, top: 0, bottom: ready.offsetHeight};
+    const top = toLayer(walls, ...corner(panel)).y;
+    return {from: toLayer(walls, ...corner(yard)).y, top, bottom: top + panel.clientHeight};
+  }
+
+  /* 松手时挨着哪道墙就扒上去；同一道墙上已经有同伴，就挪到旁边空着的高度。 */
+  function cling(pet, must) {
+    const shift = toLayer(walls, ...corner(yard)), x = pet.air.x + shift.x, y = pet.air.y + shift.y;
+    const near = Object.entries(wallSpots(pet.wide)).map(([side, spot]) => ({side, far: Math.abs(spot.x - x)})).sort((a, b) => a.far - b.far)[0];
+    if (near.far > 36 && !must) return false;
+    const taken = pets.filter(other => other !== pet && other.wall?.side === near.side).map(other => other.wall.y);
+    const range = wallRange(near.side), top = range.top - range.from + pet.node.offsetHeight + 14, bottom = range.bottom - range.from - 6, spot = y - range.from;
+    const free = [0, 1, -1, 2, -2, 3, -3, 4, -4, 5, -5].map(step => spot + step * 54)
+      .find(at => at >= top && at <= bottom && taken.every(other => Math.abs(other - at) >= 53));
+    pet.air = null;
+    pet.wall = {side: near.side, y: free ?? Math.max(top, Math.min(bottom, spot))};
+    pet.cross = 0;
+    clearTimeout(pet.calming);
+    pet.node.classList.remove('is-cross');
+    pet.node.classList.add('is-cling');
+    speak(pet, ['呜呜呜……']);
+    drawPets();
+    return true;
+  }
+
+  function drawOnWall(pet) {
+    const {x, face} = wallSpots(pet.wide)[pet.wall.side] || wallSpots(pet.wide).left;
+    const {from, top, bottom} = wallRange(pet.wall.side), tall = pet.node.offsetHeight;
+    const y = from + Math.min(pet.wall.y, (pet.wall.side === 'left' ? ready.offsetHeight : panel.scrollHeight) - 6), turned = face * (LOOKS[pet.agent.kind] || 1) < 0 && LOOKS[pet.agent.kind];
+    pet.node.style.scale = turned ? '-1 1' : '';
+    pet.node.style.setProperty('--lean', turned ? -face : face);
+    pet.node.style.translate = `${Math.round(x)}px ${Math.round(y)}px`;
+    const gone = y < top || y - tall - 14 > bottom;
+    pet.node.style.visibility = gone ? 'hidden' : '';
+    pet.node.style.clipPath = y - tall - 20 < top || y + 24 > bottom ? `inset(${Math.round(top - y + tall)}px -40px ${Math.round(y - bottom)}px)` : '';
+    if (picked?.pet !== pet) return;
+    if (gone) { hush(); return; }
+    if (say.parentElement !== walls) walls.append(say);
+    say.style.transform = `translate(${Math.round(pet.wall.side === 'right' ? x - say.offsetWidth - 8 : x + pet.wide + 8)}px, ${Math.round(y) - 6}px)`;
   }
 
   function puff(pet, name) {
@@ -704,7 +903,10 @@
     clearTimeout(pet.calming);
     // 减少动态效果时没有动画循环，用定时器消气。
     if (reduced.matches) pet.calming = setTimeout(() => calm(pet), SULK * 1000);
-    if (!words) return;
+    if (words) speak(pet, words);
+  }
+
+  function speak(pet, words) {
     hush();
     const mine = picked = {pet, card: null};
     quiet = clock() + 2.4;
@@ -719,6 +921,7 @@
   }
 
   function leap(pet, from, high) {
+    if (from.x >= 0 && from.x <= panel.clientWidth - pet.wide) goHome(pet);
     pet.air = {mode: 'back', x: from.x, y: from.y, from, high, at: clock()};
     if (!soaring) soaring = requestAnimationFrame(soar);
   }
@@ -754,10 +957,10 @@
         air.vy += 2600 * step;
         air.x += air.vx * step;
         air.y += air.vy * step;
-        const wall = Math.max(0, Math.min(panel.clientWidth - pet.wide, air.x));
-        if (wall !== air.x) { air.x = wall; air.vx *= -0.5; }
+        const edge = Math.max(air.min, Math.min(air.max, air.x));
+        if (edge !== air.x) { air.x = edge; air.vx *= -0.5; }
         for (const other of pets) {
-          if (other === pet || !other.path || other.air || air.hit) continue;
+          if (other === pet || !other.path || other.air || other.wall || air.hit) continue;
           if (Math.abs(other.x + other.wide / 2 - air.x - pet.wide / 2) > (other.wide + pet.wide) / 2 - 8 || Math.abs(other.path.floor - air.y) > 30) continue;
           air.hit = true;
           air.vx *= -0.4;
@@ -782,7 +985,7 @@
         const done = Math.min(1, (t - air.at) / 0.5);
         air.x = air.from.x + (pet.x - air.from.x) * done;
         air.y = air.from.y + (pet.path.floor - air.from.y) * done - Math.sin(done * Math.PI) * air.high;
-        if (done === 1) pet.air = null;
+        if (done === 1) { pet.air = null; goHome(pet); }
       }
     }
     drawPets();
@@ -796,8 +999,11 @@
     hold.up = true;
     hold.trail = [];
     if (picked?.pet === pet) hush();
+    if (pet.wall) offWall(pet);
+    walls.append(pet.node);
     pet.goal = null;
     pet.fast = false;
+    pet.node.style.scale = '';
     pet.node.classList.remove('is-hurt');
     pet.node.classList.add('is-held');
     pet.node.setPointerCapture(hold.id);
@@ -805,11 +1011,13 @@
   }
 
   function carry(event) {
-    const {pet, trail} = hold, at = toYard(event.clientX, event.clientY), frame = bounds(), tall = pet.node.offsetHeight;
+    const {pet, trail} = hold, at = toYard(event.clientX, event.clientY), tall = pet.node.offsetHeight;
+    const shift = toLayer(walls, ...corner(yard)), spots = wallSpots(pet.wide), min = spots.left.x - shift.x, max = spots.right.x - shift.x;
+    const top = Math.max(-shift.y, toYard(0, 0).y), bottom = Math.min(ready.offsetHeight - shift.y, toYard(0, innerHeight).y) - 6;
     pet.air = {
-      mode: 'held',
-      x: Math.max(0, Math.min(panel.clientWidth - pet.wide, at.x - pet.wide / 2)),
-      y: Math.max(frame.top + tall, Math.min(frame.bottom, at.y + tall / 2)),
+      mode: 'held', min, max,
+      x: Math.max(min, Math.min(max, at.x - pet.wide / 2)),
+      y: Math.max(top + tall, Math.min(bottom, at.y + tall / 2)),
     };
     trail.push({x: pet.air.x, y: pet.air.y, at: performance.now()});
     while (trail.length > 1 && trail.at(-1).at - trail[0].at > 100) trail.shift();
@@ -824,13 +1032,14 @@
     if (!up) return;
     thrown = true;
     pet.node.classList.remove('is-held');
-    if (!pet.air || !pet.path) return;
-    if (reduced.matches) { pet.air = null; upset(pet, GRUMBLES); drawPets(); return; }
+    if (!pet.air) return;
+    if (cling(pet, !pet.path)) return;
+    if (reduced.matches) { pet.air = null; goHome(pet); upset(pet, GRUMBLES); drawPets(); return; }
     const first = trail[0], last = trail.at(-1), span = Math.max(16, performance.now() - first.at) / 1000;
     const speed = (to, from) => Math.max(-1500, Math.min(1500, (to - from) / span));
-    const {x, y} = pet.air, floor = pet.path.floor;
+    const {x, y, min, max} = pet.air, floor = pet.path.floor;
     // 在自己那一排上面松手就落回那一排，拖到下面松手就砸到框底。
-    pet.air = {mode: 'fly', x, y, vx: speed(last.x, first.x), vy: speed(last.y, first.y), ground: y <= floor + 4 ? floor : Math.max(y, bounds().bottom), hit: false};
+    pet.air = {mode: 'fly', x, y, min, max, vx: speed(last.x, first.x), vy: speed(last.y, first.y), ground: y <= floor + 4 ? floor : Math.max(y, bounds().bottom), hit: false};
     if (!soaring) soaring = requestAnimationFrame(soar);
   }
 
@@ -865,10 +1074,12 @@
     };
     new MutationObserver(resettle).observe(document.getElementById('store-shelves'), {childList: true});
     const size = new ResizeObserver(resettle);
+    panel.addEventListener('scroll', () => { if (pets.some(pet => pet.wall)) drawPets(); }, {passive: true});
     for (const box of [panel, document.getElementById('store-shelves'), document.getElementById('store-all')]) size.observe(box);
-    yard.addEventListener('click', event => {
+    for (const layer of [yard, walls]) layer.addEventListener('click', event => {
       const pet = pets.find(item => item.node === event.target.closest('.pet'));
       if (thrown) { thrown = false; return; }   // 刚砸完的那一下不算点击
+      if (pet?.wall) { speak(pet, ['呜呜，放我下来', '我怕高……', '把我拖下去嘛']); drawPets(); return; }
       if (!pet?.path || pet.air) return;
       if (pet.cross) upset(pet, ['还在生气，别碰我']); else pickCard(pet);
     });
@@ -878,14 +1089,14 @@
       pet.hop = clock();
       puff(pet, 'pet-heart');
     });
-    yard.addEventListener('pointerdown', event => {
+    for (const layer of [yard, walls]) layer.addEventListener('pointerdown', event => {
       const pet = pets.find(item => item.node === event.target.closest('.pet'));
       thrown = false;
-      if (!pet?.path || event.button || hold) return;
+      if (!pet?.path && !pet?.wall || event.button || hold) return;
       hold = {pet, id: event.pointerId, x: event.clientX, y: event.clientY, up: false, trail: []};
       hold.timer = setTimeout(() => { if (hold && !hold.up) pickUp(event); }, 220);
     });
-    yard.addEventListener('contextmenu', event => { if (hold) event.preventDefault(); });   // 触屏长按不弹菜单
+    for (const layer of [yard, walls]) layer.addEventListener('contextmenu', event => { if (hold) event.preventDefault(); });   // 触屏长按不弹菜单
     document.addEventListener('pointermove', event => {
       Object.assign(mouse, {x: event.clientX, y: event.clientY, on: event.pointerType !== 'touch'});
       if (hold?.id !== event.pointerId) return;
@@ -901,7 +1112,7 @@
       // 停一下才算在看这张，鼠标只是路过时不来回跑。
       nosy = setTimeout(() => {
         if (picked || hold || !card.isConnected) return;
-        const near = pets.filter(pet => pet.path?.shelf.contains(card) && !pet.air && !pet.cross);
+        const near = pets.filter(pet => pet.path?.shelf.contains(card) && !pet.air && !pet.wall && !pet.cross);
         const box = spotIn(card), center = (box.left + box.right) / 2;
         near.sort((a, b) => Math.abs(a.x - center) - Math.abs(b.x - center));
         if (near[0]) sendPet(near[0], card);
@@ -923,8 +1134,18 @@
   globalThis.SPPixel = {
     brand: agent => BRAND[kindOf(agent)],
     agents: setAgents,
+    festival(picked) {
+      choice = picked;
+      pickFestival();
+      repaint();
+    },
+    pets(picked) {
+      petsOn = picked === 'on';
+      settlePets();
+    },
     page(name) {
       page = name;
+      pickFestival();   // 看板开着跨过日子，换页时跟着换
       focused = null;
       pointer.on = false;
       document.documentElement.dataset.page = name;

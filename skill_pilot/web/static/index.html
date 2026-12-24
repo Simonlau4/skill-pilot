@@ -1,5 +1,5 @@
 <!doctype html>
-<html lang="zh-CN">
+<html lang="zh-CN" data-festival-choice="__FESTIVAL__" data-pets="__PETS__">
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
@@ -499,6 +499,7 @@
           <button class="rail-item set-nav-item" type="button" data-block="agents">Agent</button>
           <button class="rail-item set-nav-item" type="button" data-block="share">分享配置</button>
           <button class="rail-item set-nav-item" type="button" data-block="team">团队分享</button>
+          <button class="rail-item set-nav-item" type="button" data-block="look">节日装扮</button>
         </div>
         <div class="set-nav-group" role="group" aria-labelledby="set-nav-upkeep">
           <p class="set-nav-title" id="set-nav-upkeep">记录与维护</p>
@@ -644,6 +645,23 @@
               <button id="team-goto" type="button" class="link-btn" hidden>前往团队</button></p>
             <p id="team-message" class="muted" role="status"></p>
           </form>
+        </section>
+
+        <!-- ========== 常用：节日装扮（只换风景和小装饰） ========== -->
+        <section class="set-block" id="block-look" data-block="look" aria-labelledby="set-look-title">
+          <div class="set-head">
+            <div class="set-head-text">
+              <h2 id="set-look-title">节日装扮</h2>
+              <p class="set-lead">过节时给顶部风景、小宠物和标志换上应景的装饰，不影响其他功能。</p>
+            </div>
+          </div>
+          <div id="festival-tabs" class="segmented" role="group" aria-label="节日装扮">
+            <button class="seg" type="button" data-festival-choice="auto">自动</button>
+            <button class="seg" type="button" data-festival-choice="christmas">圣诞</button>
+            <button class="seg" type="button" data-festival-choice="off">关闭</button>
+          </div>
+          <p id="festival-note" class="note-line" role="status"></p>
+          <p id="look-readonly" class="note-line" hidden>当前是只读模式，刷新后会恢复原来的选择。</p>
         </section>
 
         <h2 class="set-group-title">记录与维护</h2>
@@ -826,6 +844,7 @@
             <input id="store-search" type="search" class="input input-search" placeholder="搜索成品、文档、技能名称、用途或推荐语" aria-label="搜索团队商店的成品、文档和技能" autocomplete="off" spellcheck="false">
           </label>
           <span class="toolbar-end">
+            <label class="pets-toggle" for="pets-switch">小宠物<button id="pets-switch" class="switch" type="button" role="switch" aria-checked="true"></button></label>
             <button id="store-refresh" class="btn btn-iconic btn-quiet" type="button" aria-label="刷新" title="刷新"><svg class="btn-icon" aria-hidden="true" focusable="false"><use href="#sp-refresh"/></svg></button>
             <button id="store-update-all" class="btn btn-update" type="button" hidden><svg class="btn-icon" aria-hidden="true" focusable="false"><use href="#sp-update-up"/></svg><span>一键更新</span></button>
             <button id="store-doc-publish" class="btn" type="button" hidden><svg class="btn-icon" aria-hidden="true" focusable="false"><use href="#sp-file-kept"/></svg><span>上传文档</span></button>
