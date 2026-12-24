@@ -88,7 +88,7 @@ function rearrange(container, keyOf, change) {
   // 位置全部量完再开始动，免得一边量一边重排。
   for (const [item, distance] of moves) {
     itemMoves.set(item, distance
-      ? play(item, [{transform: `translateY(${distance}px)`}, {transform: 'none'}], {time: 'move'})
+      ? play(item, [{transform: `translateY(${distance / (container.currentCSSZoom || 1)}px)`}, {transform: 'none'}], {time: 'move'})
       : play(item, [{opacity: 0}, {opacity: 1}]));
   }
   return result;
@@ -100,16 +100,17 @@ function takeAway(item) {
   if (!box?.getBoundingClientRect || !item.isConnected || prefersReducedMotion()) { item.remove(); return; }
   const bounds = box.getBoundingClientRect();
   const rect = item.getBoundingClientRect();
+  const zoom = item.currentCSSZoom || 1;
   item.inert = true;
   rearrange(box, node => node, () => {
-    Object.assign(item.style, {position: 'absolute', margin: 0, width: `${rect.width}px`, height: `${rect.height}px`,
-      left: `${rect.left - bounds.left}px`, top: `${rect.top - bounds.top}px`});
+    Object.assign(item.style, {position: 'absolute', margin: 0, width: `${rect.width / zoom}px`, height: `${rect.height / zoom}px`,
+      left: `${(rect.left - bounds.left) / zoom}px`, top: `${(rect.top - bounds.top) / zoom}px`});
   });
   itemMoves.get(item)?.cancel();
   // 贴着窗口底边的一组，少了一条整组会往下缩：按眼前的位置校回来，它才是在原地淡出。
   const now = item.getBoundingClientRect();
-  item.style.left = `${parseFloat(item.style.left) + rect.left - now.left}px`;
-  item.style.top = `${parseFloat(item.style.top) + rect.top - now.top}px`;
+  item.style.left = `${parseFloat(item.style.left) + (rect.left - now.left) / zoom}px`;
+  item.style.top = `${parseFloat(item.style.top) + (rect.top - now.top) / zoom}px`;
   const leaving = play(item, [{opacity: 1, transform: 'none'}, {opacity: 0, transform: 'scale(0.97)'}],
     {time: 'quick', ease: '--ease-exit', fill: 'forwards'});
   if (!leaving) { item.remove(); return; }
@@ -140,6 +141,7 @@ function swapContent(container, scope) {
   if (last === scope) return;
   shownContent.set(container, scope);
   if (last === undefined) return;
+  container.closest?.('.skills-results')?.scrollTo?.(0, 0);   // 列表在自己的框里滚，换了一批就从头看
   // 上一次还没播完就又换：从眼前的深浅和位置接着走，不退回去重来。没在播就不用量，量一次整页要重算样式。
   const moving = contentMoves.get(container);
   let from = {opacity: 0.4, transform: 'translateY(6px)'};
@@ -241,10 +243,11 @@ function glideSelection(container, from = null) {
   plate.style.transform = finish;
   motion.target = target;
   if (before) {
-    const x = before.left - bounds.left - container.clientLeft + container.scrollLeft;
-    const y = before.top - bounds.top - container.clientTop + container.scrollTop;
+    const zoom = plate.currentCSSZoom || 1;   // 大屏整体放大时，量出来的是放大后的尺寸
+    const x = (before.left - bounds.left) / zoom - container.clientLeft + container.scrollLeft;
+    const y = (before.top - bounds.top) / zoom - container.clientTop + container.scrollTop;
     motion.animation = play(plate, [
-      {transform: `translate(${x}px, ${y}px) scale(${before.width / target.w}, ${before.height / target.h})`},
+      {transform: `translate(${x}px, ${y}px) scale(${before.width / zoom / target.w}, ${before.height / zoom / target.h})`},
       {transform: finish},
     ], {time: 'move', ease: '--ease-spring'});
   }
@@ -2232,6 +2235,7 @@ function showPage(page, teamReady) {
   state.page = page;
   if (page !== 'team') stopGithubDigestPolling();
   homeVisible = page === 'home';
+  globalThis.SPPixel?.page(page);
   rememberPlace();
   for (const section of document.querySelectorAll('.page-section')) {
     section.hidden = section.id !== 'page-' + page;
@@ -2386,7 +2390,7 @@ function pluginAgentColor(id, index = 0) {
   return AGENT_COLORS[index % AGENT_COLORS.length];
 }
 
-const pluginSwatch = (id, index = 0) => `<span class="swatch" style="--c:${pluginAgentColor(id, index)}" aria-hidden="true"></span>`;
+const pluginSwatch = (id, index = 0) => `<span class="swatch" data-agent="${escape(id)}" style="--c:${pluginAgentColor(id, index)}" aria-hidden="true"></span>`;
 
 function pluginAgentTokens(agent) {
   return (agent?.plugins || []).reduce((sum, plugin) => sum + (plugin.description_tokens || 0), 0);
@@ -2488,6 +2492,7 @@ function renderPlugins() {
     `${number(agent.skill_count)} 个技能`,
     agent.duplicate_count ? `${number(agent.duplicate_count)} 个重名` : '',
   ].filter(Boolean).join(' · ');
+  globalThis.SPPixel?.terrain('plugins', agent.id);
   $('plugin-head').innerHTML = `<h2>${pluginSwatch(agent.id, agentIndex)}${escape(agent.name)}</h2>
     <p><span>${escape(facts)}</span><span class="agent-share">在原 Agent 里安装或开关插件${hint(PLUGIN_SCOPE_HINT)}</span></p>
     ${pluginLoadHtml(agent, agentIndex, max, true)}`;
@@ -2669,19 +2674,22 @@ let assignmentSubmitting = false;   // 提交分配任务期间不让托盘再�
 let submittingAssignmentKeys = new Set();   // 只锁这次正在提交的那几处开关
 let previewTimer = null;
 
-/* agent 的颜色：按表里的顺序从一组颜色里取，全页同一个 agent 用同一种颜色。 */
-const AGENT_COLORS = ['#2F5BD3', '#C4552B', '#6D4BC2', '#0F7C6E', '#93650A', '#B0346B', '#3D7A1F', '#5B6B85'];
+/* agent 的颜色：认得的用它自己的颜色，其他的按表里的顺序从一组颜色里取；全页同一个 agent 用同一种颜色。 */
+const AGENT_COLORS = ['#7A59D6', '#0F7C6E', '#B0346B', '#93650A', '#3D7A1F', '#C04040', '#5B6B85', '#2F5BD3'];
 const agentColorCache = new WeakMap();
 function agentColor(id) {
   let map = agentColorCache.get(state.agents);
   if (!map) {
     map = new Map();
-    for (let i = 0; i < state.agents.length; i++) map.set(state.agents[i].id, AGENT_COLORS[i % AGENT_COLORS.length]);
+    for (let i = 0; i < state.agents.length; i++) {
+      map.set(state.agents[i].id, globalThis.SPPixel?.brand(state.agents[i]) || AGENT_COLORS[i % AGENT_COLORS.length]);
+    }
     agentColorCache.set(state.agents, map);
+    globalThis.SPPixel?.agents(state.agents.map(agent => ({id: agent.id, name: agent.name, color: map.get(agent.id)})));
   }
   return map.get(id) || AGENT_COLORS[state.agents.length % AGENT_COLORS.length];
 }
-const swatch = id => `<span class="swatch" style="--c:${agentColor(id)}" aria-hidden="true"></span>`;
+const swatch = id => `<span class="swatch" data-agent="${escape(id)}" style="--c:${agentColor(id)}" aria-hidden="true"></span>`;
 
 function currentAgent() {
   return state.agents.find(agent => agent.id === state.agent) || state.agents[0] || null;
@@ -3395,7 +3403,7 @@ function fitFilterRail() {
   const slot = $('skills-filter-slot');
   if (slot.hidden || state.page !== 'skills') return;
   const top = Math.max(16, slot.getBoundingClientRect().top);
-  const next = `${Math.max(0, innerHeight - top - 16)}px`;
+  const next = `${Math.max(0, (innerHeight - top - 16) / (slot.currentCSSZoom || 1))}px`;
   if (next === lastFilterSpace) return;
   lastFilterSpace = next;
   slot.style.setProperty('--filter-space', next);
@@ -3815,6 +3823,7 @@ function renderAgentHead() {
     const delta = load.tokensAfter - load.tokensNow;
     const deltaText = delta ? ` → ${tokenText(load.tokensAfter)}（${delta > 0 ? '+' : '−'}${tokenText(Math.abs(delta))}）` : '';
     head.classList.add('is-project');
+    globalThis.SPPixel?.terrain('skills', null);
     head.innerHTML = `<div class="project-head-main">
         <h2>${icon('folder')}${escape(project.name)}</h2>
         <span class="project-head-path" title="${escape(project.path)}">${escape(project.path)}</span>
@@ -3831,6 +3840,7 @@ function renderAgentHead() {
   renderProjectNotices(null);
   const agent = currentAgent();
   if (!state.table || !agent) { head.innerHTML = ''; return; }
+  globalThis.SPPixel?.terrain('skills', agent.id);
   const {loads, max} = allAgentLoads();
   const load = loads[agent.id];
   const facts = [`${load.countNow} 个技能`, agent.activation_text || ''].filter(Boolean).join(' · ');
@@ -12556,7 +12566,7 @@ function renderInstallRail() {
 /* 左栏比窗口高时，跟着页面滚到底边露出来再停住；一直钉着顶边的话，下面的粘贴框和安装卡片够不着。 */
 function fitRail() {
   const rail = document.querySelector('#page-skills .rail');
-  rail.style.setProperty('--rail-top', `${Math.min(16, innerHeight - rail.offsetHeight - 16)}px`);
+  rail.style.setProperty('--rail-top', `${Math.min(16, innerHeight / (rail.currentCSSZoom || 1) - rail.offsetHeight - 16)}px`);
 }
 new ResizeObserver(fitRail).observe(document.querySelector('#page-skills .rail'));
 addEventListener('resize', fitRail);
@@ -14397,12 +14407,11 @@ async function refreshMigrationStatus() {
   }
 }
 
-/* ==================== 首页：技能总数、技能星图、各 agent、要处理的事 ==================== */
+/* ==================== 首页：技能总数、各 agent、技能都用在哪、要处理的事 ==================== */
 
 /* 首页只用看板已经读到的数据，不新增接口。所有规则都在这一节里，
    下面「需要你看一眼」的 homeTodos() 只读输入、不改页面，方便用 node 单独测试。 */
 
-const HOME_WHO_DEFAULT = '点下方的 Agent，看它启用了哪些技能';
 let homeIntroPlayed = false;    // 这次打开看板后，开场是否已经播过
 let homeIntroPending = false;
 let homeIntroTimeline = null;
@@ -14415,7 +14424,7 @@ let homeFocusedAgent = null;
 
 const homeDur = value => homeMotionOn ? value : 0;
 const homeNumber = value => Number(value || 0).toLocaleString('zh-CN');
-const homeRgba = (hex, alpha) => `rgba(${parseInt(hex.slice(1, 3), 16)}, ${parseInt(hex.slice(3, 5), 16)}, ${parseInt(hex.slice(5, 7), 16)}, ${alpha})`;
+const homeWhoText = () => state.agents.length ? `个技能，分给 ${homeNumber(state.agents.length)} 个 Agent` : '个技能，还没有接入 Agent';
 
 function homeSkillCount() {
   return (state.table?.skills || []).length;
@@ -14620,13 +14629,10 @@ function renderHomeGuide() {
 function homeSetNumbersNow() {
   if (!state.table) return;
   $('home-total').textContent = homeNumber(homeSkillCount());
-  $('home-in-use').textContent = homeNumber(homeInUseCount());
-  $('home-idle').textContent = homeNumber(homeSkillCount() - homeInUseCount());
-  $('home-agents-n').textContent = homeNumber(state.agents.length);
 }
 
 function homeSetNumbersZero() {
-  for (const id of ['home-total', 'home-in-use', 'home-idle', 'home-agents-n']) $(id).textContent = '0';
+  $('home-total').textContent = '0';
 }
 
 function homeCountTo(element, to, duration = 0.6, ease = 'expo.out') {
@@ -14642,12 +14648,9 @@ function homeCountTo(element, to, duration = 0.6, ease = 'expo.out') {
 
 function renderHomeHero() {
   homeSetNumbersNow();
-  $('home-who').textContent = HOME_WHO_DEFAULT;
-  const agents = homeAgentInfo();
-  const heaviest = agents.reduce((best, agent) => !best || agent.tokens > best.tokens ? agent : best, null);
-  $('home-note').innerHTML = heaviest
-    ? `Agent 启动新对话时会预先加载技能说明。当前上下文占用最大的是 <b>${escape(heaviest.name)}</b>（约 <b>${tokenText(heaviest.tokens)} Token</b>）。`
-    : '尚未接入任何 Agent。';
+  $('home-who').textContent = homeWhoText();
+  const idle = homeSkillCount() - homeInUseCount();
+  $('home-idle').textContent = idle ? `${homeNumber(idle)} 个还没启用` : '';
 }
 
 function renderHomeMap() {
@@ -14696,7 +14699,7 @@ function renderHomeAgents() {
       <span class="home-agent-top"><span class="home-agent-name" title="${escape(agent.name)}"><span class="swatch" aria-hidden="true"></span><span class="home-agent-label">${escape(agent.name)}</span></span>${agent.activation ? `<span class="home-agent-act" title="${escape(agent.activation)}">${escape(agent.activation)}</span>` : ''}</span>
       <span class="home-agent-n">${homeNumber(agent.count)}<small>个技能</small></span>
       <span class="home-bar"><i style="--w:${width}%"></i></span>
-      <span class="home-agent-tok">单次对话占用约 <b>${tokenText(agent.tokens)} Token</b></span>
+      <span class="home-agent-tok"><span class="home-agent-per">每次对话</span>约 <b>${tokenText(agent.tokens)} Token</b></span>
       ${agent.shared.length ? `<span class="home-agent-share">和 ${escape(agent.shared.join('、'))} 共用</span>` : ''}
     </button>`;
   }).join(''), 'data-home-agent');
@@ -14741,7 +14744,7 @@ function homeLogTime(value) {
 
 function renderHomeLog() {
   if (!homeVisible) return;
-  const rows = (state.logs || []).slice(0, 4);
+  const rows = (state.logs || []).slice(0, 1);
   $('home-log').innerHTML = rows.map(record => `<li>
     <time>${escape(homeLogTime(record.time))}</time>
     <span class="${record.undone ? 'is-undone' : ''}">${escape(namedMessage(record.message, record.skills))}${record.undone ? '（已撤销）' : ''}</span>
@@ -14800,10 +14803,8 @@ function playHomeIntro() {
   homeSetNumbersZero();
   const gsap = window.gsap;
   const hero = $('home-hero');
-  const inUse = homeInUseCount();
   const total = (state.table.skills || []).length;
-  const labels = [hero.querySelector('.home-eyebrow'), hero.querySelector('.home-big'), $('home-who')].filter(Boolean);
-  const stats = [...hero.querySelectorAll('.home-stat')];
+  const labels = [hero.querySelector('.home-big'), $('home-who'), $('home-actions')].filter(Boolean);
   const names = [...hero.querySelectorAll('.home-cluster-name')];
   const bars = homeAgentCards.map(card => card.querySelector('.home-bar i')).filter(Boolean);
   const input = new AbortController();
@@ -14822,19 +14823,13 @@ function playHomeIntro() {
     if (list.length) timeline.from(list, vars, position);
   };
   const spread = (list, amount) => ({amount: Math.min(amount, list.length * 0.04)});
-  addFrom(hero, {y: 12, opacity: 0}, 0);
   addFrom(labels, {y: 8, opacity: 0, stagger: spread(labels, 0.1)}, 0.06);
-  timeline.add(() => {
-    homeCountTo($('home-total'), total, 0.5);
-    homeCountTo($('home-in-use'), inUse, 0.5);
-    homeCountTo($('home-idle'), total - inUse, 0.5);
-    homeCountTo($('home-agents-n'), state.agents.length, 0.5);
-  }, 0.08);
-  addFrom(stats, {y: 6, opacity: 0, stagger: spread(stats, 0.08)}, 0.14);
+  timeline.add(() => homeCountTo($('home-total'), total, 0.7), 0.08);
+  globalThis.SPPixel?.intro(timeline);
+  addFrom(hero.querySelector('.home-map-wrap'), {y: 12, opacity: 0}, 0.1);
   addFrom([hero.querySelector('.home-map-head'), ...names], {opacity: 0, stagger: spread(names, 0.12)}, 0.14);
   addFrom(homeDots, {opacity: 0, duration: 0.24, stagger: {amount: Math.min(0.26, homeDots.length * 0.01)}}, 0.18);
-  addFrom([$('home-note'), $('home-actions')], {y: 6, opacity: 0, stagger: 0.04}, 0.26);
-  addFrom([document.querySelector('#home-agents-sec .home-section-head'), ...homeAgentCards],
+  addFrom(homeAgentCards,
     {y: 12, opacity: 0, stagger: spread(homeAgentCards, 0.12)}, 0.3);
   addFrom([...document.querySelectorAll('#page-home .home-lower > section')], {y: 12, opacity: 0, stagger: 0.04}, 0.38);
   addFrom(bars, {scaleX: 0, transformOrigin: 'left center', stagger: spread(bars, 0.12)}, 0.42);
@@ -14866,7 +14861,7 @@ function homeShowTip(dot) {
   const box = dot.getBoundingClientRect();
   const width = Math.min(280, innerWidth - 16);
   tip.style.left = `${Math.max(8, Math.min(innerWidth - width - 8, box.left + box.width / 2 - width / 2))}px`;
-  tip.style.top = `${box.bottom + 10}px`;
+  tip.style.top = `${Math.max(8, box.top - tip.offsetHeight - 10)}px`;
   tip.classList.add('show');
   tip.setAttribute('aria-hidden', 'false');
 }
@@ -14889,19 +14884,20 @@ function homeFocusAgent(id) {
   // 亮度和颜色的变化交给样式过渡：快速划过几张卡片时，每一步都从眼前的样子接着变。
   if (agent) {
     hero.style.setProperty('--hit', agent.color);
-    hero.style.setProperty('--glow', homeRgba(agent.color, 0.42));
-  } else {
-    hero.style.removeProperty('--glow');
   }
+  globalThis.SPPixel?.focus(id, agent ? agent.count / Math.max(1, homeSkillCount()) : 1);
+  // 亮起来的方块一颗接一颗；用延迟而不是排队，快速划过时每次都直接奔最终的样子。
+  let lit = 0;
   for (const dot of homeDots) {
     const hit = Boolean(using?.has(dot.dataset.homeSkill));
+    dot.style.setProperty('--wait', hit ? `${Math.round(380 * lit++ / using.size)}ms` : '0ms');
     dot.classList.toggle('is-hit', hit);
     dot.classList.toggle('is-dim', Boolean(using) && !hit);
   }
   homeCountTo($('home-total'), agent ? agent.count : homeSkillCount(), motionMs('base') / 1000);
   $('home-who').innerHTML = agent
-    ? `<b>${escape(agent.name)}</b> 已启用 · 单次对话占用约 ${tokenText(agent.tokens)} Token`
-    : escape(HOME_WHO_DEFAULT);
+    ? agent.count ? `个技能，正在给 <b>${escape(agent.name)}</b> 用` : `个技能，<b>${escape(agent.name)}</b> 还没有分配`
+    : escape(homeWhoText());
 }
 
 function homeOpenGroup(group) {

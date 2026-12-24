@@ -28,7 +28,7 @@ web
 
 ## Capabilities and Constraints
 
-- 前端是 `skill_pilot/web/static/` 下的三个文件，不用框架、不用构建工具；首页动效另带 GSAP（`static/vendor/`，原样随项目发布，只用于首页的开场和数字）。后端只用 Python 标准库。
+- 前端是 `skill_pilot/web/static/` 下的几个文件（`app.*` 管功能和结构，`pixel.*` 管像素外观、小人和风景，`pixel-digits.ttf` 由 `scripts/make-pixel-digits.py` 生成），不用框架、不用构建工具；首页动效另带 GSAP（`static/vendor/`，原样随项目发布，只用于首页的开场和数字）。后端只用 Python 标准库。
 - 拨一个开关就直接生效；一次选好几项时先列在底部操作栏，核对后一起应用。两种都能撤销。
 - 不统计用量（2026-10-13 用户决定：有的 agent 统计不到、能统计的覆盖也不全）。哪些技能该撤下由用户自己在清理页挑，看板只给“每次新对话占用多少 Token”帮用户判断。
 - 界面全中文，称 agent，不称“助手”。
