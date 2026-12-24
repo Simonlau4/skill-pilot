@@ -302,11 +302,11 @@ def plugins(home):
     result = []
     for profile in managed:
         agent = profile['id']
-        cards = []
-        for name, skills in sorted(plugin_skills.installed(home, profile).items()):
+        cards, about = [], {}
+        for name, skills in sorted(plugin_skills.installed(home, profile, about).items()):
             rows = [{**skill, 'local_duplicate': skill_name in local[agent]}
                     for skill_name, skill in sorted(skills.items())]
-            cards.append({'name': name, 'skills': rows, 'skill_count': len(rows),
+            cards.append({'name': name, **about[name], 'skills': rows, 'skill_count': len(rows),
                           'description_tokens': sum(row['description_tokens'] for row in rows if not row['manual_only']),
                           'duplicate_count': sum(row['local_duplicate'] for row in rows)})
         result.append({'id': agent, 'name': profile['name'], 'plugins': cards,

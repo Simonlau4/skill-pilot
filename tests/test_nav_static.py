@@ -758,7 +758,6 @@ if (box.innerHTML.split('data-home-agent="custom"')[1].includes('home-agent-act'
             'class="toolbar"',
             'id="plugin-search"',
             'id="plugin-tabs" class="segmented"',
-            'id="plugin-toggle-all"',
             'id="plugin-refresh"',
             'class="skills-results plugin-results"',
             'class="skills-results-head"',
@@ -766,6 +765,7 @@ if (box.innerHTML.split('data-home-agent="custom"')[1].includes('home-agent-act'
             'id="plugin-clear-filters"',
             'id="plugin-result-count"',
             'id="plugin-list" class="skills-list plugin-list"',
+            'id="plugin-detail" class="plugin-detail"',
         ):
             self.assertIn(token, markup, f'插件页缺少统一样式钩子：{token}')
         self.assertIn('id="sp-chevron-down"', html)
@@ -785,7 +785,10 @@ if (box.innerHTML.split('data-home-agent="custom"')[1].includes('home-agent-act'
             'function pluginLoadMax(',
             'function pluginLoadHtml(',
             'function filterPlugins(',
-            'function syncPluginToggleAll(',
+            'function pluginGroups(',
+            'function pluginItemHtml(',
+            'function pluginDetailHtml(',
+            'function fitPluginSkills(',
             'function renderPlugins(',
         ))
         script = r'''
@@ -805,14 +808,14 @@ const emptyInner = (name, text, extra = '') => `${icon(name, 'ico-lg')}<span>${e
 const PLUGIN_SCOPE_HINT = 'scope-hint';
 const PLUGIN_TOKEN_HINT = 'token-hint';
 const pluginSwatch = (id, index = 0) => `<span class="swatch" style="--c:${pluginAgentColor(id, index)}"></span>`;
-const pluginView = {agent: null, data: null, request: 0, open: new Map(), tab: 'all'};
+const pluginView = {agent: null, data: null, request: 0, picked: new Map(), openSkills: new Set(), shown: '', tab: 'all'};
 const writeBusy = null;
 const jobsBlocked = () => false;
 let pendingRemoved = new Set();
 const assignedAfter = (name, agent) => !pendingRemoved.has(name + '|' + agent);
 const assignmentJobAt = () => null;
 const plain = {hidden: false, classList: {toggle() {}}};
-const document = {activeElement: null, querySelector: () => plain};
+const document = {activeElement: null, querySelector: () => plain, querySelectorAll: () => []};
 const swaps = [];
 const swapContent = (container, scope) => swaps.push(scope);
 const nodes = new Map();
@@ -864,11 +867,13 @@ assert.equal(filterPlugins(codex, 'duplicates', '').length, 1);
 const bySkill = filterPlugins(codex, 'all', '图表');
 assert.equal(bySkill.length, 1);
 assert.equal(bySkill[0].plugin.name, 'beta-tools');
-assert.equal(bySkill[0].autoOpen, true);
+assert.deepEqual(bySkill[0].skills.map(skill => skill.name), ['chart-helper']);
 const byPlugin = filterPlugins(codex, 'all', 'alpha');
 assert.equal(byPlugin.length, 1);
 assert.equal(byPlugin[0].skills.length, 2);
-assert.equal(byPlugin[0].autoOpen, false);
+const named = {plugins: [{name: 'dev-1', title: '会议助手', summary: 'Take notes', skill_count: 0, duplicate_count: 0, skills: []}]};
+assert.equal(filterPlugins(named, 'all', '会议').length, 1);
+assert.equal(filterPlugins(named, 'all', 'notes').length, 1);
 
 // 2. renderPlugins: 左侧栏不刷屏 "0 个重名"，头部带同款色点与 Token 分布条，重名插件与空插件分层清晰
 pluginView.data = sampleData;
@@ -884,8 +889,12 @@ assert.equal($('plugin-result-count').textContent, '3 个插件 · 3 个技能')
 assert.equal($('plugin-clear-filters').hidden, true);
 assert.ok($('plugin-list').innerHTML.includes('class="plugin-item is-empty"'));
 assert.ok($('plugin-list').innerHTML.includes('1 个与本地重名'));
-assert.ok($('plugin-list').innerHTML.includes('仅手动调用'));
-assert.ok($('plugin-list').innerHTML.includes('撤下本地版'));
+assert.match($('plugin-list').innerHTML, /data-plugin="alpha-kit" aria-current="true"/);
+assert.ok($('plugin-tabs').innerHTML.includes('有重名'));
+assert.equal($('plugin-detail').hidden, false);
+assert.ok($('plugin-detail').innerHTML.includes('仅手动调用'));
+assert.ok($('plugin-detail').innerHTML.includes('撤下本地版'));
+assert.ok(!$('plugin-detail').innerHTML.includes('chart-helper'), '右边只放选中的那个插件');
 
 // 3. 搜索与筛选空态
 $('plugin-search').value = '图表';
@@ -893,12 +902,14 @@ renderPlugins();
 assert.equal($('plugin-result-title').textContent, '全部插件 · 搜索结果');
 assert.equal($('plugin-result-count').textContent, '1 个插件 · 1 个技能');
 assert.equal($('plugin-clear-filters').hidden, false);
-assert.ok($('plugin-list').innerHTML.includes('data-plugin="beta-tools" open'));
+assert.match($('plugin-list').innerHTML, /data-plugin="beta-tools" aria-current="true"/);
+assert.ok($('plugin-detail').innerHTML.includes('chart-helper'));
 
 $('plugin-search').value = '不存在的插件';
 renderPlugins();
 assert.ok($('plugin-list').innerHTML.includes('未找到匹配的插件或技能'));
 assert.ok($('plugin-list').innerHTML.includes('data-plugin-reset="1"'));
+assert.equal($('plugin-detail').hidden, true);
 
 // 4. 待应用与只读态保护
 $('plugin-search').value = '';
@@ -906,36 +917,38 @@ pluginView.tab = 'duplicates';
 pendingRemoved.add('dup-skill|codex');
 renderPlugins();
 assert.equal($('plugin-result-title').textContent, '有重名插件');
-assert.ok($('plugin-list').innerHTML.includes('待应用'));
+assert.ok($('plugin-detail').innerHTML.includes('待应用'));
 
 pendingRemoved.clear();
 pluginView.data = {...sampleData, write_allowed: false};
 renderPlugins();
-assert.ok($('plugin-list').innerHTML.includes('data-plugin-remove="dup-skill"'));
-assert.ok($('plugin-list').innerHTML.includes('disabled'));
+assert.ok($('plugin-detail').innerHTML.includes('data-plugin-remove="dup-skill"'));
+assert.ok($('plugin-detail').innerHTML.includes('disabled'));
 
-// 5. syncPluginToggleAll 必须覆盖 0 技能插件：全部收起时不能漏掉手动展开的空插件
-const cards = [
-  {open: false, dataset: {plugin: 'alpha-kit'}},
-  {open: false, dataset: {plugin: 'beta-tools'}},
-  {open: true, dataset: {plugin: 'empty-pack'}},
-];
-$('plugin-list').querySelectorAll = selector => {
-  assert.equal(selector, 'details.plugin-item');
-  return cards;
-};
-syncPluginToggleAll();
-assert.equal($('plugin-toggle-all').hidden, false);
-assert.equal($('plugin-toggle-all').textContent, '全部展开');
-assert.equal($('plugin-toggle-all').dataset.pluginToggleAll, 'open');
-for (const card of cards) card.open = true;
-syncPluginToggleAll();
-assert.equal($('plugin-toggle-all').textContent, '全部收起');
-assert.equal($('plugin-toggle-all').dataset.pluginToggleAll, 'close');
-for (const card of cards) card.open = false;
-syncPluginToggleAll();
-assert.equal($('plugin-toggle-all').textContent, '全部展开');
-assert.equal($('plugin-toggle-all').dataset.pluginToggleAll, 'open');
+// 5. 名单分组：带技能的按占用排在前面，不带技能的按用途收在下面
+const pack = (name, more = {}) => ({plugin: {name, skill_count: 0, description_tokens: 0, duplicate_count: 0, skills: [], ...more}, skills: []});
+const groups = pluginGroups([pack('tool'), pack('mail', {service: true}), pack('manual', {skill_count: 9}), pack('big', {skill_count: 2, description_tokens: 50})]);
+assert.deepEqual(groups.map(([name, items]) => [name, items.map(entry => entry.plugin.name)]),
+  [['带技能', ['big', 'manual']], ['连接服务', ['mail']], ['其他工具', ['tool']]]);
+assert.ok(pluginItemHtml(groups[0][1][1], null).includes('仅手动调用'), '不占 Token 的要说明原因');
+assert.ok(!pluginItemHtml(groups[2][1][0], null).includes('0 '), '不带技能的不写 0 个技能、0 Token');
+
+// 6. 选中的插件记得住；没有重名时不显示那一栏；别的 Agent 也装了就能跳过去；说明里的标签按文字显示
+const twin = {name: 'beta-tools', title: 'Beta <b>', summary: '<img src=x>', skill_count: 1, description_tokens: 5, duplicate_count: 0,
+  skills: [{name: 'solo', description: 'x', description_tokens: 5, manual_only: false, local_duplicate: false}]};
+pluginView.data = {write_allowed: true, agents: [sampleData.agents[0], {...sampleData.agents[1], plugins: [...sampleData.agents[1].plugins, twin]}]};
+pluginView.agent = 'claude';
+pluginView.tab = 'duplicates';
+renderPlugins();
+assert.equal(pluginView.tab, 'all');
+assert.ok(!$('plugin-tabs').innerHTML.includes('有重名'));
+assert.ok($('plugin-detail').innerHTML.includes('data-plugin-jump="codex"'));
+assert.ok($('plugin-detail').innerHTML.includes('Beta &lt;b&gt;'));
+assert.ok(!$('plugin-detail').innerHTML.includes('<img'));
+pluginView.picked.set('claude', 'quiet-pack');
+renderPlugins();
+assert.match($('plugin-list').innerHTML, /data-plugin="quiet-pack" aria-current="true"/);
+assert.ok($('plugin-detail').innerHTML.includes('不带技能'));
 '''
         result = subprocess.run(['node', '-e', script], capture_output=True, text=True)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)

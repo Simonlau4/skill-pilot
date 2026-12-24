@@ -131,10 +131,7 @@
 <header class="topbar">
   <div class="topbar-row">
     <button id="brand-home" class="brand" type="button" aria-label="回到首页">
-      <svg class="brand-mark" viewBox="0 0 14 9" shape-rendering="crispEdges" aria-hidden="true" focusable="false">
-        <path d="M2 0h10v3h2v2h-2v2H2V5H0V3h2Z M3 7h1v2H3Z M5 7h1v2H5Z M8 7h1v2H8Z M10 7h1v2h-1Z"/>
-        <path class="brand-eyes" d="M4 2h1v2H4Z M9 2h1v2H9Z"/>
-      </svg>
+      <svg class="brand-mark" viewBox="0 0 16 16" shape-rendering="crispEdges" aria-hidden="true" focusable="false"><path fill="#D97757" d="M7 0h2v1h-2ZM6 1h4v1h-4ZM5 2h6v1h-6ZM2 9h1v1h-1ZM13 9h1v1h-1ZM1 10h2v1h-2ZM13 10h2v1h-2ZM1 11h3v1h-3ZM12 11h3v1h-3ZM1 12h2v1h-2ZM13 12h2v1h-2Z"/><path fill="#5566E8" d="M5 3h5v1h-5ZM4 4h2v1h-2ZM9 4h2v1h-2ZM4 5h1v1h-1ZM10 5h1v1h-1ZM4 6h1v1h-1ZM10 6h1v1h-1ZM4 7h2v1h-2ZM9 7h2v1h-2ZM4 8h7v1h-7ZM4 9h7v1h-7ZM4 10h7v1h-7ZM4 11h7v1h-7Z"/><path fill="#3F4EC4" d="M10 3h1v1h-1ZM11 4h1v1h-1ZM11 5h1v1h-1ZM11 6h1v1h-1ZM11 7h1v1h-1ZM11 8h1v1h-1ZM11 9h1v1h-1ZM11 10h1v1h-1ZM11 11h1v1h-1ZM5 12h6v1h-6Z"/><path fill="#25221E" d="M6 4h3v1h-3ZM5 5h1v1h-1ZM9 5h1v1h-1ZM5 6h1v1h-1ZM9 6h1v1h-1ZM6 7h3v1h-3Z"/><path fill="#FFFDF8" d="M6 5h1v1h-1Z"/><path fill="#CBD3FB" d="M7 5h2v1h-2ZM6 6h2v1h-2Z"/><path fill="#AEB9F9" d="M8 6h1v1h-1Z"/><path fill="#F2B632" d="M6 13h4v1h-4ZM6 14h1v1h-1ZM9 14h1v1h-1ZM7 15h2v1h-2Z"/><path fill="#F0803C" d="M7 14h2v1h-2Z"/></svg>
       <span class="brand-name">Skill Pilot</span>
     </button>
     <nav class="nav" aria-label="主导航">
@@ -406,7 +403,6 @@
           </label>
           <div id="plugin-tabs" class="segmented" role="group" aria-label="插件状态筛选"></div>
           <span class="toolbar-end">
-            <button id="plugin-toggle-all" class="btn btn-quiet" type="button" hidden>全部展开</button>
             <button id="plugin-refresh" class="btn btn-quiet btn-iconic" type="button" aria-label="重新盘点" title="重新盘点：重新读取各 Agent 的已安装插件"><svg class="btn-icon" aria-hidden="true" focusable="false"><use href="#sp-scan"/></svg></button>
           </span>
         </div>
@@ -417,7 +413,10 @@
             <button id="plugin-clear-filters" class="link-btn" type="button" hidden>清除筛选</button>
             <span id="plugin-result-count" role="status" aria-atomic="true"></span>
           </div>
-          <div id="plugin-list" class="skills-list plugin-list" aria-live="polite"></div>
+          <div class="plugin-split">
+            <div id="plugin-list" class="skills-list plugin-list" role="group" aria-label="选择插件"></div>
+            <section id="plugin-detail" class="plugin-detail" aria-labelledby="plugin-detail-title" hidden></section>
+          </div>
         </div>
       </div>
     </div>
@@ -431,15 +430,12 @@
       <button id="cleanup-organize" class="link-btn" type="button">开始整理技能库</button>
     </div>
     <div id="cleanup-ready">
-    <div class="toolbar">
+    <div class="toolbar cleanup-toolbar">
+      <div id="cleanup-tabs" class="segmented" role="group" aria-label="清理范围"></div>
       <label class="search-field">
         <svg class="ico" aria-hidden="true" focusable="false"><use href="#sp-search"/></svg>
         <input id="cleanup-search" type="search" class="input input-search" placeholder="搜索技能名称或用途" aria-label="搜索技能" autocomplete="off" spellcheck="false">
       </label>
-      <div id="cleanup-tabs" class="segmented" role="group" aria-label="清理范围"></div>
-    </div>
-    <p class="page-note cleanup-legend">撤下：保留文件，随时可恢复；删除：从技能库删掉文件。</p>
-    <div class="cleanup-result-row">
       <div id="cleanup-filters" class="cleanup-filters" hidden>
         <label id="cleanup-filter-agent-wrap" class="cleanup-filter" hidden>
           <span>Agent</span>
@@ -460,6 +456,7 @@
         <button id="cleanup-clear-filters" type="button" class="link-btn" hidden>清除筛选</button>
       </div>
       <span id="cleanup-result-count" class="cleanup-result-count" role="status" aria-atomic="true"></span>
+      <button type="button" class="hint" data-hint="撤下：保留文件，随时可恢复；删除：从技能库删掉文件。"></button>
     </div>
     <div class="table-wrap">
       <table id="cleanup-table" class="grid">
@@ -849,6 +846,7 @@
         </div>
         <div id="team-tabpanel" role="tabpanel" aria-labelledby="store-tab-overview">
           <div id="store-shelves"></div>
+          <div id="team-pets"></div>
           <section id="store-all" class="store-all" aria-labelledby="store-all-title">
             <div class="store-all-head">
               <h2 id="store-all-title" tabindex="-1">全部技能</h2>

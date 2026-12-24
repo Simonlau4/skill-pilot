@@ -141,7 +141,7 @@ function swapContent(container, scope) {
   if (last === scope) return;
   shownContent.set(container, scope);
   if (last === undefined) return;
-  container.closest?.('.skills-results')?.scrollTo?.(0, 0);   // 列表在自己的框里滚，换了一批就从头看
+  container.closest?.('.skills-results, .table-wrap, .tools-list')?.scrollTo?.(0, 0);   // 列表在自己的框里滚，换了一批就从头看
   // 上一次还没播完就又换：从眼前的深浅和位置接着走，不退回去重来。没在播就不用量，量一次整页要重算样式。
   const moving = contentMoves.get(container);
   let from = {opacity: 0.4, transform: 'translateY(6px)'};
@@ -2305,9 +2305,14 @@ function highlightSettingsBlock(name) {
 function currentSettingsBlock() {
   const blocks = [...document.querySelectorAll('.settings-main > .set-block')];
   const doc = document.documentElement;
-  if (innerHeight + scrollY >= Math.max(doc.scrollHeight, document.body.scrollHeight) - 4) return blocks[blocks.length - 1].dataset.block;
+  const main = document.querySelector('.settings-main');
+  const framed = main.scrollHeight > main.clientHeight + 4;   // 大窗口里右边自己滚，小窗口里整页滚
+  const atEnd = framed ? main.scrollTop + main.clientHeight >= main.scrollHeight - 4
+    : innerHeight + scrollY >= Math.max(doc.scrollHeight, document.body.scrollHeight) - 4;
+  if (atEnd) return blocks[blocks.length - 1].dataset.block;
+  const line = framed ? main.getBoundingClientRect().top + 100 : 140;
   let found = blocks[0].dataset.block;
-  for (const block of blocks) if (block.getBoundingClientRect().top <= 140) found = block.dataset.block;
+  for (const block of blocks) if (block.getBoundingClientRect().top <= line) found = block.dataset.block;
   return found;
 }
 
@@ -2373,7 +2378,7 @@ addEventListener('scroll', () => {
   if (settingsSpyQueued) return;
   settingsSpyQueued = true;
   requestAnimationFrame(() => { settingsSpyQueued = false; trackSettingsBlock(); });
-}, {passive: true});
+}, {passive: true, capture: true});
 addEventListener('resize', trackSettingsBlock);
 
 document.querySelector('.nav').addEventListener('click', event => {
@@ -2381,7 +2386,7 @@ document.querySelector('.nav').addEventListener('click', event => {
   if (button) showPage(button.dataset.page);
 });
 
-const pluginView = {agent: null, data: null, request: 0, open: new Map(), tab: 'all'};
+const pluginView = {agent: null, data: null, request: 0, picked: new Map(), openSkills: new Set(), shown: '', tab: 'all'};
 const PLUGIN_SCOPE_HINT = '插件由原 Agent 管理，Skill Pilot 仅做只读盘点，不会修改插件目录或原 Agent 配置；如果插件技能与 Skill Pilot 管理的本地技能重名，可在此一键撤下本地版。';
 const PLUGIN_TOKEN_HINT = 'Token 按插件技能的名称和说明估算，合计只计入单次对话可自动调用的技能。';
 
@@ -2425,29 +2430,93 @@ function filterPlugins(agent, tab, query) {
     if (tab === 'duplicates') return plugin.duplicate_count > 0;
     return true;
   });
-  if (!query) return inTab.map(plugin => ({plugin, skills: plugin.skills, autoOpen: false}));
+  if (!query) return inTab.map(plugin => ({plugin, skills: plugin.skills}));
   const entries = [];
   for (const plugin of inTab) {
-    if ((plugin.name || '').toLowerCase().includes(query)) {
-      entries.push({plugin, skills: plugin.skills, autoOpen: false});
+    if ([plugin.name, plugin.title, plugin.summary].some(text => (text || '').toLowerCase().includes(query))) {
+      entries.push({plugin, skills: plugin.skills});
       continue;
     }
     const matched = (plugin.skills || []).filter(skill =>
       (skill.name || '').toLowerCase().includes(query) || (skill.description || '').toLowerCase().includes(query));
-    if (matched.length) entries.push({plugin, skills: matched, autoOpen: true});
+    if (matched.length) entries.push({plugin, skills: matched});
   }
   return entries;
 }
 
-function syncPluginToggleAll() {
-  const button = $('plugin-toggle-all');
-  const cards = [...$('plugin-list').querySelectorAll('details.plugin-item')];
-  button.hidden = !cards.length;
-  if (!cards.length) return;
-  const allOpen = cards.every(card => card.open);
-  button.textContent = allOpen ? '全部收起' : '全部展开';
-  button.dataset.pluginToggleAll = allOpen ? 'close' : 'open';
+/* 带技能的在前，占用多的更靠前；不带技能的按用途收在下面。 */
+function pluginGroups(entries) {
+  const title = entry => entry.plugin.title || entry.plugin.name;
+  const sorted = [...entries].sort((a, b) => (b.plugin.description_tokens || 0) - (a.plugin.description_tokens || 0)
+    || b.plugin.skill_count - a.plugin.skill_count || title(a).localeCompare(title(b), 'zh'));
+  const bare = sorted.filter(entry => !entry.plugin.skill_count);
+  return [
+    ['带技能', sorted.filter(entry => entry.plugin.skill_count)],
+    ['连接服务', bare.filter(entry => entry.plugin.service)],
+    ['其他工具', bare.filter(entry => !entry.plugin.service)],
+  ].filter(([, items]) => items.length);
 }
+
+function pluginItemHtml(entry, picked) {
+  const {plugin} = entry;
+  const tokens = plugin.description_tokens ? `约 ${tokenText(plugin.description_tokens)} Token` : '仅手动调用';
+  return `<button type="button" class="plugin-item${plugin.skill_count ? '' : ' is-empty'}${plugin.duplicate_count ? ' has-dup' : ''}"
+    data-plugin="${escape(plugin.name)}" aria-current="${plugin === picked}">
+    <span class="plugin-name">${escape(plugin.title || plugin.name)}</span>
+    ${plugin.skill_count ? `<span class="plugin-item-meta"><span>${number(plugin.skill_count)} 个技能</span><span>${tokens}</span></span>` : ''}
+    ${plugin.duplicate_count ? `<span class="tag tag-warn">${number(plugin.duplicate_count)} 个与本地重名</span>` : ''}
+  </button>`;
+}
+
+function pluginDetailHtml(entry, agent, agents, locked) {
+  const {plugin, skills} = entry;
+  const title = plugin.title || plugin.name;
+  const others = agents.filter(item => item !== agent && item.plugins.some(other => other.name === plugin.name));
+  const count = skills.length === plugin.skill_count ? `${number(plugin.skill_count)} 个技能` : `${number(plugin.skill_count)} 个技能中找到 ${number(skills.length)} 个`;
+  const facts = plugin.skill_count
+    ? `${count} · ${plugin.description_tokens ? `单次对话约 ${tokenText(plugin.description_tokens)} Token` : '仅手动调用，平时不占 Token'}`
+    : plugin.service ? '用来连接账号或服务，不带技能' : '给 Agent 提供工具，不带技能';
+  return `<header class="plugin-detail-head">
+      <h3 id="plugin-detail-title">${escape(title)}${title.toLowerCase().replace(/[\s_]+/g, '-') === plugin.name.toLowerCase() ? '' : `<small>${escape(plugin.name)}</small>`}</h3>
+      ${plugin.summary ? `<p class="plugin-summary">${escape(plugin.summary)}</p>` : ''}
+      <p class="plugin-facts">${facts}</p>
+      ${others.length ? `<p class="plugin-also"><span>也装在</span>${others.map(item => `<button type="button" class="btn btn-small" data-plugin-jump="${escape(item.id)}"
+        title="查看 ${escape(item.name)} 里的这个插件">${pluginSwatch(item.id, agents.indexOf(item))}${escape(item.name)}</button>`).join('')}</p>` : ''}
+    </header>
+    ${skills.length ? `<div class="plugin-skills">${skills.map(skill => {
+      const pending = skill.local_duplicate && !assignedAfter(skill.name, agent.id);
+      const busy = skill.local_duplicate && assignmentJobAt(skill.name, agent.id);
+      const key = `${agent.id}|${plugin.name}|${skill.name}`;
+      const open = pluginView.openSkills.has(key);
+      return `<div class="plugin-skill-row${pending ? ' is-pending' : ''}${busy ? ' is-job' : ''}">
+        <div class="skill-cell">
+          <div class="plugin-skill-head">
+            <strong class="plugin-skill-name">${escape(skill.name)}</strong>
+            ${skill.manual_only ? '<span class="flag">仅手动调用</span>' : ''}
+            ${skill.local_duplicate ? '<span class="tag tag-warn">与本地技能重名</span>' : ''}
+          </div>
+          <span class="plugin-skill-desc">${escape(skill.description || '暂无说明')}</span>
+          <button type="button" class="link-btn plugin-skill-more" data-plugin-skill="${escape(key)}" aria-expanded="${open}" aria-label="${escape(skill.name)} 的完整说明">${open ? '收起' : '看全文'}</button>
+          ${busy ? '<span class="row-note is-job">处理中：正在撤下本地版</span>' : pending && pluginView.data.write_allowed && state.table ? '<span class="row-note is-pending">待应用：即将撤下本地版（保留本地文件）</span>' : ''}
+        </div>
+        <div class="plugin-skill-end">
+          ${skill.manual_only ? '' : `<span class="meta num">约 ${tokenText(skill.description_tokens)} Token</span>`}
+          ${skill.local_duplicate ? `<button class="btn btn-small" type="button" data-plugin-remove="${escape(skill.name)}"
+            ${locked || pending || busy ? 'disabled' : ''}>${busy ? '处理中' : pending && pluginView.data.write_allowed && state.table ? '待应用' : '撤下本地版'}</button>` : ''}
+        </div>
+      </div>`;
+    }).join('')}</div>` : ''}`;
+}
+
+/* 说明本来就不到两行的，不用给「看全文」。 */
+function fitPluginSkills() {
+  const measured = [...$('plugin-detail').querySelectorAll('.plugin-skill-more')].map(button => {
+    const text = button.previousElementSibling;
+    return [button, button.getAttribute('aria-expanded') !== 'true' && text.scrollHeight <= text.clientHeight + 1];
+  });
+  for (const [button, fits] of measured) button.hidden = fits;
+}
+addEventListener('resize', () => { if (state.page === 'plugins') fitPluginSkills(); });
 
 function renderPlugins() {
   if (!pluginView.data) return;
@@ -2463,8 +2532,7 @@ function renderPlugins() {
   const bare = !agent?.plugins.length;
   document.querySelector('#page-plugins .toolbar').classList.toggle('is-bare', bare);
   document.querySelector('.plugin-results .skills-results-head').hidden = bare;
-  const focusedSummary = document.activeElement?.matches?.('#plugin-list details[data-plugin] > summary')
-    ? document.activeElement.closest('[data-plugin]')?.dataset.plugin : '';
+  const focused = ['plugin', 'pluginSkill', 'pluginRemove'].map(key => [key, document.activeElement?.closest?.('.plugin-split') && document.activeElement.dataset[key]]).find(([, value]) => value);
   const max = pluginLoadMax(agents);
   const rail = $('plugin-agents');
   if (agents.length) {
@@ -2481,7 +2549,7 @@ function renderPlugins() {
     $('plugin-head').innerHTML = '';
     $('plugin-tabs').innerHTML = '';
     $('plugin-clear-filters').hidden = true;
-    $('plugin-toggle-all').hidden = true;
+    $('plugin-detail').hidden = true;
     $('plugin-result-title').textContent = '全部插件';
     $('plugin-result-count').textContent = '0 个插件';
     $('plugin-list').innerHTML = `<div class="empty">${emptyInner('plugins', '接入 Agent 后，即可在这里查看它的插件。')}</div>`;
@@ -2500,9 +2568,10 @@ function renderPlugins() {
   const nAll = agent.plugins.length;
   const nWithSkills = agent.plugins.filter(plugin => plugin.skill_count > 0).length;
   const nDuplicates = agent.plugins.filter(plugin => plugin.duplicate_count > 0).length;
+  if (!nDuplicates && pluginView.tab === 'duplicates') pluginView.tab = 'all';
   renderButtons($('plugin-tabs'), `<button type="button" class="seg" data-plugin-tab="all" aria-pressed="${pluginView.tab === 'all'}">全部<span class="n">${number(nAll)}</span></button>
     <button type="button" class="seg" data-plugin-tab="with-skills" aria-pressed="${pluginView.tab === 'with-skills'}">含技能<span class="n">${number(nWithSkills)}</span></button>
-    <button type="button" class="seg" data-plugin-tab="duplicates" aria-pressed="${pluginView.tab === 'duplicates'}">有重名<span class="n">${number(nDuplicates)}</span></button>`, 'data-plugin-tab');
+    ${nDuplicates ? `<button type="button" class="seg" data-plugin-tab="duplicates" aria-pressed="${pluginView.tab === 'duplicates'}">有重名<span class="n">${number(nDuplicates)}</span></button>` : ''}`, 'data-plugin-tab');
   $('plugin-search').placeholder = `搜索 ${agent.name} 的插件或技能`;
 
   swapContent($('plugin-list'), `${agent.id}|${pluginView.tab}`);
@@ -2515,58 +2584,37 @@ function renderPlugins() {
   $('plugin-result-count').textContent = `${number(entries.length)} 个插件 · ${number(shownSkills)} 个技能`;
 
   if (!agent.plugins.length) {
-    $('plugin-toggle-all').hidden = true;
+    $('plugin-detail').hidden = true;
     $('plugin-list').innerHTML = `<div class="empty">${emptyInner('plugins', `${agent.name} 暂无可查看的插件`)}</div>`;
     return;
   }
   if (!entries.length) {
-    $('plugin-toggle-all').hidden = true;
+    $('plugin-detail').hidden = true;
     $('plugin-list').innerHTML = `<div class="empty">${emptyInner(query ? 'search' : 'plugins',
       query ? '未找到匹配的插件或技能' : '当前筛选下暂无插件',
       '<button class="link-btn" type="button" data-plugin-reset="1">查看全部插件</button>')}</div>`;
     return;
   }
-  const opened = pluginView.open.get(agent.id) || new Set();
   const locked = !pluginView.data.write_allowed || !state.table?.write_allowed || writeBusy || jobsBlocked();
-  $('plugin-list').innerHTML = entries.map(({plugin, skills, autoOpen}) => {
-    const isOpen = autoOpen || opened.has(plugin.name);
-    const hasSkills = plugin.skill_count > 0;
-    return `<details class="plugin-item${hasSkills ? '' : ' is-empty'}${plugin.duplicate_count ? ' has-dup' : ''}" data-plugin="${escape(plugin.name)}"${isOpen ? ' open' : ''}>
-      <summary class="plugin-row">
-        <span class="plugin-row-main">
-          <span class="plugin-name">${escape(plugin.name)}</span>
-          ${hasSkills ? `<span class="tag tag-quiet">${number(plugin.skill_count)} 个技能</span>` : '<span class="plugin-count-muted">0 个技能</span>'}
-          ${plugin.duplicate_count ? `<span class="tag tag-warn">${number(plugin.duplicate_count)} 个与本地重名</span>` : ''}
-        </span>
-        <span class="plugin-row-end">
-          <span class="plugin-tokens">${plugin.description_tokens ? `约 ${tokenText(plugin.description_tokens)} Token` : '0 Token'}</span>
-          ${icon('chevron-down', 'plugin-chevron')}
-        </span>
-      </summary>
-      ${skills.length ? `<div class="plugin-skills">${skills.map(skill => {
-        const pending = skill.local_duplicate && !assignedAfter(skill.name, agent.id);
-        const busy = skill.local_duplicate && assignmentJobAt(skill.name, agent.id);
-        return `<div class="plugin-skill-row${pending ? ' is-pending' : ''}${busy ? ' is-job' : ''}">
-          <div class="skill-cell">
-            <div class="plugin-skill-head">
-              <strong class="plugin-skill-name">${escape(skill.name)}</strong>
-              ${skill.manual_only ? '<span class="flag">仅手动调用</span>' : ''}
-              ${skill.local_duplicate ? '<span class="tag tag-warn">与本地技能重名</span>' : ''}
-            </div>
-            <span class="plugin-skill-desc">${escape(skill.description || '暂无说明')}</span>
-            ${busy ? '<span class="row-note is-job">处理中：正在撤下本地版</span>' : pending && pluginView.data.write_allowed && state.table ? '<span class="row-note is-pending">待应用：即将撤下本地版（保留本地文件）</span>' : ''}
-          </div>
-          <div class="plugin-skill-end">
-            <span class="meta num">约 ${tokenText(skill.description_tokens)} Token</span>
-            ${skill.local_duplicate ? `<button class="btn btn-small" type="button" data-plugin-remove="${escape(skill.name)}"
-              ${locked || pending || busy ? 'disabled' : ''}>${busy ? '处理中' : pending && pluginView.data.write_allowed && state.table ? '待应用' : '撤下本地版'}</button>` : ''}
-          </div>
-        </div>`;
-      }).join('')}</div>` : '<p class="plugin-empty muted">这个插件暂无可查看的技能。</p>'}
-    </details>`;
-  }).join('');
-  syncPluginToggleAll();
-  if (focusedSummary) $('plugin-list').querySelector(`[data-plugin="${CSS.escape(focusedSummary)}"] > summary`)?.focus();
+  const groups = pluginGroups(entries);
+  // 上次看的还在名单里就接着看，否则看排在最前的；有重名时先看有重名的。
+  const ordered = groups.flatMap(([, items]) => items);
+  const picked = ordered.find(entry => entry.plugin.name === pluginView.picked.get(agent.id))
+    || ordered.find(entry => entry.plugin.duplicate_count) || ordered[0];
+  $('plugin-list').innerHTML = groups.map(([name, items]) => `<h4 class="plugin-group">${name}<span>${number(items.length)}</span></h4>
+    ${items.map(entry => pluginItemHtml(entry, picked.plugin)).join('')}`).join('');
+  const detail = $('plugin-detail');
+  detail.hidden = false;
+  detail.innerHTML = pluginDetailHtml(picked, agent, agents, locked);
+  const shown = `${agent.id}|${picked.plugin.name}`;
+  if (pluginView.shown !== shown) detail.scrollTop = 0;
+  pluginView.shown = shown;
+  fitPluginSkills();
+  if (focused) {
+    const [key, value] = focused;
+    const again = [...document.querySelectorAll('.plugin-split button')].find(button => button.dataset[key] === value);
+    again?.focus({preventScroll: true});
+  }
 }
 
 async function refreshPlugins() {
@@ -2584,7 +2632,7 @@ async function refreshPlugins() {
     $('plugin-agents').replaceChildren();
     $('plugin-head').replaceChildren();
     $('plugin-tabs').replaceChildren();
-    $('plugin-toggle-all').hidden = true;
+    $('plugin-detail').hidden = true;
     $('plugin-clear-filters').hidden = true;
     $('plugin-list').innerHTML = '<div class="empty">没能读取插件。</div>';
     toast({error_id: error.error_id, text: error.message, tone: 'error'});
@@ -2614,30 +2662,7 @@ $('plugin-clear-filters').addEventListener('click', () => {
   $('plugin-search').focus({preventScroll: true});
 });
 
-$('plugin-toggle-all').addEventListener('click', event => {
-  if (!pluginView.agent) return;
-  const openAll = event.currentTarget.dataset.pluginToggleAll !== 'close';
-  if (!pluginView.open.has(pluginView.agent)) pluginView.open.set(pluginView.agent, new Set());
-  const opened = pluginView.open.get(pluginView.agent);
-  for (const card of $('plugin-list').querySelectorAll('details.plugin-item')) {
-    card.open = openAll;
-    if (openAll) opened.add(card.dataset.plugin);
-    else opened.delete(card.dataset.plugin);
-  }
-  syncPluginToggleAll();
-});
-
 $('plugin-refresh').addEventListener('click', event => withBusy(event.currentTarget, '', () => refreshPlugins()));
-
-$('plugin-list').addEventListener('toggle', event => {
-  const card = event.target.closest('[data-plugin]');
-  if (!card?.isConnected || !pluginView.agent) return;
-  if (!pluginView.open.has(pluginView.agent)) pluginView.open.set(pluginView.agent, new Set());
-  const opened = pluginView.open.get(pluginView.agent);
-  if (card.open) opened.add(card.dataset.plugin);
-  else opened.delete(card.dataset.plugin);
-  syncPluginToggleAll();
-}, true);
 
 $('plugin-list').addEventListener('click', event => {
   if (event.target.closest('[data-plugin-reset]')) {
@@ -2645,6 +2670,37 @@ $('plugin-list').addEventListener('click', event => {
     $('plugin-search').value = '';
     renderPlugins();
     $('plugin-search').focus({preventScroll: true});
+    return;
+  }
+  const item = event.target.closest('[data-plugin]');
+  if (!item) return;
+  pluginView.picked.set(pluginView.agent, item.dataset.plugin);
+  renderPlugins();
+  // 窄窗口里详情排在名单下面，点了就带过去。
+  if ($('plugin-detail').offsetTop > $('plugin-list').offsetTop + 40) $('plugin-detail').scrollIntoView({behavior: prefersReducedMotion() ? 'auto' : 'smooth', block: 'start'});
+});
+
+$('plugin-detail').addEventListener('click', event => {
+  const jump = event.target.closest('[data-plugin-jump]');
+  if (jump) {
+    const name = pluginView.shown.slice(pluginView.agent.length + 1);
+    pluginView.agent = jump.dataset.pluginJump;
+    pluginView.picked.set(pluginView.agent, name);
+    pluginView.tab = 'all';
+    $('plugin-search').value = '';
+    renderPlugins();
+    const item = $('plugin-list').querySelector('[aria-current="true"]');
+    item?.focus({preventScroll: true});
+    item?.scrollIntoView({block: 'nearest'});
+    return;
+  }
+  const more = event.target.closest('[data-plugin-skill]');
+  if (more) {
+    const key = more.dataset.pluginSkill;
+    if (!pluginView.openSkills.delete(key)) pluginView.openSkills.add(key);
+    const open = pluginView.openSkills.has(key);
+    more.setAttribute('aria-expanded', open);
+    more.textContent = open ? '收起' : '看全文';
     return;
   }
   const button = event.target.closest('[data-plugin-remove]');
@@ -8188,6 +8244,7 @@ function setStoreView(view, {sort = '', group = '', clearSearch = true, scrollTo
     loadStoreHealth();
   }
   renderTeam();
+  if (scrollTop) $('team-tabpanel')?.scrollTo?.(0, 0);
   if (scrollTop && window.scrollY > 96) {
     window.scrollTo({top: 0, behavior: prefersReducedMotion() ? 'auto' : 'smooth'});
   }
@@ -8223,6 +8280,7 @@ $('store-views').addEventListener('keydown', event => {
     : (current + (event.key === 'ArrowDown' || event.key === 'ArrowRight' ? 1 : -1) + tabs.length) % tabs.length;
   const next = tabs[nextIndex];
   setStoreView(next.dataset.storeView, {group: '', expandGithub: false});
+  $('team-tabpanel')?.scrollTo?.(0, 0);
   next.focus({preventScroll: true});
   next.scrollIntoView({block: 'nearest', inline: 'nearest'});
 });
@@ -13616,7 +13674,7 @@ function renderCleanupFilters(skills) {
     const total = skills.length;
     const signature = `${total}|${entries.map(([value, count]) => `${value}:${count}:${cleanupOptionLabel(key, value)}`).join('|')}`;
     if (select.dataset.signature !== signature) {
-      select.innerHTML = `<option value="">全部（${total}）</option>` + entries.map(([value, count]) =>
+      select.innerHTML = `<option value="">全部</option>` + entries.map(([value, count]) =>
         `<option value="${escape(value)}">${escape(cleanupOptionLabel(key, value))}（${count}）</option>`).join('');
       select.dataset.signature = signature;
     }
@@ -13707,7 +13765,7 @@ function renderCleanup() {
   renderCleanupTabs((state.table?.skills || []).filter(skill => !skill.read_only));
   renderCleanupFilters(cleanupTabSkills());
   const rows = cleanupVisibleRows();
-  $('cleanup-result-count').textContent = state.table ? `${rows.length} 个技能` : '';
+  $('cleanup-result-count').textContent = state.table && (cleanupFiltersActive() || $('cleanup-search').value.trim()) ? `找到 ${rows.length} 个` : '';
   const on = state.cleanupTab === 'on';
   $('cleanup-token-head').setAttribute('aria-sort', on ? 'descending' : 'none');
   $('cleanup-token-head').title = on ? '按 Token 占用从高到低排列' : '未启用栏按撤下时间从新到旧排列';
