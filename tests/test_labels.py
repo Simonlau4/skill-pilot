@@ -479,6 +479,22 @@ class LabelsTests(unittest.TestCase):
         self.ai.replies = ['{"skills": {}}']
         self.assertEqual(self.run_labels()['error'], labels.PARSE_ERROR)
 
+    def test_plain_local_service_is_reached_directly_even_with_a_proxy(self):
+        # 系统配了 HTTP 代理、又没把本机地址排除时，明文密钥不能先交给代理。
+        self.configure()
+        proxy = FakeAI()
+        threading.Thread(target=proxy.serve_forever, daemon=True).start()
+        self.addCleanup(proxy.server_close)
+        self.addCleanup(proxy.shutdown)
+        address = f'http://127.0.0.1:{proxy.server_port}'
+        self.ai.replies = ['{"ok": true}']
+        with patch('urllib.request.getproxies', return_value={'http': address}), \
+                patch('urllib.request.proxy_bypass', return_value=False):
+            result = labels.test(self.home)
+        self.assertEqual(proxy.calls, [])
+        self.assertEqual(len(self.ai.calls), 1)
+        self.assertTrue(result['ok'], result)
+
     def test_fake_home_skips_settings_even_through_link_dependencies(self):
         self.configure()
         spec = importlib.util.spec_from_file_location('fake_home', Path(__file__).resolve().parents[1] / 'scripts/make-fake-home.py')

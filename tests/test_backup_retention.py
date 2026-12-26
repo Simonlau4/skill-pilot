@@ -342,6 +342,10 @@ projects.resolve_copy(
                         home, '中断测试项目', '.agents/skills/grilling', review['revision'], stage
                     )
                     self.assertEqual(proc.returncode, 99, proc.stderr)
+                    # 旧版不认识「进行中」，只认保留标记；没做完就退回旧版，也不能把这份备份清掉。
+                    pending = [m for m in (json.loads(p.read_text()) for p in (home / '.skill-pilot/backups').glob('*/manifest.json'))
+                               if m.get('in_progress')]
+                    self.assertEqual([m.get('preserve') for m in pending], [True])
 
                     # 中断后做一次无关技能分配，不能清掉唯一原件，并先对账恢复原件
                     unrelated = fixture.assign('other', 'claude', True)
@@ -371,6 +375,83 @@ projects.resolve_copy(
                     self.assertEqual(store.physical_state(entry), original_state)
                     self.assertIn('claude', operations.load(home)[1]['skills']['other']['assigned_agents'])
                     self.assertTrue(unrelated['id'])
+                    finished = json.loads((home / '.skill-pilot/backups' / unrelated['backup_id'] / 'manifest.json').read_text())
+                    self.assertFalse({'in_progress', 'preserve'} & set(finished))
+
+    def _run_cross_disk_child(self, home, project, body, stop=0):
+        """假装项目和备份在两块盘上跑 body；做完第 stop 个改名或删除就强退，0 表示不强退。"""
+        script = f"""
+import errno, os
+from pathlib import Path
+from skill_pilot import operations, projects
+home, project, stop, seen = Path({str(home)!r}), Path({str(project)!r}), {stop}, 0
+rename, unlink = Path.rename, projects._unlink
+def step():
+    global seen
+    seen += 1
+    if seen == stop:
+        os._exit(99)
+def cross_disk(source, destination):
+    source, destination = Path(source), Path(destination)
+    if (source.is_relative_to(project) and 'project_copies' in destination.parts or
+            destination.is_relative_to(project) and 'project_copies' in source.parts):
+        raise OSError(errno.EXDEV, 'cross-disk')
+    result = rename(source, destination)
+    step()
+    return result
+def counted_unlink(path):
+    unlink(path)
+    step()
+Path.rename, projects._unlink = cross_disk, counted_unlink
+{body}
+"""
+        env = {**os.environ, 'HOME': str(home), 'SKILL_PILOT_HOME': str(home), 'SKILL_PILOT_READ_ONLY': '0',
+               'PYTHONDONTWRITEBYTECODE': '1'}
+        return subprocess.run([sys.executable, '-c', script], cwd=store.PROJECT, env=env,
+                              capture_output=True, text=True, timeout=20)
+
+    def test_cross_disk_copy_survives_a_forced_quit_at_every_step(self):
+        # 跨盘要先复制再删。放进备份、或从备份放回时断在任何一步，重开后原件都要完整地回到项目里。
+        recover = 'operations.reconcile_interrupted(home)'
+        for interrupted in ('放进备份', '从备份放回'):
+            for stop in range(1, 40):
+                with self.subTest(interrupted=interrupted, stop=stop):
+                    fixture = test_operations.OperationsTests()
+                    fixture.setUp()
+                    self.addCleanup(fixture.doCleanups)
+                    home = fixture.home
+                    with patch.dict(os.environ, {'HOME': str(home), 'SKILL_PILOT_HOME': str(home), 'SKILL_PILOT_READ_ONLY': '0'}):
+                        project = home / '跨盘 项目'
+                        project.mkdir()
+                        projects.manage('add', home, path=str(project), name='跨盘项目', confirmed=True)
+                        entry = project / '.agents/skills/grilling'
+                        entry.mkdir(parents=True)
+                        (entry / 'SKILL.md').write_text('---\nname: grilling\ndescription: 示例\n---\n唯一原件\n', encoding='utf-8')
+                        (entry / 'note.txt').write_text('不可丢失\n', encoding='utf-8')
+                        original = store.physical_state(entry)
+                        review = projects.resolve_copy(home, '跨盘项目', '.agents/skills/grilling', choice='store')
+                        apply = (f"projects.resolve_copy(home, '跨盘项目', '.agents/skills/grilling', choice='store', "
+                                 f"confirmed=True, expected={review['revision']!r})")
+                        if interrupted == '放进备份':
+                            first = self._run_cross_disk_child(home, project, apply, stop)
+                        else:
+                            quit_before_link = 'projects._change_link = lambda *a, **kw: os._exit(98)\n' + apply
+                            self.assertEqual(self._run_cross_disk_child(home, project, quit_before_link).returncode, 98)
+                            self.assertFalse(entry.exists())
+                            first = self._run_cross_disk_child(home, project, recover, stop)
+                        if first.returncode == 0:
+                            break
+                        self.assertEqual(first.returncode, 99, first.stderr)
+                        again = self._run_cross_disk_child(home, project, recover)
+                        self.assertEqual(again.returncode, 0, again.stderr)
+                        self.assertTrue(entry.is_dir() and not entry.is_symlink())
+                        self.assertEqual(store.physical_state(entry), original)
+                        if stop == 1:  # 新的一份刚放好、旧的还没挪走：两边一样，多出来的那份要收掉
+                            kept = [f for f in (home / '.skill-pilot/backups').glob('*/project_copies/**/*') if f.is_file()]
+                            self.assertEqual(kept, [])
+            else:
+                self.fail('没有跑到正常结束的那一次')
+            self.assertGreaterEqual(stop, 4)  # 两次改名加两份文件的删除，每一步都断过
 
     def test_blocked_interrupted_recovery_and_unknown_operation_backup_never_pruned(self):
         with patch.dict(os.environ, {'HOME': str(self.home), 'SKILL_PILOT_HOME': str(self.home), 'SKILL_PILOT_READ_ONLY': '0'}):
