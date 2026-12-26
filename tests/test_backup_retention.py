@@ -424,6 +424,254 @@ projects.resolve_copy(
             self.assertEqual(store.physical_state(saved_copies[0]), original_state)
             self.assertEqual((saved_copies[0] / 'extra.bin').read_bytes(), b'\x00\x01\x02unique-original')
 
+    def test_interrupted_project_copy_recovery_preserves_later_manual_edits_and_backup(self):
+        for stage in ('before_move', 'before_link', 'before_log'):
+            with self.subTest(stage=stage):
+                fixture = test_operations.OperationsTests()
+                fixture.setUp()
+                self.addCleanup(fixture.doCleanups)
+                home = fixture.home
+                with patch.dict(os.environ, {'HOME': str(home), 'SKILL_PILOT_HOME': str(home), 'SKILL_PILOT_READ_ONLY': '0'}):
+                    temporary = Path(tempfile.gettempdir()).resolve()
+                    self.assertTrue(home.is_relative_to(temporary) and home != temporary)
+                    self.assertEqual(Path(os.environ['HOME']).resolve(), home)
+                    self.assertEqual(store.target_home(), home)
+
+                    project_a = home / f'项目 甲-{stage}'
+                    project_a.mkdir()
+                    project_a_row = projects.manage('add', home, path=str(project_a), name='项目甲', confirmed=True)['project']
+
+                    project_b = home / f'项目 乙-{stage}'
+                    project_b.mkdir()
+                    project_b_row = projects.manage('add', home, path=str(project_b), name='项目乙', confirmed=True)['project']
+                    operations.apply_assign(
+                        [{'skill': 'grill-me', 'project': project_b_row['id'], 'enabled': True}],
+                        confirmed=True,
+                        home=home,
+                    )
+
+                    entry = project_a / '.agents/skills/grilling'
+                    entry.mkdir(parents=True)
+                    skill_text = f'---\nname: grilling\ndescription: 示例技能\n---\n项目唯一原件-{stage}\n'
+                    (entry / 'SKILL.md').write_text(skill_text, encoding='utf-8')
+                    script_file = entry / 'tool.sh'
+                    script_file.write_text('#!/bin/sh\necho keep\n', encoding='utf-8')
+                    note_file = entry / 'note.txt'
+                    note_file.write_text('不可丢失原件\n', encoding='utf-8')
+                    if os.name != 'nt':
+                        script_file.chmod(0o755)
+                        note_file.chmod(0o600)
+                    original_state = store.physical_state(entry)
+
+                    before_backups = {p.name for p in (home / '.skill-pilot/backups').iterdir()}
+                    review = projects.resolve_copy(home, '项目甲', '.agents/skills/grilling', choice='store')
+                    proc = self._run_interrupted_copy_child(
+                        home, '项目甲', '.agents/skills/grilling', review['revision'], stage
+                    )
+                    self.assertEqual(proc.returncode, 99, proc.stderr)
+                    created_backups = {p.name for p in (home / '.skill-pilot/backups').iterdir()} - before_backups
+                    self.assertEqual(len(created_backups), 1)
+                    interrupted_id = next(iter(created_backups))
+                    interrupted_dir = home / '.skill-pilot/backups' / interrupted_id
+
+                    # 中断之后、下次写入之前，人手改动 5 类内容
+                    other_store = home / '.skill-pilot/store/other'
+                    other_note = other_store / '我的笔记.md'
+                    other_note.write_text('中断后手写的笔记\n', encoding='utf-8')
+                    other_doc = other_store / 'SKILL.md'
+                    other_doc.write_text(other_doc.read_text(encoding='utf-8') + '\n中断后手改别的技能正文\n', encoding='utf-8')
+
+                    same_store = home / '.skill-pilot/store/grilling'
+                    same_doc = same_store / 'SKILL.md'
+                    same_doc.write_text(same_doc.read_text(encoding='utf-8') + '\n中断后手改同技能正文\n', encoding='utf-8')
+                    same_note = same_store / '同技能手写.md'
+                    same_note.write_text('同技能新增手写笔记\n', encoding='utf-8')
+
+                    agent_added = home / '.claude/skills/自己放的'
+                    agent_added.mkdir(parents=True, exist_ok=True)
+                    (agent_added / 'SKILL.md').write_text('---\nname: mine\ndescription: 自己放的技能\n---\n手动放进目录\n', encoding='utf-8')
+
+                    config_path = home / '.codex/config.toml'
+                    config_bytes = config_path.read_bytes() + b'\n# manual edit after crash\n'
+                    config_path.write_bytes(config_bytes)
+
+                    project_b_note = project_b / '新增说明.txt'
+                    project_b_note.write_text('另一个项目里手写的文件\n', encoding='utf-8')
+                    project_b_copy = project_b / '.agents/skills/other'
+                    project_b_copy.mkdir(parents=True)
+                    (project_b_copy / 'SKILL.md').write_text('---\nname: other\ndescription: 乙项目独立副本\n---\n乙项目内容\n', encoding='utf-8')
+
+                    other_store_state = store.physical_state(other_store)
+                    same_store_state = store.physical_state(same_store)
+                    agent_added_state = store.physical_state(agent_added)
+                    project_b_state = store.physical_state(project_b)
+
+                    # 只点预览、不确认时，不得修改磁盘上的任何文件，也不得触发恢复
+                    before_preview_a = store.physical_state(project_a)
+                    before_preview_projects = store.physical_state(home / projects.FILE)
+                    before_preview_backup = store.physical_state(interrupted_dir)
+                    projects.resolve_copy(home, '项目乙', '.agents/skills/other', choice='store', confirmed=False)
+                    projects.resolve_copy(home, '项目乙', '.agents/skills/other', choice='keep')
+                    self.assertEqual(store.physical_state(project_a), before_preview_a)
+                    self.assertEqual(store.physical_state(home / projects.FILE), before_preview_projects)
+                    self.assertEqual(store.physical_state(interrupted_dir), before_preview_backup)
+                    self.assertTrue(json.loads((interrupted_dir / 'manifest.json').read_text())['in_progress'])
+
+                    # 连续执行 12 次无关操作：只把那次挪走的项目原件放回，所有人手改动和中断备份均须保留
+                    for step in range(12):
+                        fixture.assign('other', 'antigravity', step % 2 == 0)
+
+                    self.assertFalse(entry.is_symlink())
+                    self.assertTrue(entry.is_dir())
+                    self.assertEqual(store.physical_state(entry), original_state)
+                    self.assertFalse((project_a / '.claude/skills/grilling').exists())
+
+                    self.assertEqual(store.physical_state(other_store), other_store_state)
+                    self.assertEqual(store.physical_state(same_store), same_store_state)
+                    self.assertEqual(store.physical_state(agent_added), agent_added_state)
+                    self.assertEqual(config_path.read_bytes(), config_bytes)
+                    self.assertEqual(store.physical_state(project_b), project_b_state)
+                    self.assertTrue((project_b / '.agents/skills/grill-me').is_symlink())
+
+                    rows_by_id = {row['id']: row for row in projects.load(home)}
+                    self.assertNotIn('grilling', rows_by_id[project_a_row['id']]['assigned_skills'])
+                    self.assertNotIn('grilling', rows_by_id[project_a_row['id']]['entries'])
+                    self.assertIn('grill-me', rows_by_id[project_b_row['id']]['assigned_skills'])
+
+                    self.assertTrue(interrupted_dir.is_dir())
+                    manifest = json.loads((interrupted_dir / 'manifest.json').read_text())
+                    self.assertTrue(manifest.get('preserve'))
+                    self.assertFalse(manifest.get('in_progress'))
+
+    def test_interrupted_assign_and_update_do_not_rollback_and_preserve_backup(self):
+        for kind in ('assign', 'update_local'):
+            with self.subTest(kind=kind):
+                fixture = test_operations.OperationsTests()
+                fixture.setUp()
+                self.addCleanup(fixture.doCleanups)
+                home = fixture.home
+                with patch.dict(os.environ, {'HOME': str(home), 'SKILL_PILOT_HOME': str(home), 'SKILL_PILOT_READ_ONLY': '0'}):
+                    temporary = Path(tempfile.gettempdir()).resolve()
+                    self.assertTrue(home.is_relative_to(temporary) and home != temporary)
+                    self.assertEqual(Path(os.environ['HOME']).resolve(), home)
+                    self.assertEqual(store.target_home(), home)
+
+                    if kind == 'update_local':
+                        reg_path = home / '.skill-pilot/registry.json'
+                        reg = json.loads(reg_path.read_text(encoding='utf-8'))
+                        reg['skills']['grilling']['source'] = {'source': '自制'}
+                        reg_path.write_text(json.dumps(reg, ensure_ascii=False), encoding='utf-8')
+                        incoming = home / 'incoming-update/grilling'
+                        incoming.mkdir(parents=True)
+                        (incoming / 'SKILL.md').write_text('---\nname: grilling\ndescription: 示例技能\n---\n本地更新版正文\n', encoding='utf-8')
+                        action_code = f"operations.update_local('grilling', Path({str(incoming)!r}), home=Path({str(home)!r}), confirmed=True)"
+                    else:
+                        action_code = f"operations.apply_assign([{{'skill': 'grilling', 'agent': 'claude', 'enabled': True}}], home=Path({str(home)!r}))"
+
+                    before_backups = {p.name for p in (home / '.skill-pilot/backups').iterdir()}
+                    script = f"""
+import os
+from pathlib import Path
+from skill_pilot import operations
+
+orig = operations.write_json
+def hook(path, value, checked):
+    if Path(path).parent.name == 'logs':
+        os._exit(99)
+    return orig(path, value, checked)
+operations.write_json = hook
+{action_code}
+"""
+                    proc = subprocess.run(
+                        [sys.executable, '-c', script],
+                        cwd=store.PROJECT,
+                        env={
+                            **os.environ,
+                            'HOME': str(home),
+                            'SKILL_PILOT_HOME': str(home),
+                            'SKILL_PILOT_READ_ONLY': '0',
+                            'PYTHONDONTWRITEBYTECODE': '1',
+                        },
+                        capture_output=True,
+                        text=True,
+                        timeout=20,
+                    )
+                    self.assertEqual(proc.returncode, 99, proc.stderr)
+                    created_backups = {p.name for p in (home / '.skill-pilot/backups').iterdir()} - before_backups
+                    self.assertEqual(len(created_backups), 1)
+                    interrupted_dir = home / '.skill-pilot/backups' / next(iter(created_backups))
+
+                    # 中断后手改技能库、Agent 目录和配置文件
+                    other_note = home / '.skill-pilot/store/other/我的笔记.md'
+                    other_note.write_text('普通操作中断后手写\n', encoding='utf-8')
+                    same_note = home / '.skill-pilot/store/grilling/手写补充.md'
+                    same_note.write_text('同技能手写补充\n', encoding='utf-8')
+                    agent_added = home / '.claude/skills/自己放的'
+                    agent_added.mkdir(parents=True, exist_ok=True)
+                    (agent_added / 'SKILL.md').write_text('---\nname: mine\ndescription: 自己放的\n---\n', encoding='utf-8')
+                    config_path = home / '.codex/config.toml'
+                    config_bytes = config_path.read_bytes() + b'\n# keep after interrupted op\n'
+                    config_path.write_bytes(config_bytes)
+
+                    grilling_state_after_crash = store.physical_state(home / '.skill-pilot/store/grilling')
+
+                    for step in range(12):
+                        fixture.assign('other', 'antigravity', step % 2 == 0)
+
+                    # 普通操作中断后不自动回退、不冲掉手改内容、中断备份永久保留
+                    self.assertEqual(store.physical_state(home / '.skill-pilot/store/grilling'), grilling_state_after_crash)
+                    if kind == 'assign':
+                        self.assertTrue((home / '.claude/skills/grilling').is_symlink())
+                    else:
+                        self.assertIn('本地更新版正文', (home / '.skill-pilot/store/grilling/SKILL.md').read_text(encoding='utf-8'))
+                    self.assertEqual(other_note.read_text(encoding='utf-8'), '普通操作中断后手写\n')
+                    self.assertEqual(same_note.read_text(encoding='utf-8'), '同技能手写补充\n')
+                    self.assertTrue((agent_added / 'SKILL.md').is_file())
+                    self.assertEqual(config_path.read_bytes(), config_bytes)
+                    self.assertTrue(interrupted_dir.is_dir())
+                    manifest = json.loads((interrupted_dir / 'manifest.json').read_text())
+                    self.assertTrue(manifest.get('preserve'))
+                    self.assertFalse(manifest.get('in_progress'))
+
+    def test_ambiguous_interrupted_project_change_is_untouched_and_preserved(self):
+        with patch.dict(os.environ, {'HOME': str(self.home), 'SKILL_PILOT_HOME': str(self.home), 'SKILL_PILOT_READ_ONLY': '0'}):
+            temporary = Path(tempfile.gettempdir()).resolve()
+            self.assertTrue(self.home.is_relative_to(temporary) and self.home != temporary)
+            self.assertEqual(Path(os.environ['HOME']).resolve(), self.home)
+            self.assertEqual(store.target_home(), self.home)
+
+            project = self.home / '项目 歧义恢复'
+            project.mkdir()
+            project_row = projects.manage('add', self.home, path=str(project), name='歧义项目', confirmed=True)['project']
+            entry = project / '.agents/skills/grilling'
+            entry.mkdir(parents=True)
+            (entry / 'SKILL.md').write_text('---\nname: grilling\ndescription: 示例技能\n---\n原件不可丢\n', encoding='utf-8')
+            original_state = store.physical_state(entry)
+
+            before_backups = {p.name for p in self.root.iterdir()}
+            review = projects.resolve_copy(self.home, '歧义项目', '.agents/skills/grilling', choice='store')
+            proc = self._run_interrupted_copy_child(
+                self.home, '歧义项目', '.agents/skills/grilling', review['revision'], 'before_log'
+            )
+            self.assertEqual(proc.returncode, 99, proc.stderr)
+            interrupted_dir = self.root / next(iter({p.name for p in self.root.iterdir()} - before_backups))
+
+            # 中断后用户把项目入口软链替换成了自己的真实文件夹（分不清是谁改的，不能覆盖）
+            entry.unlink()
+            entry.mkdir()
+            (entry / 'SKILL.md').write_text('---\nname: grilling\ndescription: 示例技能\n---\n用户自己新建的版本\n', encoding='utf-8')
+            user_state = store.physical_state(entry)
+
+            for _ in range(12):
+                self.change()
+
+            self.assertEqual(store.physical_state(entry), user_state)
+            self.assertTrue(interrupted_dir.is_dir())
+            manifest = json.loads((interrupted_dir / 'manifest.json').read_text())
+            self.assertTrue(manifest.get('preserve'))
+            saved_copy = interrupted_dir / 'project_copies' / project_row['id'] / '.agents/skills/grilling'
+            self.assertEqual(store.physical_state(saved_copy), original_state)
+
 
 class UpdateBatchRetentionTests(unittest.TestCase):
     def test_twelve_updates_stay_together_and_undo_exactly(self):
