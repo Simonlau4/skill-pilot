@@ -1,14 +1,16 @@
 """Backup lifetime and exact undo, using synthetic homes with spaces."""
 import json
 import os
+from pathlib import Path
 import shutil
 import subprocess
 import sys
 import tarfile
+import tempfile
 import unittest
 from unittest.mock import patch
 
-from skill_pilot import operations, store
+from skill_pilot import operations, projects, store
 from tests import test_operations, test_update_batch
 
 
@@ -253,6 +255,168 @@ class BackupRetentionTests(unittest.TestCase):
         self.assertNotEqual(denied.returncode, 0)
         self.assertIn('只读', denied.stderr + denied.stdout)
         self.assertEqual(store.physical_state(self.home), before)
+
+    def _run_interrupted_copy_child(self, home, project_name, entry_rel, revision, stage):
+        script = f"""
+import os
+from pathlib import Path
+from skill_pilot import operations, projects
+
+stage = {stage!r}
+if stage == 'before_move':
+    projects._transfer_copy = lambda *a, **kw: os._exit(99)
+elif stage == 'before_link':
+    projects._change_link = lambda *a, **kw: os._exit(99)
+elif stage == 'before_log':
+    orig = operations.write_json
+    def hook(path, value, checked):
+        if Path(path).parent.name == 'logs':
+            os._exit(99)
+        return orig(path, value, checked)
+    operations.write_json = hook
+
+projects.resolve_copy(
+    Path({str(home)!r}),
+    {project_name!r},
+    {entry_rel!r},
+    choice='store',
+    confirmed=True,
+    expected={revision!r},
+)
+"""
+        env = {
+            **os.environ,
+            'HOME': str(home),
+            'SKILL_PILOT_HOME': str(home),
+            'SKILL_PILOT_READ_ONLY': '0',
+            'PYTHONDONTWRITEBYTECODE': '1',
+        }
+        return subprocess.run(
+            [sys.executable, '-c', script],
+            cwd=store.PROJECT,
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=20,
+        )
+
+    def test_interrupted_project_copy_recovers_original_and_retries_cleanly(self):
+        for stage in ('before_move', 'before_link', 'before_log'):
+            with self.subTest(stage=stage):
+                fixture = test_operations.OperationsTests()
+                fixture.setUp()
+                self.addCleanup(fixture.doCleanups)
+                home = fixture.home
+                with patch.dict(os.environ, {'HOME': str(home), 'SKILL_PILOT_HOME': str(home), 'SKILL_PILOT_READ_ONLY': '0'}):
+                    temporary = Path(tempfile.gettempdir()).resolve()
+                    self.assertTrue(home.is_relative_to(temporary) and home != temporary)
+                    self.assertEqual(Path(os.environ['HOME']).resolve(), home)
+                    self.assertEqual(store.target_home(), home)
+
+                    project = home / f'项目 中断-{stage}'
+                    project.mkdir()
+                    projects.manage('add', home, path=str(project), name='中断测试项目', confirmed=True)
+                    entry = project / '.agents/skills/grilling'
+                    entry.mkdir(parents=True)
+                    skill_text = f'---\nname: grilling\ndescription: 示例技能\n---\n项目唯一原件-{stage}\n'
+                    (entry / 'SKILL.md').write_text(skill_text, encoding='utf-8')
+                    script_file = entry / 'tool.sh'
+                    script_file.write_text('#!/bin/sh\necho keep\n', encoding='utf-8')
+                    if os.name != 'nt':
+                        script_file.chmod(0o755)
+                    note_file = entry / 'note.txt'
+                    note_file.write_text('不可丢失原件\n', encoding='utf-8')
+                    if os.name != 'nt':
+                        note_file.chmod(0o600)
+                    original_state = store.physical_state(entry)
+
+                    review = projects.resolve_copy(home, '中断测试项目', '.agents/skills/grilling', choice='store')
+                    self.assertEqual(review['state'], 'different')
+                    proc = self._run_interrupted_copy_child(
+                        home, '中断测试项目', '.agents/skills/grilling', review['revision'], stage
+                    )
+                    self.assertEqual(proc.returncode, 99, proc.stderr)
+
+                    # 中断后做一次无关技能分配，不能清掉唯一原件，并先对账恢复原件
+                    unrelated = fixture.assign('other', 'claude', True)
+                    self.assertIn('claude', operations.load(home)[1]['skills']['other']['assigned_agents'])
+                    self.assertFalse(entry.is_symlink())
+                    self.assertTrue(entry.is_dir())
+                    self.assertEqual(store.physical_state(entry), original_state)
+                    self.assertEqual((entry / 'SKILL.md').read_text(encoding='utf-8'), skill_text)
+                    self.assertEqual((entry / 'note.txt').read_text(encoding='utf-8'), '不可丢失原件\n')
+                    self.assertFalse((project / '.claude/skills/grilling').exists())
+
+                    # 重试切换为库版本不会重复移动，且撤销仍能逐字节找回原件
+                    retry_review = projects.resolve_copy(home, '中断测试项目', '.agents/skills/grilling', choice='store')
+                    self.assertEqual(retry_review['state'], 'different')
+                    applied = projects.resolve_copy(
+                        home, '中断测试项目', '.agents/skills/grilling',
+                        choice='store', confirmed=True, expected=retry_review['revision'],
+                    )
+                    self.assertTrue(entry.is_symlink())
+                    copy_holders = [
+                        p for p in (home / '.skill-pilot/backups').glob('*/project_copies')
+                        if any(f.is_file() for f in p.rglob('*'))
+                    ]
+                    self.assertEqual(len(copy_holders), 1)
+                    operations.undo(applied['id'], home=home)
+                    self.assertFalse(entry.is_symlink())
+                    self.assertEqual(store.physical_state(entry), original_state)
+                    self.assertIn('claude', operations.load(home)[1]['skills']['other']['assigned_agents'])
+                    self.assertTrue(unrelated['id'])
+
+    def test_blocked_interrupted_recovery_and_unknown_operation_backup_never_pruned(self):
+        with patch.dict(os.environ, {'HOME': str(self.home), 'SKILL_PILOT_HOME': str(self.home), 'SKILL_PILOT_READ_ONLY': '0'}):
+            temporary = Path(tempfile.gettempdir()).resolve()
+            self.assertTrue(self.home.is_relative_to(temporary) and self.home != temporary)
+            self.assertEqual(Path(os.environ['HOME']).resolve(), self.home)
+            self.assertEqual(store.target_home(), self.home)
+
+            project = self.home / '项目 阻断恢复'
+            project.mkdir()
+            projects.manage('add', self.home, path=str(project), name='阻断恢复项目', confirmed=True)
+            entry = project / '.agents/skills/grilling'
+            entry.mkdir(parents=True)
+            (entry / 'SKILL.md').write_text('---\nname: grilling\ndescription: 示例技能\n---\n阻断恢复唯一原件\n', encoding='utf-8')
+            (entry / 'extra.bin').write_bytes(b'\x00\x01\x02unique-original')
+            original_state = store.physical_state(entry)
+
+            review = projects.resolve_copy(self.home, '阻断恢复项目', '.agents/skills/grilling', choice='store')
+            proc = self._run_interrupted_copy_child(
+                self.home, '阻断恢复项目', '.agents/skills/grilling', review['revision'], 'before_link'
+            )
+            self.assertEqual(proc.returncode, 99, proc.stderr)
+            self.assertFalse(entry.exists())
+
+            # 原位置出现冲突文件，使自动回滚无法覆盖回原位
+            entry.mkdir(parents=True)
+            (entry / 'SKILL.md').write_text('---\nname: grilling\ndescription: 示例技能\n---\n新放进去的冲突文件\n', encoding='utf-8')
+            blocking_state = store.physical_state(entry)
+
+            # 另造一个无日志的现代未知事务目录，同样不得被清理
+            unknown = self.root / '20260101T000000000099'
+            unknown.mkdir()
+            (unknown / 'manifest.json').write_text(json.dumps({
+                'backup_id': unknown.name,
+                'kind': 'operation',
+                'home': str(self.home),
+                'paths': ['.skill-pilot/logs'],
+                'existing': [],
+            }), encoding='utf-8')
+            with tarfile.open(unknown / 'files.tar', 'w'):
+                pass
+
+            # 连续执行 12 次无关操作触发清理，原件备份与未知事务必须原样留存
+            for _ in range(12):
+                self.change()
+
+            self.assertEqual(store.physical_state(entry), blocking_state)
+            self.assertTrue(unknown.is_dir())
+            saved_copies = list(self.root.glob('*/project_copies/*/.agents/skills/grilling'))
+            self.assertEqual(len(saved_copies), 1)
+            self.assertEqual(store.physical_state(saved_copies[0]), original_state)
+            self.assertEqual((saved_copies[0] / 'extra.bin').read_bytes(), b'\x00\x01\x02unique-original')
 
 
 class UpdateBatchRetentionTests(unittest.TestCase):
