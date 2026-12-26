@@ -2915,6 +2915,10 @@ class Handler(BaseHTTPRequestHandler):
                 if confirmed and not preview_allowed(self.server.home):
                     self.reply(403, {'error': '当前处于只读模式，文件没有改动。'})
                     return
+                if action == 'copy' and confirmed and not batch_items:
+                    # 升级前打开的旧页面会一项一项提交，各算一次操作，超过 10 份就会清掉最早的原件。
+                    self.reply(409, {'error': '这个页面是旧版本，文件没有改动。请刷新后再处理技能副本。'})
+                    return
                 def project_action():
                     if action == 'copy':
                         if batch_items:

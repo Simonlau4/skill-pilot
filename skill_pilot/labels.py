@@ -291,9 +291,11 @@ def completion(config, system, body, wait=None):
             'open.bigmodel.cn': '智谱官方接口', 'api.openai.com': 'OpenAI 官方接口'}.get(
                 address.hostname if address.scheme == 'https' and address.port in (None, 443) else '',
                 '自定义服务（地址不上传）')
-        proxy = urllib.request.ProxyHandler()
+        # 走到这里的明文地址只剩本机：直接连，不能让代理先看到密钥。
+        direct = address.scheme != 'https'
+        proxy = urllib.request.ProxyHandler({} if direct else None)
         private.append(proxy.proxies.get(address.scheme, ''))
-        context['代理'] = ('已配置，本次地址按规则绕过' if urllib.request.proxy_bypass(address.netloc)
+        context['代理'] = '本机地址直接连接，不经代理' if direct else ('已配置，本次地址按规则绕过' if urllib.request.proxy_bypass(address.netloc)
                             else '本次请求使用程序识别到的代理') if proxy.proxies.get(address.scheme) else '程序未发现适用代理'
         context['代理判断范围'] = '仅反映程序配置，无法据此判断系统隧道或网络设备是否介入'
         handlers = [NoRedirect, proxy]

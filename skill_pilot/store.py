@@ -341,6 +341,7 @@ def backup(home, plan, checked, kind="organize", *, in_progress=False):
                 "before": plan["before"], "protected": protected}
     if in_progress:
         manifest["in_progress"] = True
+        manifest["preserve"] = True  # 旧版不认识上一行，只认这个；没做完就退回旧版，也不会清掉原件
         if isinstance(plan.get("before_store_state"), str):
             manifest["before_store_state"] = plan["before_store_state"]
     with tarfile.open(checked(directory / "files.tar"), "w", dereference=False) as archive:

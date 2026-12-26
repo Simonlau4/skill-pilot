@@ -290,8 +290,9 @@ def _transfer_copy(source, dest):
     except OSError as error:
         if error.errno != errno.EXDEV and getattr(error, 'winerror', None) != 17:
             raise
-    # A different disk cannot rename the original into the backup. Verify an
-    # exact staged copy before moving the original out of its visible slot.
+    # A different disk cannot rename the original into the backup. Publish a
+    # verified copy first and only then move the original out of its slot: a
+    # forced quit at any point leaves one complete copy at a recorded location.
     stage = Path(tempfile.mkdtemp(prefix='.skill-pilot-', dir=dest.parent))
     holding = None
     try:
@@ -300,15 +301,15 @@ def _transfer_copy(source, dest):
         copytree(source, copied, symlinks=True)
         if store.physical_state(copied) != before or store.physical_state(source) != before:
             raise ValueError('跨磁盘备份没能核对一致，原件已保留。')
+        if _stat(dest) is not None:
+            raise ValueError('备份或项目位置已有文件，原件已保留。')
         holding = Path(tempfile.mkdtemp(prefix='.skill-pilot-', dir=source.parent))
         original = holding / 'original'
-        source.rename(original)
+        copied.rename(dest)
         try:
-            if _stat(dest) is not None:
-                raise ValueError('备份或项目位置已有文件，原件已保留。')
-            copied.rename(dest)
+            source.rename(original)
         except Exception:
-            original.rename(source)
+            dest.rename(copied)
             raise
         _discard_staged_copy(original)
     finally:
@@ -338,6 +339,10 @@ def reverse(home, backup_id, *, rollback=False):
             if rollback:
                 source, destination = (backup, path) if change['saved'] else (path, backup)
                 if _stat(destination) is not None:
+                    if store.physical_state(destination) == store.physical_state(source):
+                        # 跨盘搬到一半被打断，两边都是完整的同一份：留下该在的那份。
+                        _discard_staged_copy(source)
+                        continue
                     raise ValueError('无法恢复项目副本，原位置已有文件。')
                 _transfer_copy(source, destination)
             else:

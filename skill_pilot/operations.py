@@ -774,6 +774,7 @@ def _reconcile_in_lock(home, checked):
         backup_id = directory.name
         if backup_id in all_logged:
             manifest.pop('in_progress', None)
+            manifest.pop('preserve', None)
             manifest.pop('before_store_state', None)
             try:
                 write_json_atomic(directory / 'manifest.json', manifest, checked)
@@ -1018,6 +1019,7 @@ def _run(home, registry, agents, expected, message, mutation, undo_of=None, extr
                 record['bundled_version'] = result.pop('_bundled_version')
             write_json(home / '.skill-pilot/logs' / (commit + '.json'), record, checked)
             snapshot.pop('in_progress', None)
+            snapshot.pop('preserve', None)
             snapshot.pop('before_store_state', None)
             try:
                 write_json_atomic(home / '.skill-pilot/backups' / snapshot['backup_id'] / 'manifest.json', snapshot, checked)
