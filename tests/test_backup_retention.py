@@ -1,4 +1,5 @@
 """Backup lifetime and exact undo, using synthetic homes with spaces."""
+import errno
 import json
 import os
 from pathlib import Path
@@ -7,11 +8,16 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import threading
 import unittest
+import urllib.error
+import urllib.request
 from unittest.mock import patch
 
 from skill_pilot import operations, projects, store
-from tests import test_operations, test_update_batch
+from skill_pilot.scan import scan
+from skill_pilot.web.server import Dashboard
+from tests import set_up_home, test_operations, test_update_batch
 
 
 class BackupRetentionTests(unittest.TestCase):
@@ -444,3 +450,217 @@ class UpdateBatchRetentionTests(unittest.TestCase):
         self.assertEqual(fixture.fingerprint(), before)
         for operation in result['operations']:
             self.assertFalse((fixture.home / '.skill-pilot/backups' / operation['backup_id']).exists())
+
+
+class ProjectCopyBatchRetentionTests(unittest.TestCase):
+    def _api(self, server, route, body=None, code=200):
+        headers = {
+            'Origin': server.origin,
+            'Content-Type': 'application/json',
+            'X-Skill-Pilot-Token': server.token,
+        }
+        request = urllib.request.Request(
+            server.origin + route,
+            headers=headers,
+            data=None if body is None else json.dumps(body).encode(),
+        )
+        try:
+            response = urllib.request.urlopen(request, timeout=20)
+        except urllib.error.HTTPError as error:
+            response = error
+        with response:
+            data = json.load(response)
+            self.assertEqual(response.code, code, data)
+            return data
+
+    def _setup_batch_case(self, count):
+        sandbox = tempfile.TemporaryDirectory(prefix='skill-pilot-copy-batch-')
+        self.addCleanup(sandbox.cleanup)
+        home = (Path(sandbox.name) / 'space home').resolve()
+        home.mkdir(parents=True)
+        set_up_home(self, home)
+        env = patch.dict(os.environ, {
+            'HOME': str(home),
+            'SKILL_PILOT_HOME': str(home),
+            'SKILL_PILOT_READ_ONLY': '0',
+        })
+        env.start()
+        self.addCleanup(env.stop)
+        temporary = Path(tempfile.gettempdir()).resolve()
+        self.assertTrue(home.is_relative_to(temporary) and home != temporary)
+        self.assertEqual(Path(os.environ['HOME']).resolve(), home)
+        self.assertEqual(store.target_home(), home)
+
+        names = [f'copy-{i:02}' for i in range(count)]
+        for i, name in enumerate(names):
+            folder = home / '.codex/skills' / name
+            folder.mkdir(parents=True)
+            (folder / 'SKILL.md').write_text(
+                f'---\nname: {name}\ndescription: 示例技能 {i}\n---\n库正本-{i:02}\n',
+                encoding='utf-8',
+            )
+        plan = store.preview(home, ['codex'])
+        store.apply(plan['plan_id'], home, ['codex'])
+
+        project = home / '项目 批量副本'
+        project.mkdir()
+        originals = {}
+        for i, name in enumerate(names):
+            entry = project / '.agents/skills' / name
+            entry.mkdir(parents=True)
+            skill_text = f'---\nname: {name}\ndescription: 示例技能 {i}\n---\n项目独立正文-{i:02}\n'
+            note_text = f'独立原件内容-{i:02}\n'
+            script_text = f'#!/bin/sh\necho copy-{i:02}\n'
+            (entry / 'SKILL.md').write_text(skill_text, encoding='utf-8')
+            note = entry / 'note.txt'
+            note.write_text(note_text, encoding='utf-8')
+            script = entry / 'run.sh'
+            script.write_text(script_text, encoding='utf-8')
+            if os.name != 'nt':
+                script.chmod(0o755)
+                note.chmod(0o600)
+            (entry / 'alias.txt').symlink_to('note.txt')
+            originals[name] = {
+                'entry': entry,
+                'rel': f'.agents/skills/{name}',
+                'skill_text': skill_text,
+                'note_text': note_text,
+                'script_text': script_text,
+                'state': store.physical_state(entry),
+            }
+
+        server = Dashboard(scan(home))
+        thread = threading.Thread(target=server.serve_forever, kwargs={'poll_interval': .01})
+        thread.start()
+        def close():
+            server.shutdown()
+            thread.join()
+            server.server_close()
+        self.addCleanup(close)
+
+        add_preview = self._api(server, '/api/projects/add/preview', {'path': str(project), 'name': '批量项目'})
+        project_row = self._api(server, '/api/projects/add/apply', {
+            'path': str(project),
+            'name': '批量项目',
+            'revision': add_preview['revision'],
+            'confirmed': True,
+        })['project']
+        return home, project, project_row, server, names, originals
+
+    def _assert_restored_originals(self, originals):
+        for name, expected in originals.items():
+            entry = expected['entry']
+            self.assertFalse(entry.is_symlink(), name)
+            self.assertTrue(entry.is_dir(), name)
+            self.assertEqual(store.physical_state(entry), expected['state'], name)
+            self.assertEqual((entry / 'SKILL.md').read_text(encoding='utf-8'), expected['skill_text'], name)
+            self.assertEqual((entry / 'note.txt').read_text(encoding='utf-8'), expected['note_text'], name)
+            self.assertEqual((entry / 'run.sh').read_text(encoding='utf-8'), expected['script_text'], name)
+            self.assertTrue((entry / 'alias.txt').is_symlink(), name)
+            self.assertEqual(os.readlink(entry / 'alias.txt'), 'note.txt', name)
+            if os.name != 'nt':
+                self.assertEqual((entry / 'run.sh').stat().st_mode & 0o777, 0o755, name)
+                self.assertEqual((entry / 'note.txt').stat().st_mode & 0o777, 0o600, name)
+
+    def test_ten_eleven_twelve_project_copies_batch_undo_same_and_cross_volume(self):
+        original_rename = Path.rename
+        for count in (10, 11, 12):
+            for cross_volume in (False, True):
+                with self.subTest(count=count, cross_volume=cross_volume):
+                    home, project, project_row, server, names, originals = self._setup_batch_case(count)
+                    before_project = store.physical_state(project)
+                    previews = [
+                        self._api(server, '/api/projects/copy/preview', {
+                            'project': project_row['id'],
+                            'entry': originals[name]['rel'],
+                            'choice': 'store',
+                        })
+                        for name in names
+                    ]
+                    items = [
+                        {'entry': p['entry'], 'choice': 'store', 'revision': p['revision']}
+                        for p in previews
+                    ]
+
+                    def maybe_cross_volume(source, destination):
+                        if (cross_volume and (
+                            (source.is_relative_to(project) and 'project_copies' in destination.parts) or
+                            (destination.is_relative_to(project) and 'project_copies' in source.parts)
+                        )):
+                            raise OSError(errno.EXDEV, '跨磁盘')
+                        return original_rename(source, destination)
+
+                    with patch.object(Path, 'rename', maybe_cross_volume):
+                        result = self._api(server, '/api/projects/copy/apply', {
+                            'project': project_row['id'],
+                            'items': items,
+                            'confirmed': True,
+                        })
+                        self.assertTrue(result['complete'], result)
+                        self.assertTrue(result.get('batch'), result)
+                        self.assertEqual(len(result['operations']), count)
+                        logs = {r['id']: r for r in self._api(server, '/api/log')}
+                        batches = {logs[op['id']].get('batch') for op in result['operations']}
+                        self.assertEqual(batches, {result['batch']})
+                        for op in result['operations']:
+                            self.assertTrue((home / '.skill-pilot/backups' / op['backup_id']).is_dir())
+                        for name in names:
+                            self.assertTrue(originals[name]['entry'].is_symlink())
+                            self.assertEqual(originals[name]['entry'].resolve(), home / '.skill-pilot/store' / name)
+
+                        for op in reversed(result['operations']):
+                            rev = self._api(server, '/api/table')['revision']
+                            self._api(server, '/api/undo', {'id': op['id'], 'revision': rev, 'confirmed': True})
+
+                    self.assertEqual(store.physical_state(project), before_project)
+                    self._assert_restored_originals(originals)
+                    for op in result['operations']:
+                        self.assertFalse((home / '.skill-pilot/backups' / op['backup_id']).exists())
+
+    def test_partial_batch_failure_after_eleven_copies_remains_fully_reversible(self):
+        home, project, project_row, server, names, originals = self._setup_batch_case(12)
+        before_project = store.physical_state(project)
+        previews = [
+            self._api(server, '/api/projects/copy/preview', {
+                'project': project_row['id'],
+                'entry': originals[name]['rel'],
+                'choice': 'store',
+            })
+            for name in names
+        ]
+        items = [{'entry': p['entry'], 'choice': 'store', 'revision': p['revision']} for p in previews]
+
+        real_make_link = projects._make_link
+        def fail_twelfth(path, target, junction=False):
+            if path.name == 'copy-11':
+                raise OSError('injected twelfth link error')
+            return real_make_link(path, target, junction)
+
+        with patch.object(projects, '_make_link', side_effect=fail_twelfth):
+            result = self._api(server, '/api/projects/copy/apply', {
+                'project': project_row['id'],
+                'items': items,
+                'confirmed': True,
+            })
+
+        self.assertFalse(result['complete'], result)
+        self.assertTrue(result.get('batch'), result)
+        self.assertEqual(len(result['operations']), 11)
+        self.assertTrue(any(f.get('entry') == '.agents/skills/copy-11' for f in result.get('failed', [])), result)
+        logs = {r['id']: r for r in self._api(server, '/api/log')}
+        self.assertEqual({logs[op['id']].get('batch') for op in result['operations']}, {result['batch']})
+        for op in result['operations']:
+            self.assertTrue((home / '.skill-pilot/backups' / op['backup_id']).is_dir())
+        # 第 12 项失败回滚后原件未动
+        self.assertFalse(originals['copy-11']['entry'].is_symlink())
+        self.assertEqual(store.physical_state(originals['copy-11']['entry']), originals['copy-11']['state'])
+
+        # 半批 11 项全部可逆，撤销后 12 份原件逐文件一致
+        for op in reversed(result['operations']):
+            rev = self._api(server, '/api/table')['revision']
+            self._api(server, '/api/undo', {'id': op['id'], 'revision': rev, 'confirmed': True})
+
+        self.assertEqual(store.physical_state(project), before_project)
+        self._assert_restored_originals(originals)
+        for op in result['operations']:
+            self.assertFalse((home / '.skill-pilot/backups' / op['backup_id']).exists())
