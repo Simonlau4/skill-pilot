@@ -672,7 +672,7 @@ def _validate_copy(path):
         raise ValueError('项目技能的名称或说明不完整。')
 
 
-def resolve_copy(home, project, entry, *, choice='keep', confirmed=False, expected=None):
+def resolve_copy(home, project, entry, *, choice='keep', confirmed=False, expected=None, batch=None, expected_state=None):
     from . import operations
     from .scan import SKIP_CONTENT, content_digest
     from .web.server import compare_files
@@ -695,6 +695,8 @@ def resolve_copy(home, project, entry, *, choice='keep', confirmed=False, expect
         raise ValueError('同名技能由外部工具维护，不能收进技能库。')
     revision = operations.revision(home, agents)
     state = store.physical_state(path)
+    if expected_state is not None and state != expected_state:
+        raise ValueError('项目副本已变化，请重新对比后确认。')
     evidence = hashlib.sha256(json.dumps([revision, row['id'], entry, state], ensure_ascii=False).encode()).hexdigest()
     view = {'project': row['id'], 'entry': entry, 'skill': name, 'choice': choice, 'revision': evidence,
             'state': ('project_only' if not exists else 'identical' if normalization.tree(path) ==
@@ -736,4 +738,98 @@ def resolve_copy(home, project, entry, *, choice='keep', confirmed=False, expect
         apply_plan(home, current, rows, {row['id']}, [name], strict=False)
         return [name], content, {**view, 'message': '已备份原件并切换为技能库入口。'}
 
-    return operations._run(home, registry, agents, revision, '处理项目技能副本', mutate)
+    return operations._run(home, registry, agents, revision, '处理项目技能副本', mutate, batch=batch)
+
+
+def resolve_copies(home, project, items, *, confirmed=False):
+    from . import operations
+
+    if confirmed is not True:
+        raise ValueError('请先核对并确认这次项目操作。')
+    if not isinstance(items, list) or not items:
+        raise ValueError('请选择要处理的项目技能副本。')
+    operations.reconcile_interrupted(home)
+    home, registry, agents = operations.load(home)
+    rows = load(home)
+    row = find(rows, project)
+    root = validate_project_root(row['path'], home, stored=True)
+    initial_revision = operations.revision(home, agents)
+    selected, seen_entries = [], set()
+    for item in items:
+        if not isinstance(item, dict):
+            raise ValueError('请提供有效的项目副本处理项。')
+        entry = item.get('entry')
+        choice = item.get('choice', 'keep')
+        expected = item.get('revision')
+        if not isinstance(entry, str) or Path(entry).is_absolute() or '..' in Path(entry).parts:
+            raise ValueError('请选择项目里的独立技能入口。')
+        if entry in seen_entries:
+            raise ValueError('同一批里不能重复处理同一个项目副本。')
+        seen_entries.add(entry)
+        if choice not in {'keep', 'store', 'project'}:
+            raise ValueError('请选择适用于这个副本的处理方式。')
+        if choice == 'keep':
+            continue
+        if not isinstance(expected, str) or not expected:
+            raise ValueError('请先核对并确认这次项目操作。')
+        path = _slot(root / entry, root)
+        _validate_copy(path)
+        state = store.physical_state(path)
+        evidence = hashlib.sha256(
+            json.dumps([initial_revision, row['id'], entry, state], ensure_ascii=False).encode()
+        ).hexdigest()
+        if expected != evidence:
+            raise ValueError('项目副本已变化，请重新对比后确认。')
+        selected.append({'entry': entry, 'choice': choice, 'skill': path.name, 'state': state})
+    if not selected:
+        return {'complete': True, 'batch': None, 'operations': [], 'failed': [], 'message': '已保留项目原文件。'}
+
+    batch = 'project-copy-' + uuid4().hex
+    completed, failed = [], []
+    token = operations.operation_batch.set(batch)
+    try:
+        for index, item in enumerate(selected):
+            try:
+                fresh = resolve_copy(home, row['id'], item['entry'], choice=item['choice'])
+                applied = resolve_copy(
+                    home,
+                    row['id'],
+                    item['entry'],
+                    choice=item['choice'],
+                    confirmed=True,
+                    expected=fresh['revision'],
+                    batch=batch,
+                    expected_state=item['state'],
+                )
+                completed.append(applied)
+            except operations.RollbackError as error:
+                error.operations = completed
+                raise
+            except (ValueError, OSError) as error:
+                reason = str(error) if isinstance(error, ValueError) else '处理项目副本时文件没能读写，请重试。'
+                if not completed:
+                    if isinstance(error, ValueError):
+                        raise
+                    raise ValueError(reason) from error
+                for pending in selected[index:]:
+                    failed.append({
+                        'entry': pending['entry'],
+                        'skill': pending['skill'],
+                        'error': reason if pending is item else '因前一项失败，未继续处理。',
+                    })
+                return {
+                    'complete': False,
+                    'batch': batch,
+                    'operations': completed,
+                    'failed': failed,
+                    'message': f'前 {len(completed)} 个已处理，其余没有动：{reason}',
+                }
+    finally:
+        operations.operation_batch.reset(token)
+    return {
+        'complete': True,
+        'batch': batch,
+        'operations': completed,
+        'failed': [],
+        'message': f'已处理 {len(completed)} 个项目技能副本。',
+    }

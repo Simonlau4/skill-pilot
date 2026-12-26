@@ -2907,7 +2907,9 @@ class Handler(BaseHTTPRequestHandler):
                 _, _, _, action, phase = path.split('/')
                 confirmed = phase == 'apply'
                 expected = body.get('revision')
-                if confirmed and (body.get('confirmed') is not True or not isinstance(expected, str) or not expected):
+                batch_items = action == 'copy' and confirmed and 'items' in body
+                if confirmed and (body.get('confirmed') is not True or
+                                  (not batch_items and (not isinstance(expected, str) or not expected))):
                     self.reply(400, {'error': '请先核对并确认这次项目操作。'})
                     return
                 if confirmed and not preview_allowed(self.server.home):
@@ -2915,6 +2917,9 @@ class Handler(BaseHTTPRequestHandler):
                     return
                 def project_action():
                     if action == 'copy':
+                        if batch_items:
+                            return projects.resolve_copies(self.server.home, body.get('project'),
+                                                           body.get('items'), confirmed=True)
                         return projects.resolve_copy(self.server.home, body.get('project'), body.get('entry'),
                                                      choice=body.get('choice', 'keep'), confirmed=confirmed, expected=expected)
                     return projects.manage(action, self.server.home, project=body.get('project'),

@@ -16190,39 +16190,38 @@ async function applyProjectCopies() {
       onError: error => { $('project-copy-message').textContent = error.message || '处理副本未能完成，请重试。'; },
       busyText: '正在处理…',
       work: async () => {
-        const done = [];
-        try { for (let i = 0; i < selected.length; i++) {
-          const item = selected[i];
-          const fresh = i === 0 ? item : await api('/api/projects/copy/preview', {
-            project: projectCopyState.projectId,
-            entry: item.entry,
-            choice: item.choice,
-          });
+        try {
           const applied = await api('/api/projects/copy/apply', {
             project: projectCopyState.projectId,
-            entry: item.entry,
-            choice: item.choice,
-            revision: fresh.revision,
+            items: selected.map(item => ({
+              entry: item.entry,
+              choice: item.choice,
+              revision: item.revision,
+            })),
             confirmed: true,
           });
-          if (applied?.id) done.unshift(applied.id);   // 撤销时从最后一处往回退
-        } } catch (error) {
-          if (done.length) error.message = `前 ${done.length} 个已处理，其余没有动：${error.message}`;
-          throw error;
+          // 撤销时从最后一处往回退，整批由服务端按同一批次保留原件备份
+          const ids = (applied?.operations || []).map(op => op.id).filter(Boolean).reverse();
+          return {
+            ids,
+            complete: applied?.complete !== false,
+            message: applied?.message || `已处理 ${ids.length} 个项目技能副本。`,
+          };
         } finally {
           await refreshTable(true);
         }
-        return {ids: done};
       },
       success: result => ({
-        text: `已处理 ${selected.length} 个项目技能副本。`,
+        text: result.message,
+        tone: result.complete ? 'ok' : 'warn',
         undo: result.ids.length
           ? undoBtn => undoOperation(result.ids, {message: '处理项目技能副本', button: undoBtn})
           : null,
       }),
     });
-    // 没做成时窗口留着，选好的不用重来。
-    if (result) $('project-copy-dialog').close();
+    // 没做成时窗口留着，选好的不用重来；半批已处理项仍可通过提示条一键撤销。
+    if (result?.complete) $('project-copy-dialog').close();
+    else if (result) $('project-copy-message').textContent = result.message;
   } finally {
     projectCopyState.busy = false;
     renderProjectCopyApply();
