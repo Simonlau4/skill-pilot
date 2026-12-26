@@ -324,6 +324,8 @@ def reverse(home, backup_id, *, rollback=False):
     if not log.is_file():
         return
     for change in reversed(json.loads(log.read_text(encoding='utf-8'))):
+        if change.get('kind') == 'project_skill':
+            continue
         root = Path(change['root'])
         path = guard_project(root / change['entry'], root, home, recorded_root=True)
         if not root.is_dir():
@@ -361,6 +363,58 @@ def reverse(home, backup_id, *, rollback=False):
                 _make_link(path, _path(link['target']), link['junction'])
             else:
                 _change_link(home, root, path, True, previous=link, restoring=True)
+
+
+def recover_interrupted(home, backup_id):
+    """中断恢复时只退回那次操作自己挪走的项目原件，并精准清理该项目技能的半写登记；其他操作一概不动。"""
+    log = _journal_file(home, backup_id)
+    if not log.is_file():
+        return {'moved_copy': False, 'clean': False}
+    changes = json.loads(log.read_text(encoding='utf-8'))
+    if not isinstance(changes, list) or not any(
+        isinstance(c, dict) and c.get('kind') == 'copy' and c.get('saved') is True for c in changes
+    ):
+        return {'moved_copy': False, 'clean': False}
+    reverse(home, backup_id, rollback=True)
+    clean = True
+    skill_records = [c for c in changes if isinstance(c, dict) and c.get('kind') == 'project_skill']
+    if skill_records:
+        rows = load(home)
+        modified = False
+        for change in skill_records:
+            matches = [r for r in rows if r['id'] == change.get('project')]
+            if len(matches) != 1:
+                clean = False
+                continue
+            row = matches[0]
+            skill = change.get('skill')
+            if not isinstance(skill, str) or not NAME.fullmatch(skill):
+                clean = False
+                continue
+            before_entries = set(change.get('before_entries') or [])
+            created_entries = {
+                c['entry'] for c in changes
+                if isinstance(c, dict) and c.get('kind') == 'link' and c.get('created') is True
+                and c.get('root') == change.get('root') and Path(c['entry']).name == skill
+            }
+            current_entries = set(row['entries'].get(skill, []))
+            if current_entries - (before_entries | created_entries):
+                clean = False
+                continue
+            restored_entries = sorted(current_entries & before_entries)
+            if restored_entries:
+                if row['entries'].get(skill) != restored_entries:
+                    row['entries'][skill] = restored_entries
+                    modified = True
+            elif skill in row['entries']:
+                row['entries'].pop(skill, None)
+                modified = True
+            if not change.get('was_assigned') and not restored_entries and skill in row['assigned_skills']:
+                row['assigned_skills'] = [s for s in row['assigned_skills'] if s != skill]
+                modified = True
+        if modified:
+            save(home, rows)
+    return {'moved_copy': True, 'clean': clean}
 
 
 def reconcile_links(home, registry, rows, *, selected=None, skills=None, strict=True):
@@ -677,7 +731,8 @@ def resolve_copy(home, project, entry, *, choice='keep', confirmed=False, expect
     from .scan import SKIP_CONTENT, content_digest
     from .web.server import compare_files
 
-    operations.reconcile_interrupted(home)
+    if confirmed is True and choice != 'keep':
+        operations.reconcile_interrupted(home)
     home, registry, agents = operations.load(home)
     rows = load(home)
     row = find(rows, project)
@@ -730,6 +785,14 @@ def resolve_copy(home, project, entry, *, choice='keep', confirmed=False, expect
             content.append(name)
         _move_copy(home, root, path, journal.get(), row['id'], into_backup=True)
         _change_link(home, root, path, True)
+        _record(home, {
+            'kind': 'project_skill',
+            'root': str(root),
+            'project': row['id'],
+            'skill': name,
+            'was_assigned': name in row['assigned_skills'],
+            'before_entries': list(row['entries'].get(name, [])),
+        })
         if name not in row['assigned_skills']:
             row['assigned_skills'].append(name)
             row['assigned_skills'].sort()

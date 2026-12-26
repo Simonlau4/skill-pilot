@@ -710,6 +710,7 @@ def _snapshot(home, agents, checked, extra_paths=None, preserve_paths=None, *, r
                          for copies in entries(home, external, digest=False).values() for s in copies)
     return backup(home, {'roots': roots + profiles.config_paths(home, agents) + ['.skill-pilot/logs'] + (extra_paths or []),
                          'plan_id': revision(home, agents) if plan_id is None else plan_id,
+                         'before_store_state': physical_state(home / '.skill-pilot/store'),
                          'before': visibility(home), 'protected': sorted(protected)}, checked,
                   kind='operation', in_progress=True)
 
@@ -727,20 +728,28 @@ def _has_unrestored_copies(directory):
     return False
 
 
-def _snapshot_log_names(tar_path):
-    import tarfile
-    with tarfile.open(tar_path) as archive:
-        return {
-            Path(member.name).name
-            for member in archive.getmembers()
-            if member.name.startswith('.skill-pilot/logs/') and member.name.endswith('.json')
-        }
+def _matches_pre_operation_state(home, manifest):
+    before_revision = manifest.get('plan_id')
+    before_store_state = manifest.get('before_store_state')
+    if not isinstance(before_revision, str) or not before_revision:
+        return False
+    if not isinstance(before_store_state, str) or not before_store_state:
+        return False
+    try:
+        _, _, current_agents = load(home)
+        if revision(home, current_agents) != before_revision:
+            return False
+        if physical_state(home / '.skill-pilot/store') != before_store_state:
+            return False
+    except Exception:
+        return False
+    return True
 
 
 def _reconcile_in_lock(home, checked):
     backups_root = home / '.skill-pilot/backups'
     if not backups_root.is_dir():
-        return
+        return False
     pending = []
     for directory in sorted(backups_root.iterdir(), key=lambda p: p.name, reverse=True):
         if (not re.fullmatch(r'[0-9]{8}T[0-9]{12}', directory.name) or not directory.is_dir()
@@ -753,57 +762,64 @@ def _reconcile_in_lock(home, checked):
         if isinstance(manifest, dict) and manifest.get('in_progress') is True:
             pending.append((directory, manifest))
     if not pending:
-        return
+        return False
     try:
         records = history(home)
     except Exception:
         logging.getLogger(__name__).warning('日志暂不可读，已保留进行中事务备份，待日志恢复后对账。')
-        return
+        return False
     all_logged = {r['backup_id'] for r in records if r.get('backup_id')}
-    logs_dir = home / '.skill-pilot/logs'
-    current_logs = {p.name for p in logs_dir.glob('*.json')} if logs_dir.is_dir() else set()
+    changed = False
     for directory, manifest in pending:
         backup_id = directory.name
         if backup_id in all_logged:
             manifest.pop('in_progress', None)
+            manifest.pop('before_store_state', None)
             try:
                 write_json_atomic(directory / 'manifest.json', manifest, checked)
             except (OSError, ValueError):
                 logging.getLogger(__name__).warning('已提交备份 %s 的进行中标记没能清除。', backup_id)
+            changed = True
             continue
         def _mark_preserved():
             manifest['preserve'] = True
             manifest.pop('in_progress', None)
+            manifest.pop('before_store_state', None)
             try:
                 write_json_atomic(directory / 'manifest.json', manifest, checked)
             except (OSError, ValueError):
                 logging.getLogger(__name__).warning('中断备份 %s 没能写入保留标记，请先手动核对。', backup_id)
         try:
-            tar_path = directory / 'files.tar'
-            if not tar_path.is_file() or (current_logs - _snapshot_log_names(tar_path)):
-                _mark_preserved()
-                logging.getLogger(__name__).warning('中断事务 %s 无法安全回退，已保留原件备份。', backup_id)
-                continue
-            projects.reverse(home, backup_id, rollback=True)
-            _restore(home, backup_id, checked)
+            outcome = projects.recover_interrupted(home, backup_id)
         except Exception:
             _mark_preserved()
             logging.getLogger(__name__).warning('上次中断的操作 %s 没能自动恢复，已保留原件备份。', backup_id)
+            changed = True
             continue
-        if _has_unrestored_copies(directory):
-            _mark_preserved()
-            logging.getLogger(__name__).warning('上次中断的操作 %s 仍有未复原原件，已保留备份。', backup_id)
-        else:
+        can_discard = (
+            not _has_unrestored_copies(directory) and
+            (outcome['clean'] if outcome['moved_copy'] else True) and
+            _matches_pre_operation_state(home, manifest)
+        )
+        if can_discard:
             _discard_backup(directory, checked)
+        else:
+            _mark_preserved()
+            if outcome['moved_copy']:
+                logging.getLogger(__name__).warning('上次中断的操作 %s 已放回项目原件，其他改动未回退并已保留备份。', backup_id)
+            else:
+                logging.getLogger(__name__).warning('上次中断的操作 %s 未自动回退，已保留备份供核对。', backup_id)
+        changed = True
+    return changed
 
 
 def reconcile_interrupted(home=None):
     home = target_home() if home is None else Path(home).resolve()
     if not write_allowed(home):
-        return
+        return False
     backups_root = home / '.skill-pilot/backups'
     if not backups_root.is_dir():
-        return
+        return False
     has_pending = False
     for directory in backups_root.iterdir():
         manifest_path = directory / 'manifest.json'
@@ -816,12 +832,12 @@ def reconcile_interrupted(home=None):
         except Exception:
             continue
     if not has_pending:
-        return
+        return False
     checked = lambda p: guard(p, home)
     checked(home / '.skill-pilot')
     with transaction(home) as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
-        _reconcile_in_lock(home, checked)
+        return _reconcile_in_lock(home, checked)
 
 
 def _discard_backup(directory, checked):
@@ -1002,6 +1018,7 @@ def _run(home, registry, agents, expected, message, mutation, undo_of=None, extr
                 record['bundled_version'] = result.pop('_bundled_version')
             write_json(home / '.skill-pilot/logs' / (commit + '.json'), record, checked)
             snapshot.pop('in_progress', None)
+            snapshot.pop('before_store_state', None)
             try:
                 write_json_atomic(home / '.skill-pilot/backups' / snapshot['backup_id'] / 'manifest.json', snapshot, checked)
             except (OSError, ValueError):
@@ -1016,6 +1033,7 @@ def _run(home, registry, agents, expected, message, mutation, undo_of=None, extr
             except Exception as rollback:
                 snapshot['preserve'] = True
                 snapshot.pop('in_progress', None)
+                snapshot.pop('before_store_state', None)
                 try:
                     write_json_atomic(backup_dir / 'manifest.json', snapshot, checked)
                 except (OSError, ValueError):
@@ -1066,11 +1084,11 @@ def _project_assignment(changes, home, registry, agents, review_external):
 
 
 def apply_assign(changes, expected=None, confirmed=False, home=None, recheck=False, review_check=None, *, confirm_external=False, review_external=False):
-    reconcile_interrupted(home)
+    auto_expected = not recheck and expected is None
     home, registry, agents = load(home)
     guard(home / '.skill-pilot', home)
     # CLI callers use the same observed starting state as dashboard jobs.
-    if not recheck and expected is None:
+    if auto_expected:
         expected = revision(home, agents)
     project_plan = None
     if any('project' in c for c in changes):
@@ -1099,6 +1117,9 @@ def apply_assign(changes, expected=None, confirmed=False, home=None, recheck=Fal
     if not plan['changed'] and not (project_plan and project_plan[1]):
         return {'message': '这些改动已经完成，已与最新状态对齐。' if recheck else plan['message'],
                 'reasons': plan['reasons'], 'new_session_agents': []}
+    if auto_expected and reconcile_interrupted(home):
+        return apply_assign(changes, None, confirmed, home, recheck, review_check,
+                            confirm_external=confirm_external, review_external=review_external)
     had_drift = any((set(before[a]) & set(registry['skills'])) !=
         {n for n, s in registry['skills'].items() if a in s['assigned_agents']} for a in agents)
     def check_current():

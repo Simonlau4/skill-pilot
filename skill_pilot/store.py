@@ -341,6 +341,8 @@ def backup(home, plan, checked, kind="organize", *, in_progress=False):
                 "before": plan["before"], "protected": protected}
     if in_progress:
         manifest["in_progress"] = True
+        if isinstance(plan.get("before_store_state"), str):
+            manifest["before_store_state"] = plan["before_store_state"]
     with tarfile.open(checked(directory / "files.tar"), "w", dereference=False) as archive:
         def included(info):
             if info.name in protected_set or info.name.startswith(protected_tar_prefixes):
