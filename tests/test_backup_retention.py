@@ -672,6 +672,61 @@ operations.write_json = hook
             saved_copy = interrupted_dir / 'project_copies' / project_row['id'] / '.agents/skills/grilling'
             self.assertEqual(store.physical_state(saved_copy), original_state)
 
+    def test_unwritable_recovery_marker_does_not_loop_and_next_change_still_succeeds(self):
+        with patch.dict(os.environ, {'HOME': str(self.home), 'SKILL_PILOT_HOME': str(self.home), 'SKILL_PILOT_READ_ONLY': '0'}):
+            temporary = Path(tempfile.gettempdir()).resolve()
+            self.assertTrue(self.home.is_relative_to(temporary) and self.home != temporary)
+            self.assertEqual(store.target_home(), self.home)
+
+            project = self.home / '项目 标记写不进'
+            project.mkdir()
+            projects.manage('add', self.home, path=str(project), name='标记项目', confirmed=True)
+            entry = project / '.agents/skills/grilling'
+            entry.mkdir(parents=True)
+            (entry / 'SKILL.md').write_text('---\nname: grilling\ndescription: 示例技能\n---\n原件不可丢\n', encoding='utf-8')
+            original_state = store.physical_state(entry)
+
+            before_backups = {p.name for p in self.root.iterdir()}
+            review = projects.resolve_copy(self.home, '标记项目', '.agents/skills/grilling', choice='store')
+            proc = self._run_interrupted_copy_child(
+                self.home, '标记项目', '.agents/skills/grilling', review['revision'], 'before_link'
+            )
+            self.assertEqual(proc.returncode, 99, proc.stderr)
+            interrupted_dir = self.root / next(iter({p.name for p in self.root.iterdir()} - before_backups))
+            note = self.home / '.skill-pilot/store/other/中断后手写.md'
+            note.write_text('不能丢\n', encoding='utf-8')
+
+            # 磁盘满或没有权限时，中断备份的保留标记写不进去；对账只能重来一次，不能原地打转
+            write, reconcile, calls = operations.write_json_atomic, operations.reconcile_interrupted, []
+
+            def refuse_marker(path, value, checked):
+                if Path(path).parent == interrupted_dir:
+                    raise OSError(errno.ENOSPC, 'No space left on device')
+                return write(path, value, checked)
+
+            def counted(home=None):
+                calls.append(home)
+                if len(calls) > 3:
+                    raise AssertionError('对账一直重来')
+                return reconcile(home)
+
+            with patch.object(operations, 'write_json_atomic', refuse_marker), \
+                    patch.object(operations, 'reconcile_interrupted', counted):
+                self.change()
+
+            self.assertEqual(len(calls), 1)
+            self.assertIn('claude', operations.load(self.home)[1]['skills']['other']['assigned_agents'])
+            self.assertEqual(store.physical_state(entry), original_state)
+            self.assertEqual(note.read_text(encoding='utf-8'), '不能丢\n')
+            self.assertTrue(json.loads((interrupted_dir / 'manifest.json').read_text()).get('in_progress'))
+
+            # 磁盘恢复后，下一次操作补上保留标记
+            self.change()
+            manifest = json.loads((interrupted_dir / 'manifest.json').read_text())
+            self.assertTrue(manifest.get('preserve'))
+            self.assertFalse(manifest.get('in_progress'))
+            self.assertEqual(note.read_text(encoding='utf-8'), '不能丢\n')
+
 
 class UpdateBatchRetentionTests(unittest.TestCase):
     def test_twelve_updates_stay_together_and_undo_exactly(self):
