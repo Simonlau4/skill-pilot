@@ -1,6 +1,7 @@
 """Private settings and display-only names from an explicitly configured service."""
-import json
 import copy
+import ipaddress
+import json
 import os
 import re
 import secrets
@@ -33,11 +34,66 @@ AGENT_WAIT = 300
 NO_ENGINE = '没找到能整理的 AI：请安装并登录 Claude Code 或 Codex，或在设置里填好 AI 服务的密钥。'
 
 
+def _normalize_host(hostname):
+    host = (hostname or '').strip().lower().rstrip('.')
+    if not host:
+        return ''
+    try:
+        return ipaddress.ip_address(host).compressed
+    except ValueError:
+        pass
+    try:
+        return host.encode('idna').decode('ascii').lower()
+    except UnicodeError:
+        return host
+
+
+def _is_loopback(hostname):
+    host = _normalize_host(hostname)
+    if host == 'localhost':
+        return True
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False
+
+
+def _origin(base_url):
+    address = urllib.parse.urlsplit(base_url.strip().rstrip('/'))
+    scheme = (address.scheme or '').lower()
+    port = address.port
+    if (scheme not in ('http', 'https') or not address.hostname or
+            address.username or address.password or address.query or address.fragment):
+        raise ValueError('服务地址或模型名不对，请核对。')
+    host = _normalize_host(address.hostname)
+    effective_port = (443 if scheme == 'https' else 80) if port is None else port
+    host_part = f'[{host}]' if ':' in host else host
+    return scheme, host, effective_port, f'{scheme}://{host_part}:{effective_port}'
+
+
+def _binding(provider, base_url):
+    _, _, _, origin_url = _origin(base_url)
+    return provider.strip(), origin_url
+
+
+def _stored_binding(value):
+    if isinstance(value.get('bound_provider'), str) and isinstance(value.get('bound_url'), str):
+        return value['bound_provider'], value['bound_url']
+    try:
+        return _binding(value.get('provider', ''), value.get('base_url', ''))
+    except ValueError:
+        return None
+
+
 def settings(home):
     try:
         value = json.loads((Path(home) / '.skill-pilot/settings.json').read_text())['llm']
-        return {k: value.get(k, '') for k in ('provider', 'base_url', 'model', 'api_key')
-                if isinstance(value.get(k, ''), str)}
+        result = {k: value.get(k, '') for k in ('provider', 'base_url', 'model', 'api_key')
+                  if isinstance(value.get(k, ''), str)}
+        for k in ('bound_provider', 'bound_url'):
+            if isinstance(value.get(k), str):
+                result[k] = value[k]
+        return result
     except (OSError, ValueError, KeyError, TypeError, AttributeError):
         return {}
 
@@ -65,26 +121,42 @@ def atomic_write(home, name, data, mode=0o644):
 
 
 def save_settings(home, body):
-    value = settings(home)
+    previous = settings(home)
+    value = dict(previous)
     for field in ('provider', 'base_url', 'model'):
         if not isinstance(body.get(field), str):
             raise ValueError('请填好 AI 服务、服务地址和模型。')
         value[field] = body[field].strip()
     value['base_url'] = value['base_url'].rstrip('/')
     try:
-        address = urllib.parse.urlsplit(value['base_url'])
+        scheme, host, _, origin_url = _origin(value['base_url'])
     except ValueError:
         raise ValueError('服务地址或模型名不对，请核对。') from None
-    if (address.scheme not in ('http', 'https') or not address.hostname or
-            address.username or address.password or address.query or address.fragment or not value['model']):
+    if not value['model']:
         raise ValueError('服务地址或模型名不对，请核对。')
+    new_binding = (value['provider'], origin_url)
     key = body.get('api_key', '')
     if not isinstance(key, str):
         raise ValueError('请粘贴正确的密钥。')
     if body.get('clear_key') is True:
         value.pop('api_key', None)
+        value.pop('bound_provider', None)
+        value.pop('bound_url', None)
     elif key.strip():
+        if scheme == 'http' and not _is_loopback(host):
+            raise ValueError('非本机 AI 服务地址必须使用 https://，不能通过未加密连接发送密钥。')
         value['api_key'] = key.strip()
+        value['bound_provider'], value['bound_url'] = new_binding
+    elif previous.get('api_key'):
+        if _stored_binding(previous) != new_binding:
+            raise ValueError('更换 AI 服务商或服务地址后，请重新粘贴新服务的密钥，旧密钥不能直接沿用。')
+        if scheme == 'http' and not _is_loopback(host):
+            raise ValueError('非本机 AI 服务地址必须使用 https://，不能通过未加密连接发送密钥。')
+        value['bound_provider'], value['bound_url'] = new_binding
+    else:
+        value.pop('api_key', None)
+        value.pop('bound_provider', None)
+        value.pop('bound_url', None)
     atomic_write(home, 'settings.json', json.dumps({'llm': value}, ensure_ascii=False) + '\n', 0o600)
     return public_settings(home)
 
@@ -206,6 +278,12 @@ def completion(config, system, body, wait=None):
         return result
 
     try:
+        scheme, host, _, origin_url = _origin(config['base_url'])
+        if ('bound_provider' in config or 'bound_url' in config) and (
+                config.get('bound_provider'), config.get('bound_url')) != (config.get('provider', '').strip(), origin_url):
+            raise ServiceError('AI 服务商或服务地址已更换，已停止使用旧密钥；请重新粘贴新服务的密钥。')
+        if scheme != 'https' and not _is_loopback(host):
+            raise ServiceError('非本机 AI 服务地址必须使用 https://，已停止发送密钥。')
         url = config['base_url'].rstrip('/') + '/chat/completions'
         address = urllib.parse.urlsplit(url)
         context['服务'] = {'api.deepseek.com': 'DeepSeek 官方接口',

@@ -5459,6 +5459,30 @@ async function saveExtraSource(path, remove) {
   refreshInventory({changed: true});
 }
 
+function llmOrigin(raw) {
+  try {
+    const url = new URL(String(raw || '').trim());
+    const scheme = url.protocol.toLowerCase();
+    if ((scheme !== 'http:' && scheme !== 'https:') || !url.hostname) return '';
+    const port = url.port || (scheme === 'https:' ? '443' : '80');
+    return `${scheme}//${url.hostname.toLowerCase()}:${port}`;
+  } catch {
+    return '';
+  }
+}
+
+function updateLlmKeyPlaceholder() {
+  if (!llmSettings.has_key) {
+    $('llm-key').placeholder = '粘贴服务商提供的 API 密钥';
+    return;
+  }
+  const sameTarget = $('llm-provider').value === (llmSettings.provider || '')
+    && llmOrigin($('llm-base-url').value) === llmOrigin(llmSettings.base_url);
+  $('llm-key').placeholder = sameTarget
+    ? `已保存，末尾 ${llmSettings.key_tail}；不改就留空`
+    : '已更换服务商或地址，请粘贴新服务的密钥';
+}
+
 async function refreshSettings() {
   try {
     const settings = await api('/api/settings');
@@ -5470,7 +5494,7 @@ async function refreshSettings() {
     const defaults = LLM_DEFAULTS[$('llm-provider').value];
     $('llm-base-url').value = llmSettings.base_url || defaults[0];
     $('llm-model').value = llmSettings.model || defaults[1];
-    $('llm-key').placeholder = llmSettings.has_key ? `已保存，末尾 ${llmSettings.key_tail}；不改就留空` : '粘贴服务商提供的 API 密钥';
+    updateLlmKeyPlaceholder();
     $('llm-clear').hidden = !llmSettings.has_key;
     // 本机有 Claude Code / Codex 时直接用它，填 key 的表单收起来，只给想换服务的人用。
     const agent = settings.local_agent || '';
@@ -10298,7 +10322,9 @@ $('extra-sources').addEventListener('click', event => {
 
 $('llm-provider').addEventListener('change', () => {
   [$('llm-base-url').value, $('llm-model').value] = LLM_DEFAULTS[$('llm-provider').value];
+  updateLlmKeyPlaceholder();
 });
+$('llm-base-url').addEventListener('input', updateLlmKeyPlaceholder);
 
 $('labels-settings').addEventListener('click', () => gotoPlace('settings/ai'));
 
@@ -10317,8 +10343,10 @@ $('llm-form').addEventListener('submit', event => {
   withBusy($('llm-save'), '正在保存并测试…', async () => {
     const unlock = lockControls(['#llm-form input', '#llm-form select', '#llm-clear']);
     labelsAutoAttempted = true;
+    let saved = false;
     try {
       await api('/api/settings/llm', {...llmBody(), api_key: $('llm-key').value});
+      saved = true;
       $('llm-key').value = '';
       const result = await api('/api/settings/llm/test', {});
       $('llm-message').textContent = result.message;
@@ -10331,7 +10359,7 @@ $('llm-form').addEventListener('submit', event => {
       toast({error_id: error.error_id, text: error.message, tone: 'error'});
     } finally {
       unlock();
-      await refreshSettings();
+      if (saved) await refreshSettings();
     }
   });
 });
