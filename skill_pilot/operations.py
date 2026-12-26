@@ -887,15 +887,20 @@ def _activated_agents(before_vis, after_vis, managed_agents):
     return affected
 
 
-def _commit(home, registry, names, content_names, message):
+def _commit(home, registry, names, content_names, message, *, write_state=True):
     store = home / '.skill-pilot/store'
     present = [name for name in names if name in registry['skills']]
-    for name in present:
-        write_json(store / '.skill-pilot-state' / (name + '.json'), registry['skills'][name], lambda p: guard(p, home))
-    paths = ['.skill-pilot-state/' + n + '.json' for n in present] + list(content_names)
+    if write_state:
+        for name in present:
+            write_json(store / '.skill-pilot-state' / (name + '.json'), registry['skills'][name], lambda p: guard(p, home))
+    state_paths = ['.skill-pilot-state/' + n + '.json' for n in names]
+    existing_state = [p for p in state_paths if (store / p).exists()]
+    existing_content = [name for name in content_names if (store / name).exists()]
+    paths = existing_state + existing_content
     if not (store / '.git').exists():
         github.git(store, 'init', '-q')
-    deleted = ['.skill-pilot-state/' + n + '.json' for n in names if n not in registry['skills']]
+    deleted = [p for p in state_paths if not (store / p).exists()]
+    deleted += [name for name in content_names if not (store / name).exists()]
     if deleted:
         paths += github.git(store, 'ls-files', '-z', '--', *deleted).split('\0')[:-1]
     if paths:
@@ -953,7 +958,9 @@ def _run(home, registry, agents, expected, message, mutation, undo_of=None, extr
                 write_json(home / '.skill-pilot/registry.json', registry, checked)
             else:
                 checked(home / '.skill-pilot/registry.json').write_bytes(original_registry)
-            commit = result.pop('_commit', None) or _commit(home, registry, names, content, message)
+            commit_write_state = result.pop('_commit_write_state', True)
+            commit = result.pop('_commit', None) or _commit(home, registry, names, content, message,
+                                                            write_state=commit_write_state)
             agents_changed = result.pop('_agents_changed', False)
             involved = sorted({a for n in names for a in registry['skills'].get(n, {}).get('assigned_agents', [])} |
                               {a for n in names for a in previous_disk['skills'].get(n, {}).get('assigned_agents', [])})
@@ -962,10 +969,13 @@ def _run(home, registry, agents, expected, message, mutation, undo_of=None, extr
                                   ({result['agent']} if result.get('agent') else set()))
             new_session = ([] if undo_of is not None else
                            profiles.new_session_agents(_activated_agents(before_vis, after_vis, agents), home))
+            content_skills = sorted(set(content))
             record = {'id': commit, 'time': datetime.now(timezone.utc).isoformat(), 'message': message,
                       'agents': involved,
                       'new_session_agents': new_session,
                       'backup_id': snapshot['backup_id'], 'skills': names, 'undo_of': undo_of,
+                      'content_skills': content_skills,
+                      'after_content_state': {n: physical_state(home / '.skill-pilot/store' / n) for n in content_skills},
                       'after_revision': revision(home, agents),
                       'extra_paths': extra_paths or [],
                       'extra_state': {p: physical_state(home / p) for p in extra_paths or []},
@@ -1663,6 +1673,25 @@ def mark_self_made(name, confirmed=False, home=None):
     return _run(home, registry, agents, expected, f'把 {name} 改成了自制，原来源是 {label}', mutate)
 
 
+def _record_content_skills(store, record, before, current):
+    if isinstance(record.get('content_skills'), list):
+        return {n for n in record['content_skills'] if isinstance(n, str)}
+    names = set(record.get('skills', []))
+    if not names:
+        return set()
+    changed = {n for n in names if (n in before['skills']) != (n in current['skills'])}
+    if (store / '.git').exists():
+        try:
+            diff_paths = github.git(store, 'diff-tree', '--no-commit-id', '--name-only', '-r', record['id']).splitlines()
+        except ValueError:
+            return set(names)
+        for path in diff_paths:
+            head = path.split('/', 1)[0]
+            if head in names:
+                changed.add(head)
+    return changed
+
+
 def undo(operation_id, expected=None, home=None):
     home, registry, agents = load(home)
     guard(home / '.skill-pilot', home)
@@ -1716,6 +1745,7 @@ def undo(operation_id, expected=None, home=None):
     with tarfile.open(before_file) as archive:
         before_bytes = archive.extractfile('.skill-pilot/registry.json').read()
         before = json.loads(before_bytes)
+        before_members = set(archive.getnames())
     def mutate(current, checked):
         store = home / '.skill-pilot/store'
         later = [r for r in history(home) if r['time'] > record['time'] and not r.get('undone') and not r.get('undo_of')]
@@ -1727,36 +1757,46 @@ def undo(operation_id, expected=None, home=None):
             raise ValueError('这次分配保留了已有的外部调整，请先撤销后来的操作，再撤销这次分配。')
         if later and (record.get('agents_changed') or any(r.get('agents_changed') for r in later)):
             raise ValueError('后来的操作涉及 Agent 接入或退出，请先撤销后来的操作。文件没有改动。')
+        if later and record.get('extra_paths'):
+            raise ValueError('请先撤销后来的操作，再撤销这次飞书工具更新。')
         if any(set(record['skills']) & set(r['skills']) for r in later):
             raise ValueError('后来的操作涉及同一个技能，请先撤销后来的操作。文件没有改动。')
         if any(physical_state(home / p) != state for p, state in record.get('extra_state', {}).items()):
             raise ValueError('本次操作涉及的目录又有变化，请先核对，再撤销。')
         if not later and record.get('after_revision') != revision(home, agents):
             raise ValueError('这次操作后出现了外部改动，请先核对这些变化，再撤销。文件没有改动。')
-        try:
-            # Removing an unregistered alias can leave the tracked store unchanged.
-            if ((record.get('agents_changed') and not record['skills']) or
-                    not github.git(store, 'diff-tree', '--no-commit-id', '--name-only', '-r', operation_id)):
-                _commit(home, current, [], [], '撤销：' + record['message'])
-            else:
-                github.git(store, '-c', 'user.name=Skill Pilot', '-c', 'user.email=local@skill-pilot.invalid',
-                           '-c', 'commit.gpgsign=false', 'revert', '--no-edit', operation_id)
-        except ValueError as error:
-            try:
-                github.git(store, 'revert', '--abort')
-            except ValueError:
-                pass
-            raise ValueError('后来的操作与这次改动重叠，请先撤销后来的操作。文件已恢复原样。') from error
         names = record['skills']
-        # The user may have edited these files without recording an operation.
-        # Reverting the commit alone would restore the last committed copy and
-        # lose those edits; recover the exact pre-operation copy from backup.
-        for name in names:
+        content_skills = _record_content_skills(store, record, before, current)
+        after_content_state = record.get('after_content_state') if isinstance(record.get('after_content_state'), dict) else {}
+        for name in sorted(content_skills):
+            if name in after_content_state:
+                if physical_state(store / name) != after_content_state[name]:
+                    raise ValueError('这次操作后该技能的文件被手动改过，无法安全撤销。文件没有改动。')
+            elif (store / '.git').exists():
+                if github.git(store, 'status', '--porcelain', '--', name).strip():
+                    raise ValueError('这次操作后该技能的文件被手动改过，无法安全撤销。文件没有改动。')
+        # 只按操作实际改动范围恢复正文；只改分配的操作不回写技能目录。
+        for name in sorted(content_skills):
+            directory = checked(store / name)
             if name in before['skills']:
-                directory = checked(home / '.skill-pilot/store' / name)
                 if directory.exists():
                     rmtree(directory)
                 extract_prefix('.skill-pilot/store/' + name)
+            elif directory.exists():
+                rmtree(directory)
+        for name in names:
+            rel_state = '.skill-pilot/store/.skill-pilot-state/' + name + '.json'
+            state_file = checked(store / '.skill-pilot-state' / (name + '.json'))
+            if rel_state in before_members:
+                extract_prefix(rel_state)
+            else:
+                state_file.unlink(missing_ok=True)
+        state_dir = store / '.skill-pilot-state'
+        if state_dir.is_dir():
+            try:
+                state_dir.rmdir()
+            except OSError:
+                pass
         if not later:
             projects.reverse(home, record['backup_id'])
             # Exact root/config/base restoration, keeping the new reversal commit.
@@ -1783,8 +1823,6 @@ def undo(operation_id, expected=None, home=None):
                 _discard_backup(directory, checked)
             current.clear(); current.update(before)
         else:
-            if record.get('extra_paths'):
-                raise ValueError('请先撤销后来的操作，再撤销这次飞书工具更新。')
             for name in names:
                 if name in before['skills']:
                     # A later independent operation must not leave an updated
@@ -1807,10 +1845,11 @@ def undo(operation_id, expected=None, home=None):
                     del current['skills'][name]
             reconcile_assignments(current, home, checked, [n for n in names if n in current['skills']],
                                   {n: before['skills'][n].get('entries', []) for n in names if n in before['skills']})
-        return names, [], {'_commit': github.git(store, 'rev-parse', 'HEAD'),
-                           **({'_expected_visibility': {a: state['available'] for a, state in snapshot['before'].items()}}
-                              if not later else ({'_expected_visibility': record['assignment_before']}
-                              if record.get('assignment_before') else {})),
-                           **({'_registry_bytes': before_bytes} if not later else {})}
+        return names, sorted(content_skills), {
+            '_commit_write_state': False,
+            **({'_expected_visibility': {a: state['available'] for a, state in snapshot['before'].items()}}
+               if not later else ({'_expected_visibility': record['assignment_before']}
+               if record.get('assignment_before') else {})),
+            **({'_registry_bytes': before_bytes} if not later else {})}
     return _run(home, registry, agents, expected or revision(home, agents), '撤销：' + record['message'], mutate,
                 operation_id, extra_paths=record.get('extra_paths'))
