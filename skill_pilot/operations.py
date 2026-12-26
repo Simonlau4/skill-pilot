@@ -19,7 +19,7 @@ from pathlib import Path
 from . import codex_config, plugin_skills, profiles, projects
 from .scan import SKIP_CONTENT, content_digest, metadata, scan_root, tokens, disabled_rules, read_disabled, is_disabled
 from .store import (PROJECT, _restore, backup, backup_kind, check_links, git_tree, guard, physical_state, remove,
-                    target_home, transaction, write_allowed, write_json)
+                    target_home, transaction, write_allowed, write_json, write_json_atomic)
 from .sync import (assignment_entries, reconcile_assignments, visibility, cell_notes, notes,
                    external_disable_rules, externally_disabled, effective_assignments, disabled_lists,
                    reuse_directory_lookups)
@@ -710,7 +710,110 @@ def _snapshot(home, agents, checked, extra_paths=None, preserve_paths=None, *, r
                          for copies in entries(home, external, digest=False).values() for s in copies)
     return backup(home, {'roots': roots + profiles.config_paths(home, agents) + ['.skill-pilot/logs'] + (extra_paths or []),
                          'plan_id': revision(home, agents) if plan_id is None else plan_id,
-                         'before': visibility(home), 'protected': sorted(protected)}, checked, kind='operation')
+                         'before': visibility(home), 'protected': sorted(protected)}, checked,
+                  kind='operation', in_progress=True)
+
+
+def _has_unrestored_copies(directory):
+    copies = directory / 'project_copies'
+    if not copies.is_dir():
+        return False
+    for base, dirs, files in os.walk(copies, followlinks=False):
+        if files:
+            return True
+        for name in dirs:
+            if (Path(base) / name).is_symlink():
+                return True
+    return False
+
+
+def _snapshot_log_names(tar_path):
+    import tarfile
+    with tarfile.open(tar_path) as archive:
+        return {
+            Path(member.name).name
+            for member in archive.getmembers()
+            if member.name.startswith('.skill-pilot/logs/') and member.name.endswith('.json')
+        }
+
+
+def _reconcile_in_lock(home, checked):
+    backups_root = home / '.skill-pilot/backups'
+    if not backups_root.is_dir():
+        return
+    records = history(home)
+    all_logged = {r['backup_id'] for r in records if r.get('backup_id')}
+    logs_dir = home / '.skill-pilot/logs'
+    current_logs = {p.name for p in logs_dir.glob('*.json')} if logs_dir.is_dir() else set()
+    for directory in sorted(backups_root.iterdir(), key=lambda p: p.name, reverse=True):
+        if (not re.fullmatch(r'[0-9]{8}T[0-9]{12}', directory.name) or not directory.is_dir()
+                or not (directory / 'manifest.json').is_file()):
+            continue
+        try:
+            manifest = json.loads((directory / 'manifest.json').read_text())
+        except Exception:
+            continue
+        if not isinstance(manifest, dict) or manifest.get('in_progress') is not True:
+            continue
+        backup_id = directory.name
+        if backup_id in all_logged:
+            manifest.pop('in_progress', None)
+            try:
+                write_json_atomic(directory / 'manifest.json', manifest, checked)
+            except (OSError, ValueError):
+                logging.getLogger(__name__).warning('已提交备份 %s 的进行中标记没能清除。', backup_id)
+            continue
+        def _mark_preserved():
+            manifest['preserve'] = True
+            manifest.pop('in_progress', None)
+            try:
+                write_json_atomic(directory / 'manifest.json', manifest, checked)
+            except (OSError, ValueError):
+                logging.getLogger(__name__).warning('中断备份 %s 没能写入保留标记，请先手动核对。', backup_id)
+        try:
+            tar_path = directory / 'files.tar'
+            if not tar_path.is_file() or (current_logs - _snapshot_log_names(tar_path)):
+                _mark_preserved()
+                logging.getLogger(__name__).warning('中断事务 %s 无法安全回退，已保留原件备份。', backup_id)
+                continue
+            projects.reverse(home, backup_id, rollback=True)
+            _restore(home, backup_id, checked)
+        except Exception:
+            _mark_preserved()
+            logging.getLogger(__name__).warning('上次中断的操作 %s 没能自动恢复，已保留原件备份。', backup_id)
+            continue
+        if _has_unrestored_copies(directory):
+            _mark_preserved()
+            logging.getLogger(__name__).warning('上次中断的操作 %s 仍有未复原原件，已保留备份。', backup_id)
+        else:
+            _discard_backup(directory, checked)
+
+
+def reconcile_interrupted(home=None):
+    home = target_home() if home is None else Path(home).resolve()
+    if not write_allowed(home):
+        return
+    backups_root = home / '.skill-pilot/backups'
+    if not backups_root.is_dir():
+        return
+    has_pending = False
+    for directory in backups_root.iterdir():
+        manifest_path = directory / 'manifest.json'
+        if not re.fullmatch(r'[0-9]{8}T[0-9]{12}', directory.name) or not manifest_path.is_file():
+            continue
+        try:
+            if json.loads(manifest_path.read_text()).get('in_progress') is True:
+                has_pending = True
+                break
+        except Exception:
+            continue
+    if not has_pending:
+        return
+    checked = lambda p: guard(p, home)
+    checked(home / '.skill-pilot')
+    with transaction(home) as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        _reconcile_in_lock(home, checked)
 
 
 def _discard_backup(directory, checked):
@@ -721,8 +824,10 @@ def _discard_backup(directory, checked):
 
 
 def _prune_backups(home, checked):
+    records = history(home)
+    all_logged = {r['backup_id'] for r in records if r.get('backup_id')}
     groups, retained = set(), set()
-    for record in history(home):
+    for record in records:
         if record['undone'] or record.get('undo_of'):
             continue
         group = ('batch', record['batch']) if record.get('batch') else ('operation', record['id'])
@@ -743,7 +848,12 @@ def _prune_backups(home, checked):
         except Exception:
             logging.getLogger(__name__).warning('备份 %s 的说明没能读出，已原样保留并跳过。', directory.name)
             continue
-        if directory.name not in retained and kind != 'organize' and not manifest.get('preserve'):
+        unknown_modern = manifest.get('kind') == 'operation' and directory.name not in all_logged
+        unrestored_copies = directory.name not in all_logged and (
+            (directory / 'project_changes.json').is_file() or _has_unrestored_copies(directory)
+        )
+        if (directory.name not in retained and kind != 'organize' and not manifest.get('preserve') and
+                not manifest.get('in_progress') and not unknown_modern and not unrestored_copies):
             _discard_backup(directory, checked)
 
 
@@ -804,6 +914,7 @@ def _run(home, registry, agents, expected, message, mutation, undo_of=None, extr
     checked(home / '.skill-pilot')
     with transaction(home) as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
+        _reconcile_in_lock(home, checked)
         current_rev = None
         if callable(expected):
             registry = expected()
@@ -872,18 +983,27 @@ def _run(home, registry, agents, expected, message, mutation, undo_of=None, extr
             if result.get('_bundled_version'):
                 record['bundled_version'] = result.pop('_bundled_version')
             write_json(home / '.skill-pilot/logs' / (commit + '.json'), record, checked)
+            snapshot.pop('in_progress', None)
+            try:
+                write_json_atomic(home / '.skill-pilot/backups' / snapshot['backup_id'] / 'manifest.json', snapshot, checked)
+            except (OSError, ValueError):
+                logging.getLogger(__name__).warning('备份状态没能更新，将在下次操作时自动对账。')
         except Exception as error:
+            backup_dir = home / '.skill-pilot/backups' / snapshot['backup_id']
             try:
                 projects.reverse(home, snapshot['backup_id'], rollback=True)
                 _restore(home, snapshot['backup_id'], checked)
+                if _has_unrestored_copies(backup_dir):
+                    raise ValueError('项目原件尚未复原，已保留备份。')
             except Exception as rollback:
                 snapshot['preserve'] = True
+                snapshot.pop('in_progress', None)
                 try:
-                    write_json(home / '.skill-pilot/backups' / snapshot['backup_id'] / 'manifest.json', snapshot, checked)
+                    write_json_atomic(backup_dir / 'manifest.json', snapshot, checked)
                 except (OSError, ValueError):
                     logging.getLogger(__name__).warning('恢复失败的备份没能写入保留标记，请先用备份还原。')
                 raise RollbackError('这项操作没能完全恢复，后续更新已停止，请先用备份还原。') from rollback
-            _discard_backup(home / '.skill-pilot/backups' / snapshot['backup_id'], checked)
+            _discard_backup(backup_dir, checked)
             if isinstance(error, ValueError):
                 raise
             raise ValueError('操作没能完成，已经自动恢复原样。') from error
@@ -928,6 +1048,7 @@ def _project_assignment(changes, home, registry, agents, review_external):
 
 
 def apply_assign(changes, expected=None, confirmed=False, home=None, recheck=False, review_check=None, *, confirm_external=False, review_external=False):
+    reconcile_interrupted(home)
     home, registry, agents = load(home)
     guard(home / '.skill-pilot', home)
     # CLI callers use the same observed starting state as dashboard jobs.

@@ -677,6 +677,7 @@ def resolve_copy(home, project, entry, *, choice='keep', confirmed=False, expect
     from .scan import SKIP_CONTENT, content_digest
     from .web.server import compare_files
 
+    operations.reconcile_interrupted(home)
     home, registry, agents = operations.load(home)
     rows = load(home)
     row = find(rows, project)
