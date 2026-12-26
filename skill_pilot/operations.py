@@ -19,7 +19,7 @@ from pathlib import Path
 from . import codex_config, plugin_skills, profiles, projects
 from .scan import SKIP_CONTENT, content_digest, metadata, scan_root, tokens, disabled_rules, read_disabled, is_disabled
 from .store import (PROJECT, _restore, backup, backup_kind, check_links, git_tree, guard, physical_state, remove,
-                    target_home, transaction, write_allowed, write_json)
+                    target_home, transaction, write_allowed, write_json, write_json_atomic)
 from .sync import (assignment_entries, reconcile_assignments, visibility, cell_notes, notes,
                    external_disable_rules, externally_disabled, effective_assignments, disabled_lists,
                    reuse_directory_lookups)
@@ -710,7 +710,135 @@ def _snapshot(home, agents, checked, extra_paths=None, preserve_paths=None, *, r
                          for copies in entries(home, external, digest=False).values() for s in copies)
     return backup(home, {'roots': roots + profiles.config_paths(home, agents) + ['.skill-pilot/logs'] + (extra_paths or []),
                          'plan_id': revision(home, agents) if plan_id is None else plan_id,
-                         'before': visibility(home), 'protected': sorted(protected)}, checked, kind='operation')
+                         'before_store_state': physical_state(home / '.skill-pilot/store'),
+                         'before': visibility(home), 'protected': sorted(protected)}, checked,
+                  kind='operation', in_progress=True)
+
+
+def _has_unrestored_copies(directory):
+    copies = directory / 'project_copies'
+    if not copies.is_dir():
+        return False
+    for base, dirs, files in os.walk(copies, followlinks=False):
+        if files:
+            return True
+        for name in dirs:
+            if (Path(base) / name).is_symlink():
+                return True
+    return False
+
+
+def _matches_pre_operation_state(home, manifest):
+    before_revision = manifest.get('plan_id')
+    before_store_state = manifest.get('before_store_state')
+    if not isinstance(before_revision, str) or not before_revision:
+        return False
+    if not isinstance(before_store_state, str) or not before_store_state:
+        return False
+    try:
+        _, _, current_agents = load(home)
+        if revision(home, current_agents) != before_revision:
+            return False
+        if physical_state(home / '.skill-pilot/store') != before_store_state:
+            return False
+    except Exception:
+        return False
+    return True
+
+
+def _reconcile_in_lock(home, checked):
+    backups_root = home / '.skill-pilot/backups'
+    if not backups_root.is_dir():
+        return False
+    pending = []
+    for directory in sorted(backups_root.iterdir(), key=lambda p: p.name, reverse=True):
+        if (not re.fullmatch(r'[0-9]{8}T[0-9]{12}', directory.name) or not directory.is_dir()
+                or not (directory / 'manifest.json').is_file()):
+            continue
+        try:
+            manifest = json.loads((directory / 'manifest.json').read_text())
+        except Exception:
+            continue
+        if isinstance(manifest, dict) and manifest.get('in_progress') is True:
+            pending.append((directory, manifest))
+    if not pending:
+        return False
+    try:
+        records = history(home)
+    except Exception:
+        logging.getLogger(__name__).warning('日志暂不可读，已保留进行中事务备份，待日志恢复后对账。')
+        return False
+    all_logged = {r['backup_id'] for r in records if r.get('backup_id')}
+    changed = False
+    for directory, manifest in pending:
+        backup_id = directory.name
+        if backup_id in all_logged:
+            manifest.pop('in_progress', None)
+            manifest.pop('preserve', None)
+            manifest.pop('before_store_state', None)
+            try:
+                write_json_atomic(directory / 'manifest.json', manifest, checked)
+            except (OSError, ValueError):
+                logging.getLogger(__name__).warning('已提交备份 %s 的进行中标记没能清除。', backup_id)
+            changed = True
+            continue
+        def _mark_preserved():
+            manifest['preserve'] = True
+            manifest.pop('in_progress', None)
+            manifest.pop('before_store_state', None)
+            try:
+                write_json_atomic(directory / 'manifest.json', manifest, checked)
+            except (OSError, ValueError):
+                logging.getLogger(__name__).warning('中断备份 %s 没能写入保留标记，请先手动核对。', backup_id)
+        try:
+            outcome = projects.recover_interrupted(home, backup_id)
+        except Exception:
+            _mark_preserved()
+            logging.getLogger(__name__).warning('上次中断的操作 %s 没能自动恢复，已保留原件备份。', backup_id)
+            changed = True
+            continue
+        can_discard = (
+            not _has_unrestored_copies(directory) and
+            (outcome['clean'] if outcome['moved_copy'] else True) and
+            _matches_pre_operation_state(home, manifest)
+        )
+        if can_discard:
+            _discard_backup(directory, checked)
+        else:
+            _mark_preserved()
+            if outcome['moved_copy']:
+                logging.getLogger(__name__).warning('上次中断的操作 %s 已放回项目原件，其他改动未回退并已保留备份。', backup_id)
+            else:
+                logging.getLogger(__name__).warning('上次中断的操作 %s 未自动回退，已保留备份供核对。', backup_id)
+        changed = True
+    return changed
+
+
+def reconcile_interrupted(home=None):
+    home = target_home() if home is None else Path(home).resolve()
+    if not write_allowed(home):
+        return False
+    backups_root = home / '.skill-pilot/backups'
+    if not backups_root.is_dir():
+        return False
+    has_pending = False
+    for directory in backups_root.iterdir():
+        manifest_path = directory / 'manifest.json'
+        if not re.fullmatch(r'[0-9]{8}T[0-9]{12}', directory.name) or not manifest_path.is_file():
+            continue
+        try:
+            if json.loads(manifest_path.read_text()).get('in_progress') is True:
+                has_pending = True
+                break
+        except Exception:
+            continue
+    if not has_pending:
+        return False
+    checked = lambda p: guard(p, home)
+    checked(home / '.skill-pilot')
+    with transaction(home) as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        return _reconcile_in_lock(home, checked)
 
 
 def _discard_backup(directory, checked):
@@ -721,8 +849,10 @@ def _discard_backup(directory, checked):
 
 
 def _prune_backups(home, checked):
+    records = history(home)
+    all_logged = {r['backup_id'] for r in records if r.get('backup_id')}
     groups, retained = set(), set()
-    for record in history(home):
+    for record in records:
         if record['undone'] or record.get('undo_of'):
             continue
         group = ('batch', record['batch']) if record.get('batch') else ('operation', record['id'])
@@ -743,7 +873,12 @@ def _prune_backups(home, checked):
         except Exception:
             logging.getLogger(__name__).warning('备份 %s 的说明没能读出，已原样保留并跳过。', directory.name)
             continue
-        if directory.name not in retained and kind != 'organize' and not manifest.get('preserve'):
+        unknown_modern = manifest.get('kind') == 'operation' and directory.name not in all_logged
+        unrestored_copies = directory.name not in all_logged and (
+            (directory / 'project_changes.json').is_file() or _has_unrestored_copies(directory)
+        )
+        if (directory.name not in retained and kind != 'organize' and not manifest.get('preserve') and
+                not manifest.get('in_progress') and not unknown_modern and not unrestored_copies):
             _discard_backup(directory, checked)
 
 
@@ -777,15 +912,20 @@ def _activated_agents(before_vis, after_vis, managed_agents):
     return affected
 
 
-def _commit(home, registry, names, content_names, message):
+def _commit(home, registry, names, content_names, message, *, write_state=True):
     store = home / '.skill-pilot/store'
     present = [name for name in names if name in registry['skills']]
-    for name in present:
-        write_json(store / '.skill-pilot-state' / (name + '.json'), registry['skills'][name], lambda p: guard(p, home))
-    paths = ['.skill-pilot-state/' + n + '.json' for n in present] + list(content_names)
+    if write_state:
+        for name in present:
+            write_json(store / '.skill-pilot-state' / (name + '.json'), registry['skills'][name], lambda p: guard(p, home))
+    state_paths = ['.skill-pilot-state/' + n + '.json' for n in names]
+    existing_state = [p for p in state_paths if (store / p).exists()]
+    existing_content = [name for name in content_names if (store / name).exists()]
+    paths = existing_state + existing_content
     if not (store / '.git').exists():
         github.git(store, 'init', '-q')
-    deleted = ['.skill-pilot-state/' + n + '.json' for n in names if n not in registry['skills']]
+    deleted = [p for p in state_paths if not (store / p).exists()]
+    deleted += [name for name in content_names if not (store / name).exists()]
     if deleted:
         paths += github.git(store, 'ls-files', '-z', '--', *deleted).split('\0')[:-1]
     if paths:
@@ -804,6 +944,7 @@ def _run(home, registry, agents, expected, message, mutation, undo_of=None, extr
     checked(home / '.skill-pilot')
     with transaction(home) as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
+        _reconcile_in_lock(home, checked)
         current_rev = None
         if callable(expected):
             registry = expected()
@@ -842,7 +983,9 @@ def _run(home, registry, agents, expected, message, mutation, undo_of=None, extr
                 write_json(home / '.skill-pilot/registry.json', registry, checked)
             else:
                 checked(home / '.skill-pilot/registry.json').write_bytes(original_registry)
-            commit = result.pop('_commit', None) or _commit(home, registry, names, content, message)
+            commit_write_state = result.pop('_commit_write_state', True)
+            commit = result.pop('_commit', None) or _commit(home, registry, names, content, message,
+                                                            write_state=commit_write_state)
             agents_changed = result.pop('_agents_changed', False)
             involved = sorted({a for n in names for a in registry['skills'].get(n, {}).get('assigned_agents', [])} |
                               {a for n in names for a in previous_disk['skills'].get(n, {}).get('assigned_agents', [])})
@@ -851,10 +994,13 @@ def _run(home, registry, agents, expected, message, mutation, undo_of=None, extr
                                   ({result['agent']} if result.get('agent') else set()))
             new_session = ([] if undo_of is not None else
                            profiles.new_session_agents(_activated_agents(before_vis, after_vis, agents), home))
+            content_skills = sorted(set(content))
             record = {'id': commit, 'time': datetime.now(timezone.utc).isoformat(), 'message': message,
                       'agents': involved,
                       'new_session_agents': new_session,
                       'backup_id': snapshot['backup_id'], 'skills': names, 'undo_of': undo_of,
+                      'content_skills': content_skills,
+                      'after_content_state': {n: physical_state(home / '.skill-pilot/store' / n) for n in content_skills},
                       'after_revision': revision(home, agents),
                       'extra_paths': extra_paths or [],
                       'extra_state': {p: physical_state(home / p) for p in extra_paths or []},
@@ -872,18 +1018,30 @@ def _run(home, registry, agents, expected, message, mutation, undo_of=None, extr
             if result.get('_bundled_version'):
                 record['bundled_version'] = result.pop('_bundled_version')
             write_json(home / '.skill-pilot/logs' / (commit + '.json'), record, checked)
+            snapshot.pop('in_progress', None)
+            snapshot.pop('preserve', None)
+            snapshot.pop('before_store_state', None)
+            try:
+                write_json_atomic(home / '.skill-pilot/backups' / snapshot['backup_id'] / 'manifest.json', snapshot, checked)
+            except (OSError, ValueError):
+                logging.getLogger(__name__).warning('备份状态没能更新，将在下次操作时自动对账。')
         except Exception as error:
+            backup_dir = home / '.skill-pilot/backups' / snapshot['backup_id']
             try:
                 projects.reverse(home, snapshot['backup_id'], rollback=True)
                 _restore(home, snapshot['backup_id'], checked)
+                if _has_unrestored_copies(backup_dir):
+                    raise ValueError('项目原件尚未复原，已保留备份。')
             except Exception as rollback:
                 snapshot['preserve'] = True
+                snapshot.pop('in_progress', None)
+                snapshot.pop('before_store_state', None)
                 try:
-                    write_json(home / '.skill-pilot/backups' / snapshot['backup_id'] / 'manifest.json', snapshot, checked)
+                    write_json_atomic(backup_dir / 'manifest.json', snapshot, checked)
                 except (OSError, ValueError):
                     logging.getLogger(__name__).warning('恢复失败的备份没能写入保留标记，请先用备份还原。')
                 raise RollbackError('这项操作没能完全恢复，后续更新已停止，请先用备份还原。') from rollback
-            _discard_backup(home / '.skill-pilot/backups' / snapshot['backup_id'], checked)
+            _discard_backup(backup_dir, checked)
             if isinstance(error, ValueError):
                 raise
             raise ValueError('操作没能完成，已经自动恢复原样。') from error
@@ -927,11 +1085,12 @@ def _project_assignment(changes, home, registry, agents, review_external):
     return (rows, touched, names), review, plan, before
 
 
-def apply_assign(changes, expected=None, confirmed=False, home=None, recheck=False, review_check=None, *, confirm_external=False, review_external=False):
+def apply_assign(changes, expected=None, confirmed=False, home=None, recheck=False, review_check=None, *, confirm_external=False, review_external=False, _reconciled=False):
+    auto_expected = not recheck and expected is None
     home, registry, agents = load(home)
     guard(home / '.skill-pilot', home)
     # CLI callers use the same observed starting state as dashboard jobs.
-    if not recheck and expected is None:
+    if auto_expected:
         expected = revision(home, agents)
     project_plan = None
     if any('project' in c for c in changes):
@@ -960,6 +1119,10 @@ def apply_assign(changes, expected=None, confirmed=False, home=None, recheck=Fal
     if not plan['changed'] and not (project_plan and project_plan[1]):
         return {'message': '这些改动已经完成，已与最新状态对齐。' if recheck else plan['message'],
                 'reasons': plan['reasons'], 'new_session_agents': []}
+    # 只按对账后的新状态重来一次：标记写不进去（磁盘满、没有权限）时，对账每次都会报有变化。
+    if auto_expected and not _reconciled and reconcile_interrupted(home):
+        return apply_assign(changes, None, confirmed, home, recheck, review_check,
+                            confirm_external=confirm_external, review_external=review_external, _reconciled=True)
     had_drift = any((set(before[a]) & set(registry['skills'])) !=
         {n for n, s in registry['skills'].items() if a in s['assigned_agents']} for a in agents)
     def check_current():
@@ -1542,6 +1705,25 @@ def mark_self_made(name, confirmed=False, home=None):
     return _run(home, registry, agents, expected, f'把 {name} 改成了自制，原来源是 {label}', mutate)
 
 
+def _record_content_skills(store, record, before, current):
+    if isinstance(record.get('content_skills'), list):
+        return {n for n in record['content_skills'] if isinstance(n, str)}
+    names = set(record.get('skills', []))
+    if not names:
+        return set()
+    changed = {n for n in names if (n in before['skills']) != (n in current['skills'])}
+    if (store / '.git').exists():
+        try:
+            diff_paths = github.git(store, 'diff-tree', '--no-commit-id', '--name-only', '-r', record['id']).splitlines()
+        except ValueError:
+            return set(names)
+        for path in diff_paths:
+            head = path.split('/', 1)[0]
+            if head in names:
+                changed.add(head)
+    return changed
+
+
 def undo(operation_id, expected=None, home=None):
     home, registry, agents = load(home)
     guard(home / '.skill-pilot', home)
@@ -1595,6 +1777,7 @@ def undo(operation_id, expected=None, home=None):
     with tarfile.open(before_file) as archive:
         before_bytes = archive.extractfile('.skill-pilot/registry.json').read()
         before = json.loads(before_bytes)
+        before_members = set(archive.getnames())
     def mutate(current, checked):
         store = home / '.skill-pilot/store'
         later = [r for r in history(home) if r['time'] > record['time'] and not r.get('undone') and not r.get('undo_of')]
@@ -1606,36 +1789,46 @@ def undo(operation_id, expected=None, home=None):
             raise ValueError('这次分配保留了已有的外部调整，请先撤销后来的操作，再撤销这次分配。')
         if later and (record.get('agents_changed') or any(r.get('agents_changed') for r in later)):
             raise ValueError('后来的操作涉及 Agent 接入或退出，请先撤销后来的操作。文件没有改动。')
+        if later and record.get('extra_paths'):
+            raise ValueError('请先撤销后来的操作，再撤销这次飞书工具更新。')
         if any(set(record['skills']) & set(r['skills']) for r in later):
             raise ValueError('后来的操作涉及同一个技能，请先撤销后来的操作。文件没有改动。')
         if any(physical_state(home / p) != state for p, state in record.get('extra_state', {}).items()):
             raise ValueError('本次操作涉及的目录又有变化，请先核对，再撤销。')
         if not later and record.get('after_revision') != revision(home, agents):
             raise ValueError('这次操作后出现了外部改动，请先核对这些变化，再撤销。文件没有改动。')
-        try:
-            # Removing an unregistered alias can leave the tracked store unchanged.
-            if ((record.get('agents_changed') and not record['skills']) or
-                    not github.git(store, 'diff-tree', '--no-commit-id', '--name-only', '-r', operation_id)):
-                _commit(home, current, [], [], '撤销：' + record['message'])
-            else:
-                github.git(store, '-c', 'user.name=Skill Pilot', '-c', 'user.email=local@skill-pilot.invalid',
-                           '-c', 'commit.gpgsign=false', 'revert', '--no-edit', operation_id)
-        except ValueError as error:
-            try:
-                github.git(store, 'revert', '--abort')
-            except ValueError:
-                pass
-            raise ValueError('后来的操作与这次改动重叠，请先撤销后来的操作。文件已恢复原样。') from error
         names = record['skills']
-        # The user may have edited these files without recording an operation.
-        # Reverting the commit alone would restore the last committed copy and
-        # lose those edits; recover the exact pre-operation copy from backup.
-        for name in names:
+        content_skills = _record_content_skills(store, record, before, current)
+        after_content_state = record.get('after_content_state') if isinstance(record.get('after_content_state'), dict) else {}
+        for name in sorted(content_skills):
+            if name in after_content_state:
+                if physical_state(store / name) != after_content_state[name]:
+                    raise ValueError('这次操作后该技能的文件被手动改过，无法安全撤销。文件没有改动。')
+            elif (store / '.git').exists():
+                if github.git(store, 'status', '--porcelain', '--', name).strip():
+                    raise ValueError('这次操作后该技能的文件被手动改过，无法安全撤销。文件没有改动。')
+        # 只按操作实际改动范围恢复正文；只改分配的操作不回写技能目录。
+        for name in sorted(content_skills):
+            directory = checked(store / name)
             if name in before['skills']:
-                directory = checked(home / '.skill-pilot/store' / name)
                 if directory.exists():
                     rmtree(directory)
                 extract_prefix('.skill-pilot/store/' + name)
+            elif directory.exists():
+                rmtree(directory)
+        for name in names:
+            rel_state = '.skill-pilot/store/.skill-pilot-state/' + name + '.json'
+            state_file = checked(store / '.skill-pilot-state' / (name + '.json'))
+            if rel_state in before_members:
+                extract_prefix(rel_state)
+            else:
+                state_file.unlink(missing_ok=True)
+        state_dir = store / '.skill-pilot-state'
+        if state_dir.is_dir():
+            try:
+                state_dir.rmdir()
+            except OSError:
+                pass
         if not later:
             projects.reverse(home, record['backup_id'])
             # Exact root/config/base restoration, keeping the new reversal commit.
@@ -1662,8 +1855,6 @@ def undo(operation_id, expected=None, home=None):
                 _discard_backup(directory, checked)
             current.clear(); current.update(before)
         else:
-            if record.get('extra_paths'):
-                raise ValueError('请先撤销后来的操作，再撤销这次飞书工具更新。')
             for name in names:
                 if name in before['skills']:
                     # A later independent operation must not leave an updated
@@ -1686,10 +1877,11 @@ def undo(operation_id, expected=None, home=None):
                     del current['skills'][name]
             reconcile_assignments(current, home, checked, [n for n in names if n in current['skills']],
                                   {n: before['skills'][n].get('entries', []) for n in names if n in before['skills']})
-        return names, [], {'_commit': github.git(store, 'rev-parse', 'HEAD'),
-                           **({'_expected_visibility': {a: state['available'] for a, state in snapshot['before'].items()}}
-                              if not later else ({'_expected_visibility': record['assignment_before']}
-                              if record.get('assignment_before') else {})),
-                           **({'_registry_bytes': before_bytes} if not later else {})}
+        return names, sorted(content_skills), {
+            '_commit_write_state': False,
+            **({'_expected_visibility': {a: state['available'] for a, state in snapshot['before'].items()}}
+               if not later else ({'_expected_visibility': record['assignment_before']}
+               if record.get('assignment_before') else {})),
+            **({'_registry_bytes': before_bytes} if not later else {})}
     return _run(home, registry, agents, expected or revision(home, agents), '撤销：' + record['message'], mutate,
                 operation_id, extra_paths=record.get('extra_paths'))

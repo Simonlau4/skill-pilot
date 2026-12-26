@@ -79,9 +79,16 @@ class ProjectsWebTests(unittest.TestCase):
         apply = {**body, 'confirmed': True, 'revision': preview['revision']}
         path = own / 'SKILL.md'
         path.write_text(path.read_text(encoding='utf-8') + 'changed\n', encoding='utf-8')
-        self.call('/api/projects/copy/apply', apply, code=409)
+        def items(revision):
+            return {'project': project['id'], 'confirmed': True,
+                    'items': [{'entry': body['entry'], 'choice': 'project', 'revision': revision}]}
+        self.call('/api/projects/copy/apply', items(preview['revision']), code=409)
         fresh = self.call('/api/projects/copy/preview', body)
-        self.call('/api/projects/copy/apply', {**apply, 'revision': fresh['revision']})
+        # 升级前打开的旧页面一项一项提交，超过 10 份会清掉最早的原件：不收，请他刷新。
+        refused = self.call('/api/projects/copy/apply', {**apply, 'revision': fresh['revision']}, code=409)
+        self.assertIn('刷新', refused['error'])
+        self.assertFalse(own.is_symlink())
+        self.call('/api/projects/copy/apply', items(fresh['revision']))
         self.assertTrue(own.is_symlink())
         self.assertIn('changed', (self.target / 'SKILL.md').read_text(encoding='utf-8'))
 

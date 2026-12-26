@@ -126,6 +126,85 @@ class LabelsTests(unittest.TestCase):
         self.assertNotIn(KEY, path.read_text())
         self.assertEqual(list(path.parent.glob('.settings.json.*')), [])
 
+    def test_key_is_bound_to_provider_and_origin_and_refuses_remote_http(self):
+        with patch.dict(os.environ, {'HOME': str(self.home), 'SKILL_PILOT_HOME': str(self.home), 'SKILL_PILOT_READ_ONLY': '0'}):
+            temporary = Path(tempfile.gettempdir()).resolve()
+            self.assertTrue(self.home.is_relative_to(temporary) and self.home != temporary)
+            self.assertEqual(Path(os.environ['HOME']).resolve(), self.home)
+            self.assertEqual(store.target_home(), self.home)
+
+            other_ai = FakeAI()
+            other_thread = threading.Thread(target=other_ai.serve_forever, kwargs={'poll_interval': .01})
+            other_thread.start()
+            def close_other():
+                other_ai.release.set()
+                other_ai.shutdown()
+                other_thread.join()
+                other_ai.server_close()
+            self.addCleanup(close_other)
+
+            self.configure()
+            # 同服务商、同协议/主机/端口下改模型或路径，留空可保留原密钥
+            labels.save_settings(self.home, {
+                'provider': 'other',
+                'base_url': self.ai.url + '/extra',
+                'model': 'fixture-model-2',
+                'api_key': '',
+            })
+            self.assertEqual(labels.settings(self.home)['api_key'], KEY)
+            self.assertTrue(labels.test(self.home)['ok'])
+            self.assertEqual(self.ai.calls[-1]['authorization'], 'Bearer ' + KEY)
+
+            # 换端口、换主机、换服务商时留空或省略密钥，必须拒绝保存且零外发
+            before_saved = (self.home / '.skill-pilot/settings.json').read_text(encoding='utf-8')
+            for candidate in (
+                {'provider': 'other', 'base_url': other_ai.url, 'model': 'fixture-model', 'api_key': ''},
+                {'provider': 'other', 'base_url': other_ai.url, 'model': 'fixture-model'},
+                {'provider': 'other', 'base_url': f'http://localhost:{self.ai.server_port}/v1', 'model': 'fixture-model', 'api_key': ''},
+                {'provider': 'openai', 'base_url': self.ai.url + '/extra', 'model': 'fixture-model', 'api_key': ''},
+                {'provider': 'other', 'base_url': 'https://evil.invalid/v1', 'model': 'fixture-model', 'api_key': ''},
+            ):
+                with self.subTest(candidate=candidate), patch('skill_pilot.labels.urllib.request.OpenerDirector.open') as mocked:
+                    with self.assertRaises(ValueError):
+                        labels.save_settings(self.home, candidate)
+                    mocked.assert_not_called()
+            self.assertEqual((self.home / '.skill-pilot/settings.json').read_text(encoding='utf-8'), before_saved)
+            self.assertEqual(other_ai.calls, [])
+
+            # 明确清除密钥时允许换地址，不会保留旧密钥
+            labels.save_settings(self.home, {'provider': 'other', 'base_url': other_ai.url, 'model': 'fixture-model', 'clear_key': True})
+            self.assertFalse(labels.public_settings(self.home)['llm']['has_key'])
+            self.assertEqual(other_ai.calls, [])
+
+            # 远程 HTTPS 保存后，降级成明文 HTTP 且留空，必须拒绝且零请求
+            https_cfg = {'provider': 'deepseek', 'base_url': 'https://api.example.invalid/v1', 'model': 'm1', 'api_key': KEY}
+            labels.save_settings(self.home, https_cfg)
+            with patch('skill_pilot.labels.urllib.request.OpenerDirector.open') as mocked:
+                with self.assertRaises(ValueError):
+                    labels.save_settings(self.home, {'provider': 'deepseek', 'base_url': 'http://api.example.invalid/v1', 'model': 'm1', 'api_key': ''})
+                # 远程明文 HTTP 即使显式提供新密钥也必须拒绝
+                with self.assertRaises(ValueError):
+                    labels.save_settings(self.home, {'provider': 'deepseek', 'base_url': 'http://api.example.invalid/v1', 'model': 'm1', 'api_key': 'fixture-plain-9999'})
+                mocked.assert_not_called()
+
+            # 即使磁盘上已有旧版遗留的远程明文 HTTP + 密钥，测试连接时也必须零请求拦截
+            (self.home / '.skill-pilot/settings.json').write_text(
+                json.dumps({'llm': {'provider': 'other', 'base_url': 'http://legacy-plain.invalid/v1', 'model': 'm1', 'api_key': KEY}}) + '\n',
+                encoding='utf-8',
+            )
+            with patch('skill_pilot.labels.urllib.request.OpenerDirector.open') as mocked:
+                plain_result = labels.test(self.home)
+                self.assertFalse(plain_result['ok'])
+                mocked.assert_not_called()
+
+            # 显式填写新密钥切换到新本机服务后，只发送新密钥，绝不发送旧密钥
+            new_key = 'fixture-new-secret-9999'
+            labels.save_settings(self.home, {'provider': 'other', 'base_url': other_ai.url, 'model': 'fixture-model', 'api_key': new_key})
+            self.assertTrue(labels.test(self.home)['ok'])
+            self.assertEqual(len(other_ai.calls), 1)
+            self.assertEqual(other_ai.calls[0]['authorization'], 'Bearer ' + new_key)
+            self.assertNotIn(KEY, json.dumps(other_ai.calls))
+
     def test_settings_readonly_and_outside_link_refused(self):
         with patch.dict(os.environ, {'SKILL_PILOT_READ_ONLY': '1'}):
             with self.assertRaisesRegex(ValueError, '只读'):
@@ -400,6 +479,22 @@ class LabelsTests(unittest.TestCase):
         self.ai.replies = ['{"skills": {}}']
         self.assertEqual(self.run_labels()['error'], labels.PARSE_ERROR)
 
+    def test_plain_local_service_is_reached_directly_even_with_a_proxy(self):
+        # 系统配了 HTTP 代理、又没把本机地址排除时，明文密钥不能先交给代理。
+        self.configure()
+        proxy = FakeAI()
+        threading.Thread(target=proxy.serve_forever, daemon=True).start()
+        self.addCleanup(proxy.server_close)
+        self.addCleanup(proxy.shutdown)
+        address = f'http://127.0.0.1:{proxy.server_port}'
+        self.ai.replies = ['{"ok": true}']
+        with patch('urllib.request.getproxies', return_value={'http': address}), \
+                patch('urllib.request.proxy_bypass', return_value=False):
+            result = labels.test(self.home)
+        self.assertEqual(proxy.calls, [])
+        self.assertEqual(len(self.ai.calls), 1)
+        self.assertTrue(result['ok'], result)
+
     def test_fake_home_skips_settings_even_through_link_dependencies(self):
         self.configure()
         spec = importlib.util.spec_from_file_location('fake_home', Path(__file__).resolve().parents[1] / 'scripts/make-fake-home.py')
@@ -565,3 +660,57 @@ class SettingsWebTests(unittest.TestCase):
         self.assertTrue(table['groups'])
         self.assertEqual(self.request('/api/settings/llm', {**self.config, 'clear_key': True})[0], 200)
         self.assertFalse(self.request('/api/settings')[1]['llm']['has_key'])
+
+    def test_http_switching_target_with_blank_key_never_sends_old_key_and_new_key_sends_only_new(self):
+        with patch.dict(os.environ, {'HOME': str(self.home), 'SKILL_PILOT_HOME': str(self.home), 'SKILL_PILOT_READ_ONLY': '0'}):
+            temporary = Path(tempfile.gettempdir()).resolve()
+            self.assertTrue(self.home.is_relative_to(temporary) and self.home != temporary)
+            self.assertEqual(Path(os.environ['HOME']).resolve(), self.home)
+            self.assertEqual(store.target_home(), self.home)
+
+            other_ai = FakeAI()
+            other_thread = threading.Thread(target=other_ai.serve_forever, kwargs={'poll_interval': .01})
+            other_thread.start()
+            def close_other():
+                other_ai.release.set()
+                other_ai.shutdown()
+                other_thread.join()
+                other_ai.server_close()
+            self.addCleanup(close_other)
+
+            self.assertEqual(self.request('/api/settings/llm', self.config)[0], 200)
+            status, body = self.request('/api/settings/llm', {
+                'provider': 'other',
+                'base_url': other_ai.url,
+                'model': 'fixture-model',
+                'api_key': '',
+            })
+            self.assertEqual(status, 409, body)
+            self.assertEqual(other_ai.calls, [])
+            self.assertEqual(self.request('/api/settings')[1]['llm']['base_url'], self.ai.url)
+
+            # 模拟远程明文 HTTP 保存被拒绝且零请求
+            with patch.object(labels, 'completion') as mocked:
+                status, body = self.request('/api/settings/llm', {
+                    'provider': 'other',
+                    'base_url': 'http://remote-http.invalid/v1',
+                    'model': 'fixture-model',
+                    'api_key': 'fixture-remote-plain-8888',
+                })
+                self.assertEqual(status, 409, body)
+                mocked.assert_not_called()
+
+            # 显式传入新密钥后，保存到新地址并测试，只发送新密钥
+            new_key = 'fixture-new-http-7777'
+            self.assertEqual(self.request('/api/settings/llm', {
+                'provider': 'other',
+                'base_url': other_ai.url,
+                'model': 'fixture-model',
+                'api_key': new_key,
+            })[0], 200)
+            test_status, test_result = self.request('/api/settings/llm/test', {})
+            self.assertEqual(test_status, 200, test_result)
+            self.assertTrue(test_result['ok'], test_result)
+            self.assertEqual(len(other_ai.calls), 1)
+            self.assertEqual(other_ai.calls[0]['authorization'], 'Bearer ' + new_key)
+            self.assertNotIn(KEY, json.dumps(other_ai.calls))

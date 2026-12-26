@@ -262,6 +262,23 @@ def write_json(path, value, checked):
     checked(path).write_text(json.dumps(value, ensure_ascii=False, indent=2) + "\n")
 
 
+def write_json_atomic(path, value, checked):
+    target = checked(path)
+    checked(target.parent).mkdir(parents=True, exist_ok=True)
+    scratch = None
+    try:
+        with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=target.parent, delete=False) as stream:
+            scratch = checked(Path(stream.name))
+            json.dump(value, stream, ensure_ascii=False, indent=2)
+            stream.write("\n")
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(scratch, target)
+    finally:
+        if scratch is not None:
+            scratch.unlink(missing_ok=True)
+
+
 def backup_kind(manifest):
     if "kind" in manifest:
         return manifest["kind"]
@@ -280,7 +297,7 @@ def backups(home=None):
     return [m for m in manifests if backup_kind(m) == "organize"]
 
 
-def backup(home, plan, checked, kind="organize"):
+def backup(home, plan, checked, kind="organize", *, in_progress=False):
     backup_id = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%f")
     directory = checked(home / ".skill-pilot/backups" / backup_id)
     directory.mkdir(parents=True)
@@ -322,6 +339,11 @@ def backup(home, plan, checked, kind="organize"):
     manifest = {"backup_id": backup_id, "kind": kind, "home": str(home), "plan_id": plan["plan_id"], "paths": paths,
                 "existing": [r for r in paths if (home / r).exists() or (home / r).is_symlink()],
                 "before": plan["before"], "protected": protected}
+    if in_progress:
+        manifest["in_progress"] = True
+        manifest["preserve"] = True  # 旧版不认识上一行，只认这个；没做完就退回旧版，也不会清掉原件
+        if isinstance(plan.get("before_store_state"), str):
+            manifest["before_store_state"] = plan["before_store_state"]
     with tarfile.open(checked(directory / "files.tar"), "w", dereference=False) as archive:
         def included(info):
             if info.name in protected_set or info.name.startswith(protected_tar_prefixes):
@@ -338,7 +360,7 @@ def backup(home, plan, checked, kind="organize"):
             return info
         for relative in manifest["existing"]:
             archive.add(home / relative, arcname=relative, filter=included)
-    write_json(directory / "manifest.json", manifest, checked)
+    write_json_atomic(directory / "manifest.json", manifest, checked)
     return manifest
 
 
