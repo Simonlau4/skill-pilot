@@ -379,6 +379,121 @@ class AdditionalOperationsTests(unittest.TestCase):
         self.assertNotIn('grilling',visible['claude']['available'])
         self.assertIn('other',visible['antigravity']['available'])
 
+    def test_nonlatest_assignment_undo_preserves_later_manual_edits(self):
+        cases = ('add_file', 'edit_file', 'chmod_file') if os.name != 'nt' else ('add_file', 'edit_file')
+        for kind in cases:
+            with self.subTest(kind=kind):
+                fixture = OperationsTests()
+                fixture.setUp()
+                self.addCleanup(fixture.doCleanups)
+                home = fixture.home
+                with patch.dict(os.environ, {'HOME': str(home), 'SKILL_PILOT_HOME': str(home), 'SKILL_PILOT_READ_ONLY': '0'}):
+                    temporary = Path(tempfile.gettempdir()).resolve()
+                    self.assertTrue(home.is_relative_to(temporary) and home != temporary)
+                    self.assertEqual(Path(os.environ['HOME']).resolve(), home)
+                    self.assertEqual(store.target_home(), home)
+
+                    store_a = home / '.skill-pilot/store/grilling'
+                    if kind == 'chmod_file':
+                        tool = store_a / 'tool.sh'
+                        memo = store_a / 'memo.txt'
+                        tool.write_text('#!/bin/sh\necho ok\n', encoding='utf-8')
+                        memo.write_text('权限文件\n', encoding='utf-8')
+                        tool.chmod(0o644)
+                        memo.chmod(0o644)
+
+                    first = fixture.assign('grilling', 'claude')
+                    second = fixture.assign('other', 'antigravity')
+                    self.assertTrue(second['id'])
+
+                    if kind == 'add_file':
+                        (store_a / 'notes.md').write_text('后来手写的笔记\n', encoding='utf-8')
+                    elif kind == 'edit_file':
+                        doc = store_a / 'SKILL.md'
+                        doc.write_text(doc.read_text(encoding='utf-8') + '后来手写的修改\n', encoding='utf-8')
+                    elif kind == 'chmod_file':
+                        (store_a / 'tool.sh').chmod(0o755)
+                        (store_a / 'memo.txt').chmod(0o600)
+
+                    expected_a_state = store.physical_state(store_a)
+                    rev = operations.table(home)['revision']
+                    operations.undo(first['id'], expected=rev, home=home)
+
+                    visible = visibility(home)
+                    self.assertNotIn('grilling', visible['claude']['available'])
+                    self.assertIn('other', visible['antigravity']['available'])
+                    self.assertEqual(store.physical_state(store_a), expected_a_state)
+                    if kind == 'add_file':
+                        self.assertEqual((store_a / 'notes.md').read_text(encoding='utf-8'), '后来手写的笔记\n')
+                    elif kind == 'edit_file':
+                        self.assertIn('后来手写的修改', (store_a / 'SKILL.md').read_text(encoding='utf-8'))
+                    elif kind == 'chmod_file':
+                        self.assertEqual((store_a / 'tool.sh').stat().st_mode & 0o777, 0o755)
+                        self.assertEqual((store_a / 'memo.txt').stat().st_mode & 0o777, 0o600)
+
+    def test_nonlatest_content_undo_checks_post_operation_fingerprint(self):
+        cases = ('add_file', 'edit_file', 'chmod_non_exec', 'chmod_exec', 'untouched') if os.name != 'nt' else ('add_file', 'edit_file', 'untouched')
+        for kind in cases:
+            with self.subTest(kind=kind):
+                fixture = OperationsTests()
+                fixture.setUp()
+                self.addCleanup(fixture.doCleanups)
+                home = fixture.home
+                with patch.dict(os.environ, {'HOME': str(home), 'SKILL_PILOT_HOME': str(home), 'SKILL_PILOT_READ_ONLY': '0'}):
+                    temporary = Path(tempfile.gettempdir()).resolve()
+                    self.assertTrue(home.is_relative_to(temporary) and home != temporary)
+                    self.assertEqual(Path(os.environ['HOME']).resolve(), home)
+                    self.assertEqual(store.target_home(), home)
+
+                    registry_path = home / '.skill-pilot/registry.json'
+                    registry = json.loads(registry_path.read_text(encoding='utf-8'))
+                    registry['skills']['grilling']['source'] = {'source': '自制'}
+                    registry_path.write_text(json.dumps(registry, ensure_ascii=False), encoding='utf-8')
+
+                    incoming = home / 'local_update/grilling'
+                    incoming.mkdir(parents=True)
+                    (incoming / 'SKILL.md').write_text('---\nname: grilling\ndescription: 示例技能\n---\n本地更新后的正文\n', encoding='utf-8')
+                    tool = incoming / 'tool.sh'
+                    memo = incoming / 'memo.txt'
+                    tool.write_text('#!/bin/sh\necho v2\n', encoding='utf-8')
+                    memo.write_text('版本2\n', encoding='utf-8')
+                    if os.name != 'nt':
+                        tool.chmod(0o644)
+                        memo.chmod(0o644)
+
+                    first = operations.update_local('grilling', incoming, home=home, confirmed=True)
+                    second = fixture.assign('other', 'antigravity')
+                    self.assertTrue(second['id'])
+
+                    store_a = home / '.skill-pilot/store/grilling'
+                    if kind == 'add_file':
+                        (store_a / 'notes.md').write_text('更新后又手写的笔记\n', encoding='utf-8')
+                    elif kind == 'edit_file':
+                        doc = store_a / 'SKILL.md'
+                        doc.write_text(doc.read_text(encoding='utf-8') + '更新后又手改的正文\n', encoding='utf-8')
+                    elif kind == 'chmod_non_exec':
+                        (store_a / 'memo.txt').chmod(0o600)
+                    elif kind == 'chmod_exec':
+                        (store_a / 'tool.sh').chmod(0o755)
+
+                    before_fp = fixture.fingerprint()
+                    before_a_state = store.physical_state(store_a)
+                    rev = operations.table(home)['revision']
+
+                    if kind == 'untouched':
+                        operations.undo(first['id'], expected=rev, home=home)
+                        self.assertIn('提问', (store_a / 'SKILL.md').read_text(encoding='utf-8'))
+                        self.assertNotIn('本地更新后的正文', (store_a / 'SKILL.md').read_text(encoding='utf-8'))
+                        self.assertIn('other', visibility(home)['antigravity']['available'])
+                    else:
+                        with self.assertRaises(ValueError):
+                            operations.undo(first['id'], expected=rev, home=home)
+                        self.assertEqual(store.physical_state(store_a), before_a_state)
+                        self.assertEqual(fixture.fingerprint(), before_fp)
+                        self.assertIn('other', visibility(home)['antigravity']['available'])
+                        rec = next(r for r in operations.history(home) if r['id'] == first['id'])
+                        self.assertFalse(rec['undone'])
+
     def test_skip_readonly_empty_and_broken(self):
         self.skill('.claude/skills/synced/account/official','official')
         self.skill('.codex/skills/.system/official','official')
