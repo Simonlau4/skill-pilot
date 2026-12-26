@@ -2284,7 +2284,7 @@ function gotoPlace(place) {
 
 /* ==================== 设置页：左边一列目录，右边六块连在一起（用户选的 B 版） ==================== */
 
-const SETTINGS_BLOCKS = ['ai', 'agents', 'share', 'team', 'log', 'diagnostics', 'version'];
+const SETTINGS_BLOCKS = ['ai', 'agents', 'share', 'team', 'look', 'log', 'diagnostics', 'version'];
 const prefersReducedMotion = () => matchMedia('(prefers-reduced-motion: reduce)').matches;
 matchMedia('(prefers-reduced-motion: reduce)').addEventListener('change', event => {
   if (event.matches) {
@@ -2361,6 +2361,7 @@ function renderSettings() {
   renderAgents();
   refreshSettings();
   refreshTeam();
+  renderLook();
   refreshProgramUpdate();
   refreshLog();
   renderDiagnostics();
@@ -2368,6 +2369,48 @@ function renderSettings() {
   renderMigrationStatus();
   highlightSettingsBlock(state.settingsBlock);
 }
+
+/* 节日装扮（设置页）和小宠物开关（团队页）：选项随页面一起送来；点一下立刻生效，再存到本机。 */
+const look = {festival: document.documentElement.dataset.festivalChoice, pets: document.documentElement.dataset.pets};
+const FESTIVAL_NOTES = {
+  auto: '圣诞装扮每年 12 月 18 日到 26 日自动换上，过后自动换回。',
+  christmas: '一直保持圣诞装扮，直到改回「自动」或「关闭」。',
+  off: '过节时也保持平常的样子。',
+};
+
+function renderLook() {
+  for (const button of $('festival-tabs').querySelectorAll('.seg')) {
+    button.setAttribute('aria-pressed', String(button.dataset.festivalChoice === look.festival));
+  }
+  $('festival-note').textContent = FESTIVAL_NOTES[look.festival];
+  $('look-readonly').hidden = state.table?.write_allowed !== false;
+  glideSelection($('festival-tabs'));
+}
+
+function renderPets() {
+  $('pets-switch').setAttribute('aria-checked', String(look.pets === 'on'));
+}
+
+async function pickLook(name, value) {
+  const before = look[name];
+  if (value === before) return;
+  const show = choice => { look[name] = choice; globalThis.SPPixel?.[name](choice); (name === 'pets' ? renderPets : renderLook)(); };
+  show(value);
+  if (state.table?.write_allowed === false) return;
+  try {
+    await api('/api/settings/look', {[name]: value});
+  } catch (error) {
+    if (look[name] === value) show(before);
+    toast({error_id: error.error_id, text: `这项设置没有保存：${error.message}`, tone: 'error'});
+  }
+}
+
+$('festival-tabs').addEventListener('click', event => {
+  const button = event.target.closest('.seg');
+  if (button) pickLook('festival', button.dataset.festivalChoice);
+});
+$('pets-switch').addEventListener('click', () => pickLook('pets', look.pets === 'on' ? 'off' : 'on'));
+renderPets();
 
 $('settings-nav').addEventListener('click', event => {
   const button = event.target.closest('[data-block]');
