@@ -1083,7 +1083,7 @@ def _project_assignment(changes, home, registry, agents, review_external):
     return (rows, touched, names), review, plan, before
 
 
-def apply_assign(changes, expected=None, confirmed=False, home=None, recheck=False, review_check=None, *, confirm_external=False, review_external=False):
+def apply_assign(changes, expected=None, confirmed=False, home=None, recheck=False, review_check=None, *, confirm_external=False, review_external=False, _reconciled=False):
     auto_expected = not recheck and expected is None
     home, registry, agents = load(home)
     guard(home / '.skill-pilot', home)
@@ -1117,9 +1117,10 @@ def apply_assign(changes, expected=None, confirmed=False, home=None, recheck=Fal
     if not plan['changed'] and not (project_plan and project_plan[1]):
         return {'message': '这些改动已经完成，已与最新状态对齐。' if recheck else plan['message'],
                 'reasons': plan['reasons'], 'new_session_agents': []}
-    if auto_expected and reconcile_interrupted(home):
+    # 只按对账后的新状态重来一次：标记写不进去（磁盘满、没有权限）时，对账每次都会报有变化。
+    if auto_expected and not _reconciled and reconcile_interrupted(home):
         return apply_assign(changes, None, confirmed, home, recheck, review_check,
-                            confirm_external=confirm_external, review_external=review_external)
+                            confirm_external=confirm_external, review_external=review_external, _reconciled=True)
     had_drift = any((set(before[a]) & set(registry['skills'])) !=
         {n for n, s in registry['skills'].items() if a in s['assigned_agents']} for a in agents)
     def check_current():
