@@ -741,10 +741,7 @@ def _reconcile_in_lock(home, checked):
     backups_root = home / '.skill-pilot/backups'
     if not backups_root.is_dir():
         return
-    records = history(home)
-    all_logged = {r['backup_id'] for r in records if r.get('backup_id')}
-    logs_dir = home / '.skill-pilot/logs'
-    current_logs = {p.name for p in logs_dir.glob('*.json')} if logs_dir.is_dir() else set()
+    pending = []
     for directory in sorted(backups_root.iterdir(), key=lambda p: p.name, reverse=True):
         if (not re.fullmatch(r'[0-9]{8}T[0-9]{12}', directory.name) or not directory.is_dir()
                 or not (directory / 'manifest.json').is_file()):
@@ -753,8 +750,19 @@ def _reconcile_in_lock(home, checked):
             manifest = json.loads((directory / 'manifest.json').read_text())
         except Exception:
             continue
-        if not isinstance(manifest, dict) or manifest.get('in_progress') is not True:
-            continue
+        if isinstance(manifest, dict) and manifest.get('in_progress') is True:
+            pending.append((directory, manifest))
+    if not pending:
+        return
+    try:
+        records = history(home)
+    except Exception:
+        logging.getLogger(__name__).warning('日志暂不可读，已保留进行中事务备份，待日志恢复后对账。')
+        return
+    all_logged = {r['backup_id'] for r in records if r.get('backup_id')}
+    logs_dir = home / '.skill-pilot/logs'
+    current_logs = {p.name for p in logs_dir.glob('*.json')} if logs_dir.is_dir() else set()
+    for directory, manifest in pending:
         backup_id = directory.name
         if backup_id in all_logged:
             manifest.pop('in_progress', None)
