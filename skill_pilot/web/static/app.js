@@ -11188,16 +11188,23 @@ async function openSuggestDialog(cardKey) {
     const staleHint = data.stale
       ? '<p class="row-note">提示：你修改的是较早版本，下方已与线上最新版比较。</p>' : '';
     $('store-suggest-lead').textContent = `「${data.title || data.skill_name}」将提交给 ${data.target_member_name} 审核${revText}。采纳后团队会看到你的名字。`;
-    $('store-suggest-body').innerHTML = '<p class="row-note" role="status">AI 正在整理改进说明…</p>' + staleHint + suggestFilesHtml(data.summary, data.files, data.blocked || []);
+    $('store-suggest-body').innerHTML = '<p class="row-note" role="status"></p><button class="btn btn-small" type="button" hidden>重试</button>' + staleHint + suggestFilesHtml(data.summary, data.files, data.blocked || []);
     $('store-suggest-note-wrap').hidden = false;
     $('store-suggest-submit').disabled = false;
     $('store-suggest-note').focus();
     const status = $('store-suggest-body').firstElementChild;
+    const retry = status.nextElementSibling;
     const active = () => suggestDialogState === current;
-    const job = await suggestionAi({review: current.review}, active).catch(() => ({}));
-    if (!active()) return;
-    if (job.summary && !$('store-suggest-note').value) $('store-suggest-note').value = job.summary;
-    status.textContent = job.summary ? '' : (job.message || '直接对你的 Agent 说：「帮我提这项技能的改进」。');
+    retry.onclick = async () => {
+      retry.hidden = true;
+      status.textContent = 'AI 正在整理改进说明…';
+      const job = await suggestionAi({review: current.review}, active).catch(() => ({retry: true}));
+      if (!active()) return;
+      if (job.summary && !$('store-suggest-note').value) $('store-suggest-note').value = job.summary;
+      status.textContent = job.summary ? '' : [job.message, '直接对你的 Agent 说：「帮我提这项技能的改进」。'].filter(Boolean).join(' ');
+      retry.hidden = !job.retry;
+    };
+    await retry.onclick();
   } catch (error) {
     if (suggestDialogState !== current) return;
     $('store-suggest-lead').textContent = '';

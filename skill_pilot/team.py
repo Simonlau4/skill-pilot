@@ -2455,8 +2455,9 @@ def _candidates(home, registry, member, cards):
         listed = shared.get(name)
         eligible = (kind == 'files' and not unavailable and origin.get('skip_reason') == 'self_made'
                     and name not in registry.get('external_skills', {}))
-        own_copy = (not unavailable and listed and origin['kind'] == 'team' and
-                    origin['key'] == team_hub.listing_key(member['id'], listed))
+        own_open_copy = (not unavailable and name not in registry.get('external_skills', {}) and listed and
+                         team_hub.suggestions_open(listed) and origin['kind'] == 'team' and
+                         origin['key'] == team_hub.listing_key(member['id'], listed))
         if kind in {'files', 'github'} and not unavailable and listed:
             try:
                 files, info = _files(home / '.skill-pilot/store' / name)
@@ -2480,9 +2481,9 @@ def _candidates(home, registry, member, cards):
             'kind': kind, 'listed': bool(listed), 'note': listed.get('note', '') if listed else '',
             'replaces': list(listed.get('replaces', [])) if listed else [],
             'replacement_note': listed.get('replacement_note', '') if listed else '',
-            'team_made_editable': eligible,
+            'team_made_editable': bool(eligible or own_open_copy),
             'team_made': (listed.get('team_made', True) if eligible and listed else True if eligible
-                          else bool(own_copy and team_hub.suggestions_open(listed))),
+                          else bool(own_open_copy)),
             'behind_store': behind_store,
             'changed': bool(listed and not behind_store and kind in {'files', 'github'} and (kind != 'github' or version) and
                             (not listed['source'].get('version') or version != listed['source']['version'])),
@@ -2531,7 +2532,7 @@ def listings_preview(home, skills, rejected=None, packs=None):
     team_made = {s['name']: s['team_made'] for s in skills if 'team_made' in s}
     for name, enabled in team_made.items():
         if type(enabled) is not bool or not candidates[name]['team_made_editable']:
-            raise ValueError('只有本机标为自制的技能可以设置是否开放改进建议。')
+            raise ValueError('只有本机标为自制的技能，或从商店装回的本人已开放技能，可以设置是否开放改进建议。')
     if team_made and not info['team_made_supported']:
         raise ValueError('请联系管理员更新分享站后再设置是否开放改进建议。')
     shared = _owned(cards, member['id'])

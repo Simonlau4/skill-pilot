@@ -3139,7 +3139,7 @@ class Handler(BaseHTTPRequestHandler):
             return {'summary': ''}
         with server.labels_lock:
             if server.labels_thread and server.labels_thread.is_alive():
-                return {'summary': '', 'message': '正在用 AI 整理其他内容，请稍后再试。'}
+                return {'summary': '', 'retry': True, 'message': '正在用 AI 整理其他内容，请稍后再试。'}
             job = {'id': secrets.token_urlsafe(16), 'running': True}
             server.suggestion_ai = job
             def summarize():
@@ -3164,7 +3164,7 @@ class Handler(BaseHTTPRequestHandler):
                     pass
                 finally:
                     with server.labels_lock:
-                        job.update(running=False, summary=summary)
+                        job.update(running=False, summary=summary, retry=not summary)
             server.labels_thread = threading.Thread(target=summarize, daemon=True)
             server.labels_thread.start()
             return job.copy()

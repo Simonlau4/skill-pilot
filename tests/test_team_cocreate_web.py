@@ -239,6 +239,23 @@ console.log(JSON.stringify({{html}}));
         self.assertIn('修改 1 个文件', html)
         self.assertIn('已自动拦下 1 个疑似敏感文件', html)
 
+    def test_author_can_disable_suggestions_after_installing_on_another_device(self):
+        home = self.alice_home.parent / 'second device home'
+        make_home(home, self.hub_url, self.alice['token'])
+        name = 'demo-skill'
+        key = f'team:{self.alice["id"]}:{name}'
+        team.install_named(home, key, agents=['claude'], confirmed=True)
+        before = next(c for c in team.catalog(home)['cards'] if c['key'] == key)
+        candidate = next(c for c in team.listing_candidates(home)['skills'] if c['name'] == name)
+        self.assertTrue(candidate['team_made_editable'])
+        self.assertTrue(candidate['team_made'])
+        saved, _ = team.listings_preview(home, [{'name': name, 'team_made': False}])
+        team.listings_apply(home, saved)
+        after = next(c for c in team.catalog(home)['cards'] if c['key'] == key)
+        self.assertFalse(after['listings'][0]['team_made'])
+        self.assertEqual((after['revision'], after['listings'][0]['version']),
+                         (before['revision'], before['listings'][0]['version']))
+
     def test_author_can_disable_switch_but_external_sources_cannot_enable_it(self):
         name = 'demo-skill'
         saved, _ = team.listings_preview(self.alice_home, [{'name': name, 'team_made': False}])

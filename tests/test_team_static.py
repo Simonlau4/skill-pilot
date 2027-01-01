@@ -46,6 +46,40 @@ const api = async (path, body) => {
                        '帮我提这项技能的改进', '审核团队建议'):
             self.assertIn(phrase, source)
 
+    def test_contributor_retries_ai_with_the_same_preview(self):
+        source = (STATIC / 'app.js').read_text()
+        script = block(source, 'async function openSuggestDialog(') + r'''
+const assert = require('assert').strict;
+const state = {writeAllowed: true};
+const nodes = new Map();
+const $ = id => {
+  if (!nodes.has(id)) nodes.set(id, {focus() {}, showModal() { this.open = true; }});
+  return nodes.get(id);
+};
+const status = {nextElementSibling: {}};
+$('store-suggest-body').firstElementChild = status;
+let suggestDialogState, previews = 0, requests = 0;
+const suggestFilesHtml = () => 'existing file comparison';
+const api = async () => { previews++; return {review: 'original', skill_name: 'demo'}; };
+const suggestionAi = async body => {
+  assert.deepEqual(body, {review: 'original'});
+  return ++requests === 1 ? {retry: true, message: '正在整理'} : {summary: '改了正文'};
+};
+(async () => {
+  await openSuggestDialog('demo');
+  const retry = status.nextElementSibling;
+  assert.equal(retry.hidden, false);
+  assert.match(status.textContent, /正在整理.*Agent/);
+  await retry.onclick();
+  assert.equal($('store-suggest-note').value, '改了正文');
+  assert.match($('store-suggest-body').innerHTML, /existing file comparison/);
+  assert.equal(previews, 1);
+  assert.equal(retry.hidden, true);
+})().catch(error => { console.error(error); process.exitCode = 1; });
+'''
+        result = subprocess.run(['node', '-e', script], capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+
     def test_one_click_publish_update_scope_progress_readonly_and_submission(self):
         source = (STATIC / 'app.js').read_text()
         html = (STATIC / 'index.html').read_text()
