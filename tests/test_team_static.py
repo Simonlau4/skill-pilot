@@ -45,6 +45,12 @@ assert.deepEqual([...html.matchAll(/<li>第 (\d+) 版/g)].map(m => +m[1]), [12, 
 assert.match(html, /&lt;script&gt;run\(\)&lt;\/script&gt; · &lt;img src=x&gt;参与改进/);
 assert.doesNotMatch(html, /<script>|<img/);
 assert.match(storeReleasesHtml({team_made: true, revision: 4}), /从下次发布开始记录/);
+for (const contributors of [undefined, []]) {
+  const legacy = storeReleasesHtml({team_made: true, revision: 2, contributors, listings: [{contributor_name: name}]});
+  assert.match(legacy, /共创者：&lt;img src=x&gt;/);
+  assert.match(legacy, /从下次发布开始记录/);
+  assert.doesNotMatch(legacy, /<details|<img/);
+}
 assert.equal(storeReleasesHtml({...card, team_made: false}), '');
 '''
         result = subprocess.run(['node', '-'], input=script, capture_output=True, text=True)

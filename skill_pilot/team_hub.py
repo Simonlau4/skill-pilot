@@ -1790,6 +1790,7 @@ class HubStore:
     def _catalog(self, member_id=None, skill_files=True):
         cards = {}
         members = {m['id']: {k: m[k] for k in ('id', 'name')} for m in self._members()}
+        member_names = {member['name'] for member in members.values()}
         def contributor_name(identity):
             return members.get(identity, {}).get('name', '原团队成员')
 
@@ -1803,7 +1804,8 @@ class HubStore:
                     continue
                 key = listing_key(author_id, row)
                 public_row = {**{k: v for k, v in row.items() if k not in
-                                 {'version_revisions', 'releases', 'contributor_ids', 'published_at', 'contributor_name'}},
+                                 {'version_revisions', 'releases', 'contributor_ids', 'published_at',
+                                  'contributor_id', 'contributor_name'}},
                               'team_made': suggestions_open(row)}
                 if public_row['team_made']:
                     releases = row.get('releases', [])[-10:]
@@ -1812,8 +1814,14 @@ class HubStore:
                          **({'contributor': contributor_name(release['contributor_id'])}
                             if 'contributor_id' in release else {})}
                         for release in releases]
-                    public_row['contributors'] = list(dict.fromkeys(
-                        contributor_name(identity) for identity in row.get('contributor_ids', [])))
+                    credits = [contributor_name(identity) for identity in row.get('contributor_ids', [])]
+                    if row.get('contributor_id') or row.get('contributor_name'):
+                        legacy_name = row.get('contributor_name')
+                        legacy_credit = (contributor_name(row['contributor_id']) if row.get('contributor_id') else
+                                         legacy_name if legacy_name in member_names else '原团队成员')
+                        credits.insert(0, legacy_credit)
+                        public_row['contributor_name'] = legacy_credit
+                    public_row['contributors'] = list(dict.fromkeys(credits))
                     if 'published_at' in row:
                         public_row['published_at'] = row['published_at']
                     if releases and releases[-1]['revision'] == row.get('revision') and releases[-1].get('contributor_id'):
@@ -1997,7 +2005,8 @@ class HubStore:
             new_key = listing_key(member_id, row)
             same_card = bool(previous and prev_key == new_key)
             if same_card:
-                extra.update({k: previous[k] for k in ('releases', 'contributor_ids', 'published_at') if k in previous})
+                extra.update({k: previous[k] for k in ('releases', 'contributor_ids', 'published_at',
+                                                      'contributor_id', 'contributor_name') if k in previous})
                 if previous['source'].get('version') == source.get('version') and previous.get('published_via'):
                     extra['published_via'] = previous['published_via']
             published = {**row, **extra, 'updated_at': updated_at, 'revision': revision,

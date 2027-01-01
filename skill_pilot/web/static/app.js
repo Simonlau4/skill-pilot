@@ -6073,7 +6073,7 @@ function storeVersionText(card) {
 
 function storeReleasesHtml(card) {
   if (!card.team_made) return '';
-  const contributors = [...new Set(card.contributors || [])].join('、');
+  const contributors = [...new Set(card.contributors || [])].join('、') || card.listings?.[0]?.contributor_name;
   const releases = [...(card.releases || [])].sort((a, b) => b.revision - a.revision).slice(0, 10);
   return `<p class="row-note">${escape(storeVersionText(card))}</p>
     ${contributors ? `<p class="row-note">共创者：${escape(contributors)}</p>` : ''}

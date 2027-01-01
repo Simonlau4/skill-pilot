@@ -218,6 +218,35 @@ class CoCreationTests(unittest.TestCase):
         self.request(self.home, '/api/listings/me', 'PUT', {'listings': [self.original]})
         self.assertEqual((self.card(self.home)['created_at'], self.card(self.home)['revision']), (first, 2))
 
+    def test_legacy_public_credit_survives_upgrade_without_inventing_history(self):
+        path = self.db._listing_path(self.members[self.home])
+        listings = self.db._listings(self.members[self.home])
+        legacy = listings['example']
+        legacy.pop('releases')
+        legacy.update(revision=2, contributor_name='提交人')
+
+        def public_credit(expected):
+            card = self.card(self.c)
+            self.assertEqual(card['contributors'], [expected])
+            self.assertEqual(card['listings'][0]['contributor_name'], expected)
+            self.assertNotIn('contributor_id', card['listings'][0])
+            self.assertEqual((card['revision'], card['releases']), (2, []))
+
+        for departed, expected in ((False, '提交人'), (True, '原团队成员')):
+            if departed:
+                self.db.remove_member(self.members[self.b])
+            for with_id in (False, True):
+                with self.subTest(departed=departed, with_id=with_id):
+                    legacy.pop('contributor_id', None)
+                    if with_id:
+                        legacy['contributor_id'] = self.members[self.b]
+                    hub.atomic_write(path, {'listings': listings})
+                    public_credit(expected)
+                    edit = {**self.original, 'note': '更新推荐语',
+                            'source': {'kind': 'files', 'preserve_files': True}}
+                    self.request(self.home, '/api/listings/me', 'PUT', {'listings': [edit]})
+                    public_credit(expected)
+
     def test_concurrent_contributors_and_shared_pending_files(self):
         team.install(self.c, self.key)
         self.edit(self.b)
