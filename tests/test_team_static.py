@@ -25,6 +25,61 @@ def block(source, signature):
 
 
 class TeamStaticTests(unittest.TestCase):
+    def test_suggestion_ai_stops_polling_after_dialog_closes(self):
+        source = (STATIC / 'app.js').read_text()
+        script = block(source, 'async function suggestionAi(') + r'''
+const assert = require('assert').strict;
+let open = true, calls = [];
+const nextLabelPoll = resolve => { open = false; resolve(); };
+const api = async (path, body) => {
+  calls.push([path, body]);
+  return {id: 'one', running: true};
+};
+(async () => {
+  assert.deepEqual(await suggestionAi({review: 'preview'}, () => open), {});
+  assert.deepEqual(calls, [['/api/team/suggestions/ai', {review: 'preview'}]]);
+})().catch(error => { console.error(error); process.exitCode = 1; });
+'''
+        result = subprocess.run(['node', '-e', script], capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        for phrase in ('允许同事提改进', '采纳后团队会看到你的名字', 'AI 帮我看', 'skill.source?.team?.key',
+                       '帮我提这项技能的改进', '审核团队建议'):
+            self.assertIn(phrase, source)
+
+    def test_contributor_retries_ai_with_the_same_preview(self):
+        source = (STATIC / 'app.js').read_text()
+        script = block(source, 'async function openSuggestDialog(') + r'''
+const assert = require('assert').strict;
+const state = {writeAllowed: true};
+const nodes = new Map();
+const $ = id => {
+  if (!nodes.has(id)) nodes.set(id, {focus() {}, showModal() { this.open = true; }});
+  return nodes.get(id);
+};
+const status = {nextElementSibling: {}};
+$('store-suggest-body').firstElementChild = status;
+let suggestDialogState, previews = 0, requests = 0;
+const suggestFilesHtml = () => 'existing file comparison';
+const api = async () => { previews++; return {review: 'original', skill_name: 'demo'}; };
+const suggestionAi = async body => {
+  assert.deepEqual(body, {review: 'original'});
+  return ++requests === 1 ? {retry: true, message: '正在整理'} : {summary: '改了正文'};
+};
+(async () => {
+  await openSuggestDialog('demo');
+  const retry = status.nextElementSibling;
+  assert.equal(retry.hidden, false);
+  assert.match(status.textContent, /正在整理.*Agent/);
+  await retry.onclick();
+  assert.equal($('store-suggest-note').value, '改了正文');
+  assert.match($('store-suggest-body').innerHTML, /existing file comparison/);
+  assert.equal(previews, 1);
+  assert.equal(retry.hidden, true);
+})().catch(error => { console.error(error); process.exitCode = 1; });
+'''
+        result = subprocess.run(['node', '-e', script], capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+
     def test_one_click_publish_update_scope_progress_readonly_and_submission(self):
         source = (STATIC / 'app.js').read_text()
         html = (STATIC / 'index.html').read_text()

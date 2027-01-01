@@ -680,6 +680,10 @@ def clean_listing(row, packaged=False):
     result = {k: row[k] for k in ('name', 'requires', *TEXT_FIELDS[:-1]) if k in row}
     if 'note' in row:
         result['note'] = short_text(row['note'], '推荐语')
+    if 'team_made' in row:
+        if type(row['team_made']) is not bool or (row['team_made'] and kind != 'files'):
+            raise ValueError('只有团队自制的技能文件可以开放改进建议。')
+        result['team_made'] = row['team_made']
     if 'replaces' in row:
         replaces = clean_replaces(row['replaces'], own_name=result['name'])
         if replaces:
@@ -722,6 +726,10 @@ def listing_key(member, row):
     if source['kind'] == 'github':
         return 'github:' + source['repository'].lower() + ':' + source['path']
     return 'lark:' + row['name'] if source['kind'] == 'lark' else 'team:' + member + ':' + row['name']
+
+
+def suggestions_open(row):
+    return row.get('team_made') is True and row.get('source', {}).get('kind') == 'files'
 
 
 def clean_pack(row, listings=None):
@@ -1768,7 +1776,8 @@ class HubStore:
                 if not skill_files and row['source'].get('file_storage') == 'blobs':
                     continue
                 key = listing_key(author_id, row)
-                public_row = {k: v for k, v in row.items() if k != 'version_revisions'}
+                public_row = {**{k: v for k, v in row.items() if k != 'version_revisions'},
+                              'team_made': suggestions_open(row)}
                 if row.get('published_via') == 'suggestion' and row.get('version_revisions'):
                     cur_ver = row['source'].get('version')
                     prev_vers = [v for v in row['version_revisions'] if v != cur_ver]
@@ -1859,6 +1868,7 @@ class HubStore:
         # Preserve existing replaces/replacement_note when an older client omits them.
         for raw_row, row in zip(data['listings'], rows):
             previous = current.get(row['name'], {})
+            row.setdefault('team_made', row['source']['kind'] == 'files' and suggestions_open(previous))
             if 'replaces' not in raw_row and previous.get('replaces'):
                 row['replaces'] = list(previous['replaces'])
                 if 'replacement_note' not in raw_row and previous.get('replacement_note'):
@@ -1941,6 +1951,8 @@ class HubStore:
                 previous.get('version_revisions'), previous.get('source', {}).get('version') if previous else None,
                 previous.get('revision', 1), source.get('version'), revision)
             extra = {'published_via': previous['published_via']} if (preserve and previous.get('published_via')) else {}
+            if previous.get('contributor_name') and previous['source'].get('version') == source.get('version'):
+                extra['contributor_name'] = previous['contributor_name']
             if ver_revs:
                 extra['version_revisions'] = ver_revs
             prev_key = listing_key(member_id, previous) if previous else ''
@@ -2243,6 +2255,18 @@ class HubStore:
             raise HubError(403, '只有提交人和原作者能查看这条建议。')
         return row
 
+    def _suggestion_package(self, row, version=None, digest=None):
+        if row['status'] != 'pending':
+            raise HubError(409, '这条建议已经处理，只保留改动记录。')
+        if digest is None:
+            return {'name': row['skill_name'], 'version': row['version'], 'files': row['files']}
+        if version != row['version']:
+            raise HubError(409, '建议版本已经变化，请重新查看。')
+        entry = next((file for file in row['files'].values() if file['sha256'] == digest), None)
+        if entry is None:
+            raise HubError(404, '建议里没有这个文件。')
+        return (self._blob_dir(row['author_id']) / digest).open('rb'), entry['size']
+
     def _suggestion_listing(self, row):
         listing = self._listings(row['target_member_id']).get(row['skill_name'])
         return listing if listing and listing['source']['kind'] == 'files' else {}
@@ -2250,6 +2274,7 @@ class HubStore:
     def _suggestion_info(self, row, member_id, listing):
         current = listing.get('source', {}).get('version', '')
         return {**{k: v for k, v in row.items() if k not in {'files', 'review_text', 'review_diff'}},
+                'team_made': suggestions_open(listing),
                 'current_version': current, 'stale': current != row['base_version'],
                 'role': 'incoming' if row['target_member_id'] == member_id else 'outgoing'}
 
@@ -2329,6 +2354,8 @@ class HubStore:
         author = member['id']
         if author == target:
             raise HubError(403, OWN_SKILL)
+        if not suggestions_open(listing):
+            raise HubError(409, '原作者未开放这个技能的改进建议。')
         if not isinstance(base, str) or not re.fullmatch('[0-9a-f]{64}', base):
             raise HubError(400, '请重新预览并核对原技能版本。')
         message = suggestion_text(data.get('message'))
@@ -2448,6 +2475,8 @@ class HubStore:
         listing = listings.get(name, {})
         if listing.get('source', {}).get('kind') != 'files':
             raise HubError(404, '原技能已下架或已改用其他来源。')
+        if not suggestions_open(listing):
+            raise HubError(409, '这个技能已关闭改进建议，可以退回。')
         current, version = listing['source']['version'], row['version']
         stale = row['base_version'] != current
         expected = data.get('expected_current_version')
@@ -2484,7 +2513,8 @@ class HubStore:
         ver_revs = _record_version_revision(
             listing.get('version_revisions'), current, listing.get('revision', 1), version, new_revision)
         listing.update(created_at=listing.get('created_at', listing['updated_at']), updated_at=now(),
-                       revision=new_revision, published_via='suggestion', version_revisions=ver_revs, source=source)
+                       revision=new_revision, published_via='suggestion', version_revisions=ver_revs, source=source,
+                       contributor_name=row['author_name'])
         try:
             clean_listing(listing, packaged=True)
         except ValueError as error:
@@ -3294,6 +3324,7 @@ class Handler(BaseHTTPRequestHandler):
             path = address.path
             listing = re.fullmatch(r'/api/listings/me/(' + NAME + ')', path)
             suggestion = re.fullmatch(r'/api/suggestions/([0-9a-f]{32})(?:/(accept|reject))?', path)
+            suggestion_pack = re.fullmatch(r'/api/suggestions/([0-9a-f]{32})/package(?:/([0-9a-f]{64}))?', path)
             package = re.fullmatch(r'/api/packages/([0-9a-f]{32})/(' + NAME + r')(?:/([0-9a-f]{64}))?', path)
             blob = re.fullmatch(r'/api/blobs/me/([0-9a-f]{64})', path)
             feedback_att = re.fullmatch(r'/api/feedback/([0-9a-f]{32})/attachments/([0-9a-f]{64})', path)
@@ -3340,6 +3371,9 @@ class Handler(BaseHTTPRequestHandler):
             elif doc_mine and self.command == 'DELETE' and '?' in self.path:
                 if set(query) != {'expected_updated_at'} or len(query['expected_updated_at']) != 1:
                     raise HubError(404, '没有这个分享站地址，请核对后重试。')
+            elif suggestion_pack and suggestion_pack[2]:
+                if set(query) != {'version'} or len(query['version']) != 1 or not re.fullmatch(r'[0-9a-f]{64}', query['version'][0]):
+                    raise HubError(400, '请指定正确的建议版本。')
             elif not served and not doc_served and ('?' in self.path or (package and package[3])) and (
                     not package or set(query) != {'version'} or len(query['version']) != 1 or
                     not re.fullmatch(r'[0-9a-f]{64}', query['version'][0])):
@@ -3348,7 +3382,7 @@ class Handler(BaseHTTPRequestHandler):
                        {'GET', 'POST'} if path in {'/api/activity', '/api/suggestions', '/api/discussions'} else
                        {'POST'} if suggestion and suggestion[2] else {'GET', 'DELETE'} if suggestion else
                        {'DELETE'} if discussion_item else
-                       {'GET'} if path in {'/api/me', '/api/catalog', '/api/skill-health'} or package or deliverable or served or feedback_att or doc_item or doc_served else
+                       {'GET'} if path in {'/api/me', '/api/catalog', '/api/skill-health'} or package or suggestion_pack or deliverable or served or feedback_att or doc_item or doc_served else
                        {'PUT'} if path in {'/api/listings/me', '/api/installs/me', '/api/packs/me', '/api/skill-health/me'} or blob else
                        {'DELETE'} if listing else
                        {'PUT', 'DELETE'} if path == '/api/ratings' or mine or doc_mine else set())
@@ -3363,6 +3397,13 @@ class Handler(BaseHTTPRequestHandler):
                 return
             if package and package[3]:
                 self._serve_package_file(package[1], package[2], query['version'][0], package[3])
+                return
+            if suggestion_pack and suggestion_pack[2]:
+                store = self.server.store
+                with store.locked():
+                    row = store._suggestion(suggestion_pack[1], self._current_member()['id'])
+                    stream, size = store._suggestion_package(row, query['version'][0], suggestion_pack[2])
+                self._send_file(stream, size, 'application/octet-stream', attachment=True, blob=True)
                 return
             if served:
                 self._serve_deliverable(served[1], served[2], served[3])
@@ -3440,6 +3481,7 @@ class Handler(BaseHTTPRequestHandler):
                               'skill_file_upload': True,
                               'deliverable_file_manifest': True,
                               'suggestions_supported': True,
+                              'team_made_supported': True,
                               'replaces_supported': True,
                               'docs_supported': True,
                               'discussions_supported': True,
@@ -3452,6 +3494,8 @@ class Handler(BaseHTTPRequestHandler):
                 elif path == '/api/suggestions':
                     result = (store._create_suggestion(member, data) if self.command == 'POST' else
                               store._list_suggestions(member['id'], role, status, skill))
+                elif suggestion_pack:
+                    result = store._suggestion_package(store._suggestion(suggestion_pack[1], member['id']))
                 elif suggestion:
                     row = store._suggestion(suggestion[1], member['id'])
                     result = (store._suggestion_detail(row, member['id']) if self.command == 'GET' else

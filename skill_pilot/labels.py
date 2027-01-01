@@ -184,7 +184,7 @@ def configured(home):
     return bool(settings(home).get('api_key')) or local_agent(home) is not None
 
 
-def agent_completion(agent, system, body, wait=None):
+def agent_completion(agent, system, body, wait=None, *, untrusted=False):
     """把资料交给本机的 Agent 一次性回答：不给它任何工具、不连外部服务，在空文件夹里运行。"""
     prompt = system + '\n只回复 JSON 本身，不要解释，不要代码块。\n\n' + json.dumps(body, ensure_ascii=False)
     name = agent['name']
@@ -196,6 +196,13 @@ def agent_completion(agent, system, body, wait=None):
         else:
             command = [agent['path'], '-p', '--output-format', 'text', '--tools', '', '--strict-mcp-config',
                        '--disable-slash-commands', '--no-session-persistence', '--model', 'sonnet']
+        if untrusted:
+            if agent['command'] == 'codex':
+                command[2:2] = ['--ignore-user-config', '--disable', 'shell_tool', '--disable', 'unified_exec',
+                                '--disable', 'plugins', '--disable', 'skill_mcp_dependency_install',
+                                '--no-subagents', '--no-read-memories', '--web-search', 'disabled']
+            else:
+                command += ['--setting-sources', '']
         environment = {**os.environ, 'PATH': tool_environment(Path.home())['PATH']}
         try:
             done = subprocess.run(command, input=prompt, cwd=folder, env=environment, capture_output=True,

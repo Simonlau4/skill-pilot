@@ -232,6 +232,7 @@ def _me(config, capabilities=False):
              'skill_file_upload': result.get('skill_file_upload') is True,
              'deliverable_file_manifest': result.get('deliverable_file_manifest') is True,
              'suggestions_supported': result.get('suggestions_supported') is True,
+             'team_made_supported': result.get('team_made_supported') is True,
              'replaces_supported': result.get('replaces_supported') is True,
              'docs_supported': result.get('docs_supported') is True,
              'discussions_supported': result.get('discussions_supported') is True,
@@ -471,6 +472,8 @@ def _catalog(config):
                     raise ValueError
                 members.add(identity)
                 rows.append({**team_hub.clean_listing(row, packaged=True), 'member': member, 'updated_at': row['updated_at']})
+                if 'contributor_name' in row:
+                    rows[-1]['contributor_name'] = team_hub.member_name(row['contributor_name'])
                 if 'created_at' in row:
                     if not isinstance(row['created_at'], str):
                         raise ValueError
@@ -636,6 +639,10 @@ def _local(row, registry):
             origin['member'] == row['member']['id'] and origin['name'] == name):
         return ('installed' if origin['version'] == source['version'] else 'update'), name
     return 'conflict', name
+
+
+def _can_suggest(row, state, skill):
+    return team_hub.suggestions_open(row) and state in {'installed', 'update'} and not skill.get('withdrawn')
 
 
 def _health_package_version(root, executable_paths=None):
@@ -1213,9 +1220,8 @@ def catalog(home):
         result.append({'key': card['key'], 'kind': row['source']['kind'], 'name': row['name'], **details,
             'requires': row['requires'], 'updated_at': row['updated_at'],
             **{k: row[k] for k in ('revision', 'created_at') if k in row},
-            'can_suggest': (info['suggestions_supported'] and row['source']['kind'] == 'files' and
-                            state in {'installed', 'update'} and local_name in registry['skills'] and
-                            not registry['skills'][local_name].get('withdrawn')),
+            'can_suggest': (info['suggestions_supported'] and info['team_made_supported'] and
+                            _can_suggest(row, state, registry['skills'].get(local_name, {}))),
             'pending_suggestions_count': data.get('suggestions_summary', {}).get('incoming_by_skill', {}).get(row['name'], 0) if mine else 0,
             'replaces': replaces,
             **({'replacement_note': replacement_note} if replacement_note else {}),
@@ -1223,7 +1229,7 @@ def catalog(home):
             'needs': needs, 'required_by': sorted(n for n, r in _owned(cards, row['member']['id']).items()
                                                  if row['name'] in r['requires']), 'packs': [],
             'listings': [{**{k: r[k] for k in ('member', 'note', 'replaces', 'replacement_note', 'updated_at',
-                                               'created_at', 'revision') if k in r},
+                                               'created_at', 'revision', 'contributor_name', 'team_made') if k in r},
                           **{k: r['source'][k] for k in ('version', 'file_count', 'size') if k in r['source']}}
                          for r in card['listings']],
             'rating': {'average': round(sum(r['stars'] for r in reviews) / len(reviews), 1) if reviews else None,
@@ -2229,9 +2235,10 @@ def _download_skill_file(config, route, version, row, path, cache):
         raise ValueError('技能文件没能完整下载，请检查网络后重试。') from None
 
 
-def _skill_package(config, member, name, version=None):
-    route = '/api/packages/' + member + '/' + name
-    data = _request(config, route + ('?version=' + version if version else ''))
+def _skill_package(config, member, name, version=None, *, route=None):
+    published = route is None
+    route = route or '/api/packages/' + member + '/' + name
+    data = _request(config, route + ('?version=' + version if published and version else ''))
     try:
         files = data.get('files')
         files = team_hub.clean_skill_manifest(files) if isinstance(files, dict) else team_hub.clean_files(files)
@@ -2249,8 +2256,8 @@ def _skill_manifest(config, member, name):
     return team_hub.skill_manifest(files)
 
 
-def package(config, member, name, version, destination, manifest_out=None, *, home=None):
-    route, files = _skill_package(config, member, name, version)
+def package(config, member, name, version, destination, manifest_out=None, *, home=None, route=None):
+    route, files = _skill_package(config, member, name, version, route=route)
     manifest = isinstance(files, dict)
     destination = Path(destination)
     destination.mkdir(parents=True)
@@ -2446,6 +2453,11 @@ def _candidates(home, registry, member, cards):
         elif not (root / 'SKILL.md').resolve().is_relative_to(root.resolve()):
             unavailable = 'SKILL.md 指向技能文件夹外，不能上架。'
         listed = shared.get(name)
+        eligible = (kind == 'files' and not unavailable and origin.get('skip_reason') == 'self_made'
+                    and name not in registry.get('external_skills', {}))
+        own_open_copy = (not unavailable and name not in registry.get('external_skills', {}) and listed and
+                         team_hub.suggestions_open(listed) and origin['kind'] == 'team' and
+                         origin['key'] == team_hub.listing_key(member['id'], listed))
         if kind in {'files', 'github'} and not unavailable and listed:
             try:
                 files, info = _files(home / '.skill-pilot/store' / name)
@@ -2469,6 +2481,9 @@ def _candidates(home, registry, member, cards):
             'kind': kind, 'listed': bool(listed), 'note': listed.get('note', '') if listed else '',
             'replaces': list(listed.get('replaces', [])) if listed else [],
             'replacement_note': listed.get('replacement_note', '') if listed else '',
+            'team_made_editable': bool(eligible or own_open_copy),
+            'team_made': (listed.get('team_made', True) if eligible and listed else True if eligible
+                          else bool(own_open_copy)),
             'behind_store': behind_store,
             'changed': bool(listed and not behind_store and kind in {'files', 'github'} and (kind != 'github' or version) and
                             (not listed['source'].get('version') or version != listed['source']['version'])),
@@ -2494,7 +2509,8 @@ def listing_candidates(home):
     return {'skills': [{k: v for k, v in row.items() if not k.startswith('_')} for name, row in rows.items()
                        if projects.in_use(name, registry['skills'][name], project_map)], 'packs': packs,
             'pack_suggestions': relations.suggest_packs(home, registry, shared, packs) if 'packs' in data else [],
-            'packs_supported': 'packs' in data, 'replaces_supported': info['replaces_supported']}
+            'packs_supported': 'packs' in data, 'replaces_supported': info['replaces_supported'],
+            'team_made_supported': info['team_made_supported']}
 
 
 def listings_preview(home, skills, rejected=None, packs=None):
@@ -2513,6 +2529,12 @@ def listings_preview(home, skills, rejected=None, packs=None):
             len({s['name'] for s in skills}) != len(skills)):
         raise ValueError('请从本机在用的技能里选择要上架的技能。')
     notes = {s['name']: team_hub.short_text(s.get('note', ''), '推荐语') for s in skills}
+    team_made = {s['name']: s['team_made'] for s in skills if 'team_made' in s}
+    for name, enabled in team_made.items():
+        if type(enabled) is not bool or not candidates[name]['team_made_editable']:
+            raise ValueError('只有本机标为自制的技能，或从商店装回的本人已开放技能，可以设置是否开放改进建议。')
+    if team_made and not info['team_made_supported']:
+        raise ValueError('请联系管理员更新分享站后再设置是否开放改进建议。')
     shared = _owned(cards, member['id'])
     replaces_map, rnotes_map, explicit_clear, replaces_explicit = {}, {}, set(), set()
     for s in skills:
@@ -2576,6 +2598,8 @@ def listings_preview(home, skills, rejected=None, packs=None):
         listing = {k: row[k] for k in ('name', 'title', 'summary', 'group', 'description', 'requires') if k in row}
         listing['requires'] = requires[name]
         listing['note'] = notes.get(name, '')
+        if info['team_made_supported']:
+            listing['team_made'] = team_made.get(name, row['team_made'])
         if name in replaces_map:
             if replaces_map[name]:
                 listing['replaces'] = replaces_map[name]
@@ -2979,11 +3003,13 @@ def _resolve_card(cards, name, author=None):
     return matches[0]
 
 
-def _suggestion_connection(home: Path) -> tuple[dict, dict]:
+def _suggestion_connection(home: Path, *, needs_team_made=False) -> tuple[dict, dict]:
     config = _connection(home)
     info = _me(config, capabilities=True)
     if not info['suggestions_supported']:
         raise ValueError(SUGGESTIONS_UNSUPPORTED)
+    if needs_team_made and not info['team_made_supported']:
+        raise ValueError('请联系管理员更新分享站，再使用团队自制技能的改进功能。')
     return config, info['member']
 
 
@@ -3003,7 +3029,7 @@ def _suggestion_root(home, name):
 
 
 def suggestion_preview(home: Path, card_key: str, message: str = '', *, author: str | None = None) -> tuple[dict, dict]:
-    config, member = _suggestion_connection(home)
+    config, member = _suggestion_connection(home, needs_team_made=True)
     card = _resolve_card(_catalog(config)['cards'], card_key, author)
     row = card['listings'][0]
     target, name = row['member']['id'], row['name']
@@ -3011,11 +3037,12 @@ def suggestion_preview(home: Path, card_key: str, message: str = '', *, author: 
         raise ValueError(team_hub.FILES_ONLY)
     if member['id'] == target:
         raise ValueError(team_hub.OWN_SKILL)
+    if not team_hub.suggestions_open(row):
+        raise ValueError('原作者未开放这个技能的改进建议。')
     home, registry, agents = operations.load(home)
     state, local_name = _local(row, registry)
     root = _suggestion_root(home, local_name)
-    if (state not in {'installed', 'update'} or registry['skills'][local_name].get('withdrawn') or
-            not root.is_dir()):
+    if not _can_suggest(row, state, registry['skills'].get(local_name, {})) or not root.is_dir():
         raise ValueError('请先安装并保留这位作者上架的技能，再提交本机的改动。')
     revision = operations.revision(home, agents)
     github.safe_skill(root)
@@ -3111,10 +3138,32 @@ def suggestion_detail(home: Path, suggestion_id: str) -> dict:
     return _request(config, _suggestion_route(suggestion_id))
 
 
+def suggestion_export(home: Path, suggestion_id: str) -> dict:
+    config = _connection(home)
+    if not _me(config, capabilities=True)['team_made_supported']:
+        raise ValueError('请联系管理员更新分享站，再导出完整文件。')
+    route = _suggestion_route(suggestion_id)
+    detail = _request(config, route)
+    name, member, current, proposed = (detail.get(k, '') for k in
+                                      ('skill_name', 'target_member_id', 'current_version', 'version'))
+    if (not re.fullmatch(team_hub.NAME, name) or not re.fullmatch(r'[0-9a-f]{32}', member) or
+            not all(re.fullmatch(r'[0-9a-f]{64}', v) for v in (current, proposed))):
+        raise ValueError('找不到当前上架的完整文件，无法导出两份技能。')
+    root = Path(tempfile.mkdtemp(prefix='skill-pilot-review-'))
+    try:
+        package(config, member, name, proposed, root / 'proposed', route=route + '/package')
+        package(config, member, name, current, root / 'current')
+    except BaseException:
+        rmtree(root)
+        raise
+    return {**detail, 'export': {'root': str(root), 'current': str(root / 'current'),
+                                  'proposed': str(root / 'proposed')}}
+
+
 def suggestion_accept(home: Path, suggestion_id: str, review_note: str = '', allow_stale: bool = False,
                       expected_current_version: str = '') -> dict:
     guard(home / '.skill-pilot', home)
-    config, _ = _suggestion_connection(home)
+    config, _ = _suggestion_connection(home, needs_team_made=True)
     payload = {'review_note': review_note, 'allow_stale': allow_stale}
     if expected_current_version:
         payload['expected_current_version'] = expected_current_version
