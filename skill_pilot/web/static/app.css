@@ -1863,6 +1863,20 @@ body.jobs-open .notices { z-index: calc(var(--z-header) - 1); }
 .dialog-body .confirm-line { margin: var(--sp-1) 0; overflow-wrap: anywhere; }
 .dialog-body .confirm-note { color: var(--muted); font-size: var(--fs-small); }
 
+#major-release-dialog .dialog-form {
+  display: flex;
+  flex-direction: column;
+  max-height: calc(100vh - 48px);
+}
+.major-release-head { display: flex; align-items: flex-start; justify-content: space-between; gap: var(--sp-2); }
+.major-release-head h2 { margin: 0; line-height: 1.35; text-wrap: balance; }
+.major-release-head .btn { flex: none; }
+#major-release-dialog .dialog-body { max-height: none; min-height: 0; line-height: 1.6; }
+.major-release-highlights { display: grid; gap: var(--sp-3); margin: 0; padding-inline-start: 1.2em; }
+.major-release-highlights p { color: var(--muted); text-wrap: pretty; }
+#major-release-invite { margin: var(--sp-4) 0 var(--sp-2); text-wrap: pretty; }
+#major-release-dialog .dialog-actions { flex: none; flex-wrap: wrap; margin-top: var(--sp-2); }
+
 #config-import-dialog .dialog-form { display: flex; flex-direction: column; max-height: calc(100vh - 48px); }
 #config-import-dialog .dialog-form > :not(.dialog-body) { flex-shrink: 0; }
 #config-import-review { min-height: 0; flex-shrink: 1; }
