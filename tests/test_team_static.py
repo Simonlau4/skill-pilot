@@ -25,6 +25,36 @@ def block(source, signature):
 
 
 class TeamStaticTests(unittest.TestCase):
+    def test_store_release_history_is_folded_bounded_and_escaped(self):
+        source = (STATIC / 'app.js').read_text()
+        parts = [line(source, 'const escape = value => '), line(source, 'const number = value => ')]
+        parts.extend(extract_function(source, f'function {name}(') for name in
+                     ('friendlyDate', 'storeVersionText', 'storeReleasesHtml'))
+        script = '\n'.join(parts) + r'''
+const assert = require('node:assert/strict');
+const at = new Date(2027, 0, 1, 12).toISOString();
+const name = '<img src=x>';
+const summary = '<script>run()</script>';
+const card = {team_made: true, revision: 12, published_at: at, contributors: [name, name, '小林'],
+  releases: Array.from({length: 12}, (_, i) => ({revision: i + 1, at, summary, contributor: name}))};
+const html = storeReleasesHtml(card);
+assert.match(html, /第 12 版 · .*1 月 1 日发布/);
+assert.match(html, /共创者：&lt;img src=x&gt;、小林/);
+assert.match(html, /<details class="fold fold-inner"><summary>版本历史<\/summary>/);
+assert.deepEqual([...html.matchAll(/<li>第 (\d+) 版/g)].map(m => +m[1]), [12, 11, 10, 9, 8, 7, 6, 5, 4, 3]);
+assert.match(html, /&lt;script&gt;run\(\)&lt;\/script&gt; · &lt;img src=x&gt;参与改进/);
+assert.doesNotMatch(html, /<script>|<img/);
+assert.match(storeReleasesHtml({team_made: true, revision: 4}), /从下次发布开始记录/);
+assert.equal(storeReleasesHtml({...card, team_made: false}), '');
+'''
+        result = subprocess.run(['node', '-'], input=script, capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        for renderer in ('storeCardHtml', 'storeRowHtml', 'storeBoardRowHtml'):
+            markup = block(source, f'function {renderer}(')
+            self.assertIn('storeVersionText(card)', markup)
+            self.assertNotIn('storeReleasesHtml', markup)
+        self.assertIn('storeReleasesHtml(card)', extract_function(source, 'function renderStoreDetail('))
+
     def test_suggestion_ai_stops_polling_after_dialog_closes(self):
         source = (STATIC / 'app.js').read_text()
         script = block(source, 'async function suggestionAi(') + r'''

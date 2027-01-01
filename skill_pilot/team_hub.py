@@ -539,6 +539,29 @@ def suggestion_text(value, *, review=False):
     return value.strip()
 
 
+def release_note_text(value):
+    if (not isinstance(value, str) or len(value.strip()) > 80 or
+            any(unicodedata.category(c) in {'Cc', 'Cf', 'Cs', 'Zl', 'Zp'} for c in value)):
+        raise HubError(400, '给全组看的变化请填写一行，最多 80 字。')
+    return value.strip()
+
+
+def _append_release(row, old_files, files, summary='', contributor=None):
+    if not summary:
+        if old_files is None:
+            summary = '首次发布'
+        else:
+            added = len(files.keys() - old_files.keys())
+            modified = sum(files[path] != old_files[path] for path in files.keys() & old_files.keys())
+            removed = len(old_files.keys() - files.keys())
+            summary = f'新增 {added} 个、修改 {modified} 个、删除 {removed} 个文件'
+    release = {'revision': row['revision'], 'at': row['published_at'], 'summary': summary}
+    if contributor:
+        release['contributor_id'] = contributor
+        row['contributor_ids'] = list(dict.fromkeys([*row.get('contributor_ids', []), contributor]))
+    row['releases'] = [*row.get('releases', [])[-9:], release]
+
+
 def has_secret_content(raw):
     if not raw:
         return False
@@ -1767,6 +1790,9 @@ class HubStore:
     def _catalog(self, member_id=None, skill_files=True):
         cards = {}
         members = {m['id']: {k: m[k] for k in ('id', 'name')} for m in self._members()}
+        def contributor_name(identity):
+            return members.get(identity, {}).get('name', '原团队成员')
+
         installs, with_mine = self._installs_state()
         member_listings = {}
         for author_id, member in members.items():
@@ -1776,8 +1802,22 @@ class HubStore:
                 if not skill_files and row['source'].get('file_storage') == 'blobs':
                     continue
                 key = listing_key(author_id, row)
-                public_row = {**{k: v for k, v in row.items() if k != 'version_revisions'},
+                public_row = {**{k: v for k, v in row.items() if k not in
+                                 {'version_revisions', 'releases', 'contributor_ids', 'published_at', 'contributor_name'}},
                               'team_made': suggestions_open(row)}
+                if public_row['team_made']:
+                    releases = row.get('releases', [])[-10:]
+                    public_row['releases'] = [
+                        {**{k: release[k] for k in ('revision', 'at', 'summary')},
+                         **({'contributor': contributor_name(release['contributor_id'])}
+                            if 'contributor_id' in release else {})}
+                        for release in releases]
+                    public_row['contributors'] = list(dict.fromkeys(
+                        contributor_name(identity) for identity in row.get('contributor_ids', [])))
+                    if 'published_at' in row:
+                        public_row['published_at'] = row['published_at']
+                    if releases and releases[-1]['revision'] == row.get('revision') and releases[-1].get('contributor_id'):
+                        public_row['contributor_name'] = contributor_name(releases[-1]['contributor_id'])
                 if row.get('published_via') == 'suggestion' and row.get('version_revisions'):
                     cur_ver = row['source'].get('version')
                     prev_vers = [v for v in row['version_revisions'] if v != cur_ver]
@@ -1950,16 +1990,25 @@ class HubStore:
             ver_revs = _record_version_revision(
                 previous.get('version_revisions'), previous.get('source', {}).get('version') if previous else None,
                 previous.get('revision', 1), source.get('version'), revision)
-            extra = {'published_via': previous['published_via']} if (preserve and previous.get('published_via')) else {}
-            if previous.get('contributor_name') and previous['source'].get('version') == source.get('version'):
-                extra['contributor_name'] = previous['contributor_name']
+            extra = {}
             if ver_revs:
                 extra['version_revisions'] = ver_revs
             prev_key = listing_key(member_id, previous) if previous else ''
             new_key = listing_key(member_id, row)
             same_card = bool(previous and prev_key == new_key)
-            current[name] = {**row, **extra, 'updated_at': updated_at, 'revision': revision,
-                             'created_at': previous.get('created_at', previous.get('updated_at', updated_at)) if same_card else updated_at}
+            if same_card:
+                extra.update({k: previous[k] for k in ('releases', 'contributor_ids', 'published_at') if k in previous})
+                if previous['source'].get('version') == source.get('version') and previous.get('published_via'):
+                    extra['published_via'] = previous['published_via']
+            published = {**row, **extra, 'updated_at': updated_at, 'revision': revision,
+                         'created_at': previous.get('created_at', previous.get('updated_at', updated_at)) if same_card else updated_at}
+            if source['kind'] == 'files' and not preserve and (
+                    not same_card or previous['source'].get('version') != source['version']):
+                published['published_at'] = updated_at
+                if suggestions_open(published):
+                    old_files = self._published_files(member_id, name)[0] if same_card else None
+                    _append_release(published, old_files, skill_manifest(changes[path]['files']))
+            current[name] = published
             receipts.append(receipt)
         changes[self._listing_path(member_id)] = {'listings': current}
         if replaced_keys:
@@ -2448,8 +2497,8 @@ class HubStore:
         if row['status'] != 'pending':
             raise HubError(409, '这条建议已经处理过了。')
         note = suggestion_text(data.get('review_note', ''), review=True)
-        if action == 'accept':
-            return self._accept_suggestion(row, note, data)
+        if action in {'accept', 'merge'}:
+            return self._accept_suggestion(row, note, data, merged=action == 'merge')
         if action == 'withdraw':
             self._save({self._suggestion_path(row['id']): None})
             self._collect_blobs(member_id)
@@ -2469,7 +2518,7 @@ class HubStore:
         return {'suggestion': self._suggestion_info(row, member_id, listing),
                 'message': '已拒绝这条改进建议。'}
 
-    def _accept_suggestion(self, row, note, data):
+    def _accept_suggestion(self, row, note, data, *, merged=False):
         target, author, name = row['target_member_id'], row['author_id'], row['skill_name']
         listings = self._listings(target)
         listing = listings.get(name, {})
@@ -2477,25 +2526,31 @@ class HubStore:
             raise HubError(404, '原技能已下架或已改用其他来源。')
         if not suggestions_open(listing):
             raise HubError(409, '这个技能已关闭改进建议，可以退回。')
-        current, version = listing['source']['version'], row['version']
+        current = listing['source']['version']
         stale = row['base_version'] != current
         expected = data.get('expected_current_version')
-        if ((stale and (data.get('allow_stale') is not True or not isinstance(expected, str) or expected != current)) or
-                ('expected_current_version' in data and expected != current)):
-            raise HubError(409, '原作者已更新技能，请核对与当前版本的改动后再接受。',
+        if ((merged or 'expected_current_version' in data) and expected != current or
+                (stale and not merged and (data.get('allow_stale') is not True or expected != current))):
+            raise HubError(409, '线上已经变版，请保留融合目录，重新导出并核对当前版本。' if merged else
+                           '原作者已更新技能，请核对与当前版本的改动后再接受。',
                            {'stale': True, 'current_version': current, 'base_version': row['base_version']})
-        if current == version:
-            raise HubError(409, '建议内容与线上当前版本完全一致。')
+        summary = release_note_text(data.get('release_note', ''))
         try:
-            files = clean_skill_manifest(row['files'])
+            files = clean_skill_manifest(data.get('files') if merged else row['files'])
             check_nested_skill_collision(files)
         except ValueError as error:
             raise HubError(400, str(error)) from None
-        self._check_suggestion_secrets(author, files)
-        raw_desc = self._suggestion_metadata(author, files, name).get('description')
+        version = package_version(files)
+        if current == version:
+            raise HubError(409, '发布内容与线上当前版本完全一致。')
+        uploader = target if merged else author
+        if merged:
+            self._check_blobs(uploader, files.values())
+        self._check_suggestion_secrets(uploader, files)
+        raw_desc = self._suggestion_metadata(uploader, files, name).get('description')
         description = _clean_description(raw_desc) if raw_desc else ''
         size = sum(file['size'] for file in files.values())
-        if version != package_version(files) or row['size'] != size:
+        if not merged and (row['version'] != version or row['size'] != size):
             raise HubError(409, '建议里的文件和提交时的记录不一致，请重新提交。')
         old_files, read_old = self._published_files(target, name)
         if description and listing.get('description'):
@@ -2504,7 +2559,8 @@ class HubStore:
                 description = ''  # The author supplied a separate store description.
         if description:
             listing['description'] = description
-        review_diff = suggestion_diff(old_files, files, read_old, lambda path: self._verified_bytes(author, files[path]))
+        review_diff = suggestion_diff(old_files, row['files'], read_old,
+                                      lambda path: self._verified_bytes(author, row['files'][path]))
         use_inline = len(files) <= INLINE_MAX_FILES and size <= INLINE_MAX_SIZE
         source = {'kind': 'files', 'version': version, 'file_count': len(files), 'size': size}
         if not use_inline:
@@ -2512,9 +2568,10 @@ class HubStore:
         new_revision = listing.get('revision', 1) + 1
         ver_revs = _record_version_revision(
             listing.get('version_revisions'), current, listing.get('revision', 1), version, new_revision)
-        listing.update(created_at=listing.get('created_at', listing['updated_at']), updated_at=now(),
-                       revision=new_revision, published_via='suggestion', version_revisions=ver_revs, source=source,
-                       contributor_name=row['author_name'])
+        stamp = now()
+        listing.update(created_at=listing.get('created_at', listing['updated_at']), updated_at=stamp, published_at=stamp,
+                       revision=new_revision, published_via='suggestion', version_revisions=ver_revs, source=source)
+        _append_release(listing, old_files, files, summary, author)
         try:
             clean_listing(listing, packaged=True)
         except ValueError as error:
@@ -2522,9 +2579,11 @@ class HubStore:
         self._finish_suggestion(row, 'accepted', note)
         row['published_version'] = version
         row['review_diff'] = review_diff
+        if merged:
+            row['merged'] = True
         if use_inline:
             inline_files = [
-                {'path': path, 'content': base64.b64encode(self._verified_bytes(author, file)).decode('ascii'),
+                {'path': path, 'content': base64.b64encode(self._verified_bytes(uploader, file)).decode('ascii'),
                  'executable': file['executable']}
                 for path, file in sorted(files.items())
             ]
@@ -2534,7 +2593,7 @@ class HubStore:
         changes = {self.data / 'packages' / target / (name + '.json'): package_payload,
                    self._listing_path(target): {'listings': listings}, self._suggestion_path(row['id']): row}
         try:
-            if not use_inline:
+            if not use_inline and not merged:
                 by_sha = {f['sha256']: f for f in files.values()}
                 protected = set(by_sha)
                 for digest, file in by_sha.items():
@@ -3323,7 +3382,7 @@ class Handler(BaseHTTPRequestHandler):
                 raise HubError(404, '没有这个分享站地址，请核对后重试。')
             path = address.path
             listing = re.fullmatch(r'/api/listings/me/(' + NAME + ')', path)
-            suggestion = re.fullmatch(r'/api/suggestions/([0-9a-f]{32})(?:/(accept|reject))?', path)
+            suggestion = re.fullmatch(r'/api/suggestions/([0-9a-f]{32})(?:/(accept|reject|merge))?', path)
             suggestion_pack = re.fullmatch(r'/api/suggestions/([0-9a-f]{32})/package(?:/([0-9a-f]{64}))?', path)
             package = re.fullmatch(r'/api/packages/([0-9a-f]{32})/(' + NAME + r')(?:/([0-9a-f]{64}))?', path)
             blob = re.fullmatch(r'/api/blobs/me/([0-9a-f]{64})', path)

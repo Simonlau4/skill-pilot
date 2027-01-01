@@ -3276,11 +3276,12 @@ class Handler(BaseHTTPRequestHandler):
             return result
         if path == '/api/team/suggestions/accept':
             review_note = body.get('review_note', '')
+            release_note = body.get('release_note', '')
             expected = body.get('expected_current_version', '')
             if not isinstance(review_note, str) or not isinstance(expected, str) or not re.fullmatch(r'[0-9a-f]{64}', expected):
                 raise ValueError('请重新打开建议，核对当前线上版本后再采纳。')
             return team.suggestion_accept(
-                home, body.get('id', ''), review_note=review_note,
+                home, body.get('id', ''), review_note=review_note, release_note=release_note,
                 expected_current_version=expected)
         if path == '/api/team/suggestions/reject':
             review_note = body.get('review_note', '')
