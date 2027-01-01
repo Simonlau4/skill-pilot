@@ -77,6 +77,23 @@ class TeamHubTests(unittest.TestCase):
         self.assertEqual(status, 200, body)
         return body['cards']
 
+    def test_team_made_switch_preserves_package_and_legacy_updates(self):
+        self.assertIs(self.request()[1]['team_made_supported'], True)
+        row = listing(kind='files')
+        self.assertEqual(self.put([row])[0], 200)
+        before = self.cards()[0]['listings'][0]
+        self.assertIs(before['team_made'], False)
+        metadata = {**row, 'source': {'kind': 'files', 'preserve_files': True}, 'team_made': True}
+        self.assertEqual(self.put([metadata])[0], 200)
+        self.assertEqual(self.put([row])[0], 200)
+        after = self.cards()[0]['listings'][0]
+        self.assertIs(after['team_made'], True)
+        self.assertEqual((after['source']['version'], after['revision']), (before['source']['version'], before['revision']))
+        for invalid in (listing(team_made=True), {**row, 'team_made': 1}):
+            self.assertEqual(self.put([invalid])[0], 400)
+        self.assertEqual(self.put([{**metadata, 'team_made': False}])[0], 200)
+        self.assertIs(self.cards()[0]['listings'][0]['team_made'], False)
+
     def test_catalog_github_is_optional_validated_and_keeps_other_fields(self):
         self.put()
         previous = self.request('/api/catalog')[1]
@@ -230,7 +247,7 @@ class TeamHubTests(unittest.TestCase):
             'feedback_supported': True, 'feedback_configured': False,
             'feedback_attachments_supported': True, 'skill_file_upload': True, 'deliverable_file_manifest': True,
             'replaces_supported': True, 'suggestions_supported': True, 'docs_supported': True, 'discussions_supported': True,
-            'skill_health_supported': True,
+            'skill_health_supported': True, 'team_made_supported': True,
             'member': {k: self.first[k] for k in ('id', 'name')}}))
         for name in ('', '  ', 'Acme\nexample', 'Acme\x00example'):
             with self.assertRaises(ValueError):
@@ -372,7 +389,7 @@ class TeamHubTests(unittest.TestCase):
         self.assertEqual(set(package['files'][0]), {'path', 'content', 'executable'})
         summary = self.cards()[0]['listings'][0]
         self.assertEqual(set(summary), {'name', 'requires', 'source', 'title', 'summary', 'group', 'description', 'note',
-                                        'member', 'created_at', 'updated_at', 'revision'})
+                                        'member', 'created_at', 'updated_at', 'revision', 'team_made'})
         self.assertEqual(summary['source']['version'], package['version'])
         self.assertEqual(self.put()[0], 200)
         self.assertEqual(len(self.cards()), 1)

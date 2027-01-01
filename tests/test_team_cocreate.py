@@ -45,13 +45,13 @@ class CoCreationTests(unittest.TestCase):
             self.members[home] = member['id']
             team.save_settings(home, {'url': f'http://127.0.0.1:{self.server.server_port}', 'key': member['token']})
         self.key = 'team:' + self.members[self.home] + ':example'
-        self.original = listing('example', 'files', title='示例工具', note='保留推荐',
+        self.original = listing('example', 'files', title='示例工具', note='保留推荐', team_made=True,
                                 replaces=['older'], replacement_note='替换旧版', summary='简介',
                                 group='示例', description='原说明', requires=['helper'])
         self.original['source']['files'] = [file('SKILL.md', document()), file('old.txt', '旧文件'),
                                             file('keep.txt', '保留')]
         self.request(self.home, '/api/listings/me', 'PUT', {'listings': [
-            listing('helper', 'files', source={'kind': 'files', 'files': [file('SKILL.md', document('helper'))]}),
+            listing('helper', 'files', team_made=True, source={'kind': 'files', 'files': [file('SKILL.md', document('helper'))]}),
             self.original], 'packs': [{'id': 'tools', 'title': '组合', 'skills': ['example', 'helper']}]})
         team.install(self.b, self.key)
         self.base = self.card(self.b)['listings'][0]['version']
@@ -123,6 +123,7 @@ class CoCreationTests(unittest.TestCase):
             self.assertEqual(after[field], before[field], field)
         self.assertEqual(after['description'], '新版说明')
         self.assertEqual(after['published_via'], 'suggestion')
+        self.assertEqual(self.card(self.c)['listings'][0]['contributor_name'], '提交人')
         # Small skills stay inline so older dashboards can still read and install them.
         self.assertNotIn('file_storage', after['source'])
         pkg = self.request(self.c, f'/api/packages/{self.members[self.home]}/example')
@@ -396,7 +397,7 @@ class CoCreationTests(unittest.TestCase):
         def old(config, path, *args):
             self.assertFalse(path.startswith('/api/suggestions'))
             data = real(config, path, *args)
-            for k in ('suggestions_supported', 'suggestions_summary'):
+            for k in ('suggestions_supported', 'suggestions_summary', 'team_made_supported'):
                 data.pop(k, None)
             for card in data.get('cards', []):
                 for row in card['listings']:
@@ -412,6 +413,8 @@ class CoCreationTests(unittest.TestCase):
             self.assertEqual(team.suggestions_list(self.b), {'supported': False, 'suggestions': []})
             with self.assertRaisesRegex(ValueError, '分享站版本较旧'):
                 team.suggestion_preview(self.b, self.key)
+            with self.assertRaisesRegex(ValueError, '更新分享站'):
+                team.suggestion_export(self.home, '0' * 32)
         raw = {'bin': b'\x00\xff', 'large': b'x' * (hub.MAX_DIFF_FILE_BYTES + 1), 'text': b'abc\n' * 3000}
         manifest = hub.skill_manifest([file(k, v) for k, v in raw.items()])
         def read(name):
@@ -470,6 +473,50 @@ class CoCreationTests(unittest.TestCase):
         self.command(self.home, 'review', second, '--reject', '--note', '暂缓', '--yes')
         rows = self.command(self.b, 'suggestions', '--all', '--role', 'outgoing')['suggestions']
         self.assertEqual({r['status'] for r in rows}, {'rejected', 'accepted'})
+
+    def test_review_export_uses_full_files_and_checks_permissions_and_versions(self):
+        root = self.edit(self.b)
+        binary = b'\x00\xff' * (hub.MAX_DIFF_FILE_BYTES + 1)
+        (root / 'data.bin').write_bytes(binary)
+        saved, preview = team.suggestion_preview(self.b, self.key)
+        self.assertTrue(next(row['truncated'] for row in preview['files'] if row['path'] == 'data.bin'))
+        identity = team.suggestion_submit(self.b, saved, '补充附件')['id']
+        route = f'/api/suggestions/{identity}/package'
+        self.error(403, self.request, self.c, route)
+        digest = saved['files']['data.bin']['sha256']
+        self.error(403, self.request, self.c, f'{route}/{digest}?version={saved["version"]}')
+        self.error(409, self.request, self.home, f'{route}/{digest}?version={self.base}')
+        self.error(404, self.request, self.home, f'{route}/{"0" * 64}?version={saved["version"]}')
+        with patch.dict(os.environ, {'SKILL_PILOT_READ_ONLY': '1'}):
+            result = self.command(self.home, 'review', identity, '--export')
+        self.addCleanup(shutil.rmtree, result['export']['root'])
+        self.assertEqual(Path(result['export']['current'], 'old.txt').read_text(encoding='utf-8'), '旧文件')
+        self.assertEqual(Path(result['export']['proposed'], 'data.bin').read_bytes(), binary)
+        self.assertFalse(Path(result['export']['proposed'], '.env').exists())
+        with patch.object(team, 'suggestion_export', return_value=result):
+            plain = self.command(self.home, 'review', identity, '--export', as_json=False)
+        for value in (result['current_version'], result['export']['current'], result['export']['proposed']):
+            self.assertIn(value, plain)
+        with patch.object(team.tempfile, 'mkdtemp', return_value=str(self.b / 'failed export')), \
+                patch.object(team, '_download_skill_file', side_effect=ValueError('下载中断')):
+            with self.assertRaisesRegex(ValueError, '下载中断'):
+                team.suggestion_export(self.b, identity)
+        self.assertFalse((self.b / 'failed export').exists())
+        team.suggestion_withdraw(self.b, identity)
+        self.error(404, self.request, self.home, route)
+
+    def test_disabling_suggestions_keeps_pending_review_and_reject(self):
+        identity = self.propose()
+        row = {**self.original, 'team_made': False, 'source': {'kind': 'files', 'preserve_files': True}}
+        self.request(self.home, '/api/listings/me', 'PUT', {'listings': [row]})
+        self.assertFalse(self.card(self.b)['can_suggest'])
+        self.assertEqual(self.card(self.home)['revision'], 1)
+        self.assertEqual(team.suggestion_detail(self.home, identity)['status'], 'pending')
+        self.error(409, team.suggestion_accept, self.home, identity)
+        with self.assertRaisesRegex(ValueError, '未开放'):
+            team.suggestion_preview(self.b, self.key)
+        self.assertEqual(team.suggestion_reject(self.home, identity)['suggestion']['status'], 'rejected')
+        self.error(409, self.request, self.home, f'/api/suggestions/{identity}/package')
 
     def test_cli_withdraw_own_suggestion(self):
         identity = self.propose()

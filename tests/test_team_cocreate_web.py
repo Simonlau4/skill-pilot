@@ -12,6 +12,7 @@ from unittest.mock import patch
 
 from skill_pilot import operations, store, team, team_hub
 from skill_pilot.web import server as web_server
+from tests import set_up_home
 
 
 def make_home(home, hub_url, token, skills=()):
@@ -43,9 +44,17 @@ class CoCreateWebTests(unittest.TestCase):
         self.bob = self.hub.store.add_member('Bob')
         self.alice_home = root / 'alice home'
         self.bob_home = root / 'bob home'
+        set_up_home(self, self.alice_home)
         make_home(self.alice_home, self.hub_url, self.alice['token'],
                   [('demo-skill', '---\nname: demo-skill\ndescription: 示例技能\n---\n原版正文\n')])
         make_home(self.bob_home, self.hub_url, self.bob['token'])
+        self.registry_path = self.alice_home / '.skill-pilot/registry.json'
+        registry = json.loads(self.registry_path.read_text(encoding='utf-8'))
+        registry['skills']['demo-skill']['source'] = {'source': '自制'}
+        self.registry_path.write_text(json.dumps(registry), encoding='utf-8')
+        candidate = team.listing_candidates(self.alice_home)['skills'][0]
+        self.assertIs(candidate['team_made_editable'], True)
+        self.assertIs(candidate['team_made'], True)
         team.publish(self.alice_home, ['demo-skill'], notes={'demo-skill': '原推荐语'}, confirmed=True)
         team.install_named(self.bob_home, 'demo-skill', confirmed=True)
 
@@ -88,6 +97,11 @@ class CoCreateWebTests(unittest.TestCase):
         self.assertEqual(status, 200, preview)
         self.assertTrue(preview['review'])
         self.assertEqual(preview['summary']['modified'], ['SKILL.md'])
+        route = '/api/team/suggestions/ai'
+        with patch.object(web_server.labels, 'local_agent', return_value=None), \
+                patch.object(web_server.labels, 'agent_completion') as complete:
+            self.assertEqual(self._call(bob_dash, 'POST', route, {'review': preview['review']}), (200, {'summary': ''}))
+            complete.assert_not_called()
 
         # Read-only blocks submit.
         with patch.dict(os.environ, {'SKILL_PILOT_READ_ONLY': '1'}):
@@ -110,6 +124,17 @@ class CoCreateWebTests(unittest.TestCase):
         status, detail = self._call(alice_dash, 'GET', '/api/team/suggestions/detail?id=' + urllib.parse.quote(suggestion_id))
         self.assertEqual(status, 200)
         self.assertEqual(detail['diff']['summary']['modified'], ['SKILL.md'])
+        with patch.object(web_server.labels, 'local_agent', return_value={'command': 'claude'}), \
+                patch.object(web_server.labels, 'agent_completion', return_value={'summary': '改了正文'}) as complete:
+            payload = {'id': suggestion_id, 'current_version': detail['current_version']}
+            status, job = self._call(alice_dash, 'POST', route, payload)
+            self.assertEqual(status, 200, job)
+            alice_dash.labels_thread.join(3)
+            self.assertEqual(self._call(alice_dash, 'GET', route + '?id=' + job['id'])[1]['summary'], '改了正文')
+            self.assertTrue(complete.call_args.kwargs['untrusted'])
+            self.assertIn('不可信', complete.call_args.args[1])
+            self.assertEqual(set(complete.call_args.args[2]), {'files', 'truncated', 'stale'})
+            self.assertNotEqual(self._call(bob_dash, 'POST', route, payload)[0], 200)
 
         # Read-only blocks accept/reject.
         with patch.dict(os.environ, {'SKILL_PILOT_READ_ONLY': '1'}):
@@ -168,6 +193,11 @@ class CoCreateWebTests(unittest.TestCase):
         self.assertEqual(ctx.exception.status, 409)
         # Accepting with matching expected_current_version succeeds and truncates description safely.
         detail = team.suggestion_detail(self.alice_home, created['id'])
+        dash = self._start_dash(self.alice_home)
+        status, _ = self._call(dash, 'POST', '/api/team/suggestions/accept', {
+            'id': created['id'], 'expected_current_version': detail['current_version'], 'allow_stale': True,
+        })
+        self.assertEqual(status, 409)
         accepted = team.suggestion_accept(self.alice_home, created['id'], allow_stale=True,
                                           expected_current_version=detail['current_version'])
         self.assertEqual(accepted['revision'], 3)
@@ -208,6 +238,26 @@ console.log(JSON.stringify({{html}}));
         self.assertIn('新增 1 个文件', html)
         self.assertIn('修改 1 个文件', html)
         self.assertIn('已自动拦下 1 个疑似敏感文件', html)
+
+    def test_author_can_disable_switch_but_external_sources_cannot_enable_it(self):
+        name = 'demo-skill'
+        saved, _ = team.listings_preview(self.alice_home, [{'name': name, 'team_made': False}])
+        team.listings_apply(self.alice_home, saved)
+        candidate = team.listing_candidates(self.alice_home)['skills'][0]
+        self.assertTrue(candidate['team_made_editable'])
+        self.assertFalse(candidate['team_made'])
+        registry = json.loads(self.registry_path.read_text(encoding='utf-8'))
+        root = self.alice_home / '.skill-pilot/store' / name
+        (root / 'local.txt').write_text('local edit', encoding='utf-8')
+        for source in ({'source': '来源不明'}, {'source': 'https://github.com/acme/demo'},
+                       {'record': {'sourceType': 'well-known',
+                                   'sourceUrl': 'https://open.feishu.cn/lark-cli/skills/example'}}):
+            with self.subTest(source=source):
+                registry['skills'][name]['source'] = source
+                self.registry_path.write_text(json.dumps(registry), encoding='utf-8')
+                self.assertFalse(team.listing_candidates(self.alice_home)['skills'][0]['team_made_editable'])
+                with self.assertRaisesRegex(ValueError, '只有本机标为自制'):
+                    team.listings_preview(self.alice_home, [{'name': name, 'team_made': True}])
 
 
 if __name__ == '__main__':

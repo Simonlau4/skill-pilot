@@ -6185,7 +6185,7 @@ function storeRowHtml(card, options) {
   const pack = hidePack ? null : storePackOf(card);
   const locked = teamCanWrite() ? '' : ' disabled';
   const end = mine
-    ? `${card.pending_suggestions_count ? `<button class="btn btn-small btn-update" type="button" data-store-suggestions-open="${escape(card.name)}">改进建议 ${number(card.pending_suggestions_count)}</button>` : ''}
+    ? `${card.pending_suggestions_count ? `<button class="btn btn-small btn-update" type="button" data-store-suggestions-open="${escape(card.name)}">待审核 ${number(card.pending_suggestions_count)}</button>` : ''}
        ${candidate?.changed ? `<button class="btn btn-small btn-update" type="button" data-store-republish="${escape(card.name)}"${locked}>上架新版</button>`
          : candidate && !candidate.unavailable ? `<button class="btn btn-small btn-quiet" type="button" data-store-republish="${escape(card.name)}"${locked}>编辑信息</button>` : ''}
        ${pack && state.store?.packs_supported !== false ? `<button class="btn btn-small btn-quiet" type="button" data-store-pack-edit="${escape(pack.id)}"${locked}>改技能包</button>` : ''}
@@ -9052,6 +9052,7 @@ function renderStoreDetail(fresh = false) {
     <h3 class="sub-title">推荐人</h3>
     <ul class="store-recs">${card.listings.map(item => `<li>
       <p class="store-rec-head"><strong>${escape(item.member.name)}</strong><span>${escape(friendlyDate(item.created_at || item.updated_at))}上架</span></p>
+      ${item.revision ? `<p class="row-note">第 ${number(item.revision)} 版${item.contributor_name ? ` · ${escape(item.contributor_name)} 贡献` : ''}</p>` : ''}
       ${item.note ? `<p class="store-rec-note">“${escape(item.note)}”</p>` : ''}
     </li>`).join('')}</ul>
     ${storeReviewsHtml(card)}
@@ -9139,7 +9140,7 @@ function storeGetHtml(card) {
   const locked = teamCanWrite() ? '' : ' disabled';
   const readOnly = state.table ? !state.table.write_allowed : !state.writeAllowed;
   const suggestBtn = card.can_suggest
-    ? `<button class="btn btn-small" type="button" data-store-suggest="${escape(card.key)}"${readOnly ? ' disabled title="只读预览，不能提交改进建议"' : ''}>提交改进建议</button>` : '';
+    ? `<button class="btn btn-small" type="button" data-store-suggest="${escape(card.key)}"${readOnly ? ' disabled title="只读预览，不能提交改进建议"' : ''}>AI 帮我提改进</button>` : '';
   if (local.status === 'installed') {
     if (!local.agents?.length) {
       return box('ok', `${icon('check-circle')}<span><strong>已在技能库中，还没启用</strong></span>`,
@@ -9155,8 +9156,8 @@ function storeGetHtml(card) {
   if (local.status === 'mine') {
     const candidate = storeCandidates?.find(item => item.name === card.name);
     const pendingBadge = card.pending_suggestions_count > 0
-      ? `<button class="btn btn-small btn-update" type="button" data-store-suggestions-open="${escape(card.name)}">改进建议 ${number(card.pending_suggestions_count)}</button>` : '';
-    return box('quiet', `${icon('team')}<span><strong>我的上架</strong>${candidate?.changed ? '，已有本地修改，可上架新版' : ''}${card.pending_suggestions_count > 0 ? `，收到 ${number(card.pending_suggestions_count)} 条改进建议` : ''}</span>`,
+      ? `<button class="btn btn-small btn-update" type="button" data-store-suggestions-open="${escape(card.name)}">待审核 ${number(card.pending_suggestions_count)}</button>` : '';
+    return box('quiet', `${icon('team')}<span><strong>我的上架</strong>${candidate?.changed ? '，已有本地修改，可上架新版' : ''}</span>`,
       `${pendingBadge}${candidate?.changed ? `<button class="btn btn-small btn-update" type="button" data-store-republish="${escape(card.name)}"${locked}>上架新版</button>`
          : candidate && !candidate.unavailable ? `<button class="btn btn-small btn-quiet" type="button" data-store-republish="${escape(card.name)}"${locked}>编辑信息</button>` : ''}
        <button class="btn btn-small btn-quiet" type="button" data-store-unlist="${escape(card.name)}"${locked}>下架…</button>`);
@@ -9901,7 +9902,7 @@ let storePublishing = false;
 
 async function openPublish(preselect = []) {
   storePick = {
-    selected: new Map(), replaces: new Map(), replacementNotes: new Map(),
+    selected: new Map(), replaces: new Map(), replacementNotes: new Map(), teamMade: new Map(),
     plan: null, rejected: new Set(), packs: null, timer: null, previewing: false, pendingPreview: false,
   };
   $('store-pick-search').value = '';
@@ -9958,6 +9959,8 @@ function storePickRowHtml(candidate) {
     ${checked ? `<input class="input store-pick-note" data-store-note="${escape(candidate.name)}" maxlength="200"
       placeholder="${escape(candidate.summary ? `推荐语（留空将使用：${candidate.summary}）` : '推荐语：简述适用场景（选填）')}"
       aria-label="${escape(`给「${name}」写推荐语`)}" value="${escape(storePick.selected.get(candidate.name))}">` : ''}
+    ${checked && candidate.team_made_editable && storeCandidateData?.team_made_supported
+      ? `<label class="suggest-stale-check"><input type="checkbox" data-store-team-made="${escape(candidate.name)}"${(storePick.teamMade.get(candidate.name) ?? candidate.team_made) ? ' checked' : ''}>允许同事提改进</label>` : ''}
     ${showReplaces ? `<div class="store-pick-replaces">
       <label class="store-pick-sublabel">
         <span>替代的旧技能名称（选填）${hint('填写本技能替代的旧技能英文原名，多个用逗号分隔；同事安装时若本机已有这些旧版，会提示选择保留、撤下或删除。留空可清除已标记的替代关系。')}</span>
@@ -10009,6 +10012,8 @@ $('store-pick-list').addEventListener('change', event => {
 });
 
 $('store-pick-list').addEventListener('input', event => {
+  const teamMade = event.target.closest('[data-store-team-made]');
+  if (teamMade) storePick.teamMade.set(teamMade.dataset.storeTeamMade, teamMade.checked);
   const note = event.target.closest('[data-store-note]');
   if (note) {
     storePick.selected.set(note.dataset.storeNote, note.value);
@@ -10145,6 +10150,7 @@ async function previewStore({initial = false} = {}) {
   const supportsReplaces = storeCandidateData?.replaces_supported !== false;
   const skills = [...pick.selected].map(([name, note]) => {
     const item = {name, ...(note.trim() ? {note: note.trim()} : {})};
+    if (pick.teamMade.has(name)) item.team_made = pick.teamMade.get(name);
     if (supportsReplaces) {
       const replacesList = parseReplacesInput(pick.replaces?.get(name) || '');
       const rnote = (pick.replacementNotes?.get(name) || '').trim();
@@ -10446,6 +10452,8 @@ async function startLabels(mode) {
   }
 }
 
+const nextLabelPoll = callback => setTimeout(callback, 1000);
+
 async function pollLabels() {
   try {
     const progress = await api('/api/labels/progress');
@@ -10459,7 +10467,7 @@ async function pollLabels() {
         labelsDone = progress.done;
         await refreshTable(true);
       }
-      setTimeout(pollLabels, 1000);
+      nextLabelPoll(pollLabels);
       return;
     }
     labelsRunning = false;
@@ -10935,9 +10943,10 @@ function renderDetail(assignmentsOnly = false) {
   }).join('');
 
   const update = updateRow(skill.name);
-  const suggestCard = (state.store?.cards || []).find(item => item.name === skill.name && item.can_suggest);
-  const suggestLocalHtml = suggestCard && (skill.local_modified || suggestCard.local?.status === 'installed')
-    ? `<section class="store-get store-get-quiet"><p class="store-get-line">${icon('edit')}<span>${skill.local_modified ? '你已在本地修改过这个团队技能，可以把改进回传给原作者审核。' : '这是来自团队商店的技能，如有本地改进可提交给原作者审核。'}</span></p><div class="store-get-actions"><button class="btn btn-small" type="button" data-store-suggest="${escape(suggestCard.key)}"${locked ? ' disabled title="只读预览，不能提交改进建议"' : ''}>提交改进建议</button></div></section>` : '';
+  const teamCard = storeCard(skill.source?.team?.key);
+  const suggestLocalHtml = teamCard?.kind === 'files'
+    ? `<section class="store-get store-get-quiet"><p class="store-get-line">${icon('team')}<span>团队商店 · 第 ${number(teamCard.revision || 1)} 版</span></p>
+      ${teamCard.can_suggest ? `<div class="store-get-actions"><button class="btn btn-small" type="button" data-store-suggest="${escape(teamCard.key)}"${locked ? ' disabled' : ''}>AI 帮我提改进</button></div>` : ''}</section>` : '';
   const tags = detailTagsHtml(skill, locked || detailTagBusy);
   const zh = skill.description_zh;
   // 有些说明本来就是中文，这时没有“英文原文”可说
@@ -11142,6 +11151,17 @@ function suggestFilesHtml(summary, files, blocked = []) {
 
 let suggestDialogState = null;
 
+async function suggestionAi(body, active) {
+  const route = '/api/team/suggestions/ai';
+  let job = await api(route, body);
+  while (job.running && active()) {
+    await new Promise(nextLabelPoll);
+    if (!active()) return {};
+    job = await api(route + '?id=' + encodeURIComponent(job.id));
+  }
+  return job;
+}
+
 async function openSuggestDialog(cardKey) {
   const readOnly = state.table ? !state.table.write_allowed : !state.writeAllowed;
   if (readOnly) {
@@ -11167,11 +11187,17 @@ async function openSuggestDialog(cardKey) {
     const revText = data.base_revision ? `（基于第 ${number(data.base_revision)} 版）` : '';
     const staleHint = data.stale
       ? '<p class="row-note">提示：你修改的是较早版本，下方已与线上最新版比较。</p>' : '';
-    $('store-suggest-lead').textContent = `技能「${data.title || data.skill_name}」将提交给原作者 ${data.target_member_name} 审核${revText}。`;
-    $('store-suggest-body').innerHTML = staleHint + suggestFilesHtml(data.summary, data.files, data.blocked || []);
+    $('store-suggest-lead').textContent = `「${data.title || data.skill_name}」将提交给 ${data.target_member_name} 审核${revText}。采纳后团队会看到你的名字。`;
+    $('store-suggest-body').innerHTML = '<p class="row-note" role="status">AI 正在整理改进说明…</p>' + staleHint + suggestFilesHtml(data.summary, data.files, data.blocked || []);
     $('store-suggest-note-wrap').hidden = false;
     $('store-suggest-submit').disabled = false;
     $('store-suggest-note').focus();
+    const status = $('store-suggest-body').firstElementChild;
+    const active = () => suggestDialogState === current;
+    const job = await suggestionAi({review: current.review}, active).catch(() => ({}));
+    if (!active()) return;
+    if (job.summary && !$('store-suggest-note').value) $('store-suggest-note').value = job.summary;
+    status.textContent = job.summary ? '' : (job.message || '直接对你的 Agent 说：「帮我提这项技能的改进」。');
   } catch (error) {
     if (suggestDialogState !== current) return;
     $('store-suggest-lead').textContent = '';
@@ -11348,20 +11374,18 @@ function renderReviewDialog() {
   const [tone, label] = suggestionStatusLabel(detail.status);
   const readOnly = state.table ? !state.table.write_allowed : !state.writeAllowed;
   const staleWarn = detail.status === 'pending' && detail.diff?.stale
-    ? `<div class="banner banner-warn">${icon('warning')} 提交这条建议后，原作者已发布过新版（当前第 ${number(detail.current_revision || 1)} 版）。下方对比已按当前线上最新版本重新生成，请仔细核对后再决定是否采纳。</div>` : '';
+    ? `<div class="banner banner-warn">${icon('warning')} 线上已更新到第 ${number(detail.current_revision || 1)} 版，请核对差异或退回建议。</div>` : '';
   const reviewNoteInfo = detail.status !== 'pending' && detail.review_note
     ? `<p class="row-note">审核说明：${escape(detail.review_note)}</p>` : '';
   let actionBlock = '';
   if (detail.status === 'pending' && detail.role === 'incoming') {
-    const staleGate = detail.diff?.stale
-      ? `<label class="suggest-stale-check"><input type="checkbox" id="store-review-stale-ok"><span>我已核对基于当前最新版本的改动对比，确认以此内容发布为新版</span></label>` : '';
     actionBlock = `<div class="suggest-review-actions">
       <label class="suggest-field"><span>审核说明（选填，退回时可说明原因）</span>
         <input id="store-review-note" type="text" class="input" maxlength="300" placeholder="例如：已合并并发布新版 / 暂不采纳，请补充说明"></label>
-      ${staleGate}
+      ${detail.team_made === false ? '<p class="row-note">这个技能已关闭改进建议，可以退回。</p>' : ''}
       <div class="suggest-review-btns">
         <button class="btn" type="button" data-review-reject="${escape(detail.id)}"${readOnly || st.busy ? ' disabled' : ''}>退回</button>
-        <button class="btn btn-primary" type="button" data-review-accept="${escape(detail.id)}"${readOnly || st.busy || detail.diff?.stale ? ' disabled' : ''}>采纳并发布为新版</button>
+        <button class="btn btn-primary" type="button" data-review-accept="${escape(detail.id)}"${readOnly || st.busy || detail.diff?.stale || detail.team_made === false ? ' disabled' : ''}>采纳并发布第 ${number((detail.current_revision || 1) + 1)} 版</button>
       </div>
       ${readOnly ? '<p class="row-note">只读预览，不能审核或发布技能。</p>' : ''}
     </div>`;
@@ -11381,6 +11405,7 @@ function renderReviewDialog() {
       <span class="tag ${tone}">${escape(label)}</span>
     </div>
     <p class="suggest-detail-msg">${escape(detail.message)}</p>
+    ${detail.status === 'pending' && detail.role === 'incoming' ? '<button class="btn btn-small" type="button" data-review-ai>AI 帮我看</button><p class="suggest-detail-msg" role="status" data-review-summary></p>' : ''}
     ${reviewNoteInfo}
     ${staleWarn}
     ${suggestFilesHtml(detail.diff?.summary, detail.diff?.files)}
@@ -11405,14 +11430,19 @@ $('store-review-list')?.addEventListener('click', event => {
   loadReviewDetail(btn.dataset.reviewPick);
 });
 
-$('store-review-detail')?.addEventListener('change', event => {
-  if (event.target.id !== 'store-review-stale-ok') return;
-  const acceptBtn = $('store-review-detail').querySelector('[data-review-accept]');
-  if (acceptBtn) acceptBtn.disabled = !event.target.checked || !teamCanWrite();
-});
-
 $('store-review-detail')?.addEventListener('click', async event => {
   if (!reviewDialogState || reviewDialogState.busy) return;
+  const aiBtn = event.target.closest('[data-review-ai]');
+  if (aiBtn) {
+    const detail = reviewDialogState.detail;
+    const status = aiBtn.nextElementSibling;
+    await withBusy(aiBtn, 'AI 正在看…', async () => {
+      const job = await suggestionAi({id: detail.id, current_version: detail.current_version},
+        () => status.isConnected && $('store-review-dialog').open).catch(error => ({message: error.message}));
+      status.textContent = job.summary || job.message || '直接对你的 Agent 说：「审核团队建议」。';
+    });
+    return;
+  }
   const acceptBtn = event.target.closest('[data-review-accept]');
   const rejectBtn = event.target.closest('[data-review-reject]');
   const withdrawBtn = event.target.closest('[data-review-withdraw]');
@@ -11427,11 +11457,9 @@ $('store-review-detail')?.addEventListener('click', async event => {
     try {
       let result;
       if (acceptBtn) {
-        const allowStale = Boolean(detail?.diff?.stale && $('store-review-stale-ok')?.checked);
         result = await api('/api/team/suggestions/accept', {
           id: acceptBtn.dataset.reviewAccept,
           review_note: note,
-          allow_stale: allowStale,
           expected_current_version: detail?.diff?.current_version || '',
         });
       } else if (rejectBtn) {

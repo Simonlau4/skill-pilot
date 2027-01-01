@@ -25,6 +25,27 @@ def block(source, signature):
 
 
 class TeamStaticTests(unittest.TestCase):
+    def test_suggestion_ai_stops_polling_after_dialog_closes(self):
+        source = (STATIC / 'app.js').read_text()
+        script = block(source, 'async function suggestionAi(') + r'''
+const assert = require('assert').strict;
+let open = true, calls = [];
+const nextLabelPoll = resolve => { open = false; resolve(); };
+const api = async (path, body) => {
+  calls.push([path, body]);
+  return {id: 'one', running: true};
+};
+(async () => {
+  assert.deepEqual(await suggestionAi({review: 'preview'}, () => open), {});
+  assert.deepEqual(calls, [['/api/team/suggestions/ai', {review: 'preview'}]]);
+})().catch(error => { console.error(error); process.exitCode = 1; });
+'''
+        result = subprocess.run(['node', '-e', script], capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        for phrase in ('允许同事提改进', '采纳后团队会看到你的名字', 'AI 帮我看', 'skill.source?.team?.key',
+                       '帮我提这项技能的改进', '审核团队建议'):
+            self.assertIn(phrase, source)
+
     def test_one_click_publish_update_scope_progress_readonly_and_submission(self):
         source = (STATIC / 'app.js').read_text()
         html = (STATIC / 'index.html').read_text()
