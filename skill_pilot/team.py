@@ -120,7 +120,8 @@ def _request(config, path, method='GET', data=None, *, headers=None, conditional
             raise ValueError(f'技能健康上报超过 {limit // 1024} KB。')
     if path == '/api/packs/me':
         limit = team_hub.MAX_PACK_BODY
-    if path == '/api/suggestions':
+    suggestion_upload = path == '/api/suggestions' or (path.startswith('/api/suggestions/') and path.endswith('/merge'))
+    if suggestion_upload:
         limit = team_hub.MAX_SUGGESTION_BODY
     if path.startswith('/api/docs/me/'):
         limit = team_hub.MAX_DOC_BODY
@@ -140,7 +141,7 @@ def _request(config, path, method='GET', data=None, *, headers=None, conditional
                          if path in {'/api/feedback', '/api/feedback/with-attachments'} and limit == feedback.MAX_UPLOAD_BODY else
                          '反馈内容超过 64 KB，请缩短后重试。' if path == '/api/feedback' else
                          '活跃上报内容超过 1024 字节。' if path == '/api/activity' else
-                         '建议内容超过 1 MB，请减少文件数量。' if path == '/api/suggestions' else
+                         '建议内容超过 1 MB，请减少文件数量。' if suggestion_upload else
                          '技能包内容超过 64 KB，请缩短后重试。' if path == '/api/packs/me' else
                          f'分享文档内容超过 {team_hub.MAX_DOC_BODY // 1024} KB，请精简正文或减少附件数量。' if path.startswith('/api/docs/me/') else
                          '上报内容超过 64 KB，请缩短后重试。' if path == '/api/installs/me' else
@@ -442,6 +443,9 @@ def save_settings(home, body, write_lock=None):
     return {**result, 'message': '分享站已连接，设置已保存。'}
 
 
+RELEASE_FIELDS = ('team_made', 'published_at', 'releases', 'contributors')
+
+
 def _catalog(config):
     data = _request(config, '/api/catalog')
     try:
@@ -491,6 +495,28 @@ def _catalog(config):
                             any(not isinstance(v, str) for v in row['previous_versions'])):
                         raise ValueError
                     rows[-1]['previous_versions'] = list(row['previous_versions'])
+                if team_hub.suggestions_open(rows[-1]):
+                    if 'published_at' in row:
+                        if not isinstance(row['published_at'], str):
+                            raise ValueError
+                        rows[-1]['published_at'] = row['published_at']
+                    if 'releases' in row:
+                        if not isinstance(row['releases'], list) or len(row['releases']) > 10:
+                            raise ValueError
+                        releases = []
+                        for release in row['releases']:
+                            revision, at = release['revision'], release['at']
+                            if type(revision) is not int or revision < 1 or not isinstance(at, str):
+                                raise ValueError
+                            item = {'revision': revision, 'at': at, 'summary': team_hub.release_note_text(release['summary'])}
+                            if 'contributor' in release:
+                                item['contributor'] = team_hub.member_name(release['contributor'])
+                            releases.append(item)
+                        rows[-1]['releases'] = releases
+                    if 'contributors' in row:
+                        if not isinstance(row['contributors'], list):
+                            raise ValueError
+                        rows[-1]['contributors'] = list(dict.fromkeys(map(team_hub.member_name, row['contributors'])))
             for row in card['ratings']:
                 member = _member(row.get('member'))
                 if (type(row.get('stars')) is not int or not 1 <= row['stars'] <= 5 or
@@ -1219,7 +1245,7 @@ def catalog(home):
                           if replaces else [])
         result.append({'key': card['key'], 'kind': row['source']['kind'], 'name': row['name'], **details,
             'requires': row['requires'], 'updated_at': row['updated_at'],
-            **{k: row[k] for k in ('revision', 'created_at') if k in row},
+            **{k: row[k] for k in ('revision', 'created_at', *RELEASE_FIELDS) if k in row},
             'can_suggest': (info['suggestions_supported'] and info['team_made_supported'] and
                             _can_suggest(row, state, registry['skills'].get(local_name, {}))),
             'pending_suggestions_count': data.get('suggestions_summary', {}).get('incoming_by_skill', {}).get(row['name'], 0) if mine else 0,
@@ -1229,7 +1255,7 @@ def catalog(home):
             'needs': needs, 'required_by': sorted(n for n, r in _owned(cards, row['member']['id']).items()
                                                  if row['name'] in r['requires']), 'packs': [],
             'listings': [{**{k: r[k] for k in ('member', 'note', 'replaces', 'replacement_note', 'updated_at',
-                                               'created_at', 'revision', 'contributor_name', 'team_made') if k in r},
+                                               'created_at', 'revision', 'contributor_name', *RELEASE_FIELDS) if k in r},
                           **{k: r['source'][k] for k in ('version', 'file_count', 'size') if k in r['source']}}
                          for r in card['listings']],
             'rating': {'average': round(sum(r['stars'] for r in reviews) / len(reviews), 1) if reviews else None,
@@ -3161,13 +3187,89 @@ def suggestion_export(home: Path, suggestion_id: str) -> dict:
 
 
 def suggestion_accept(home: Path, suggestion_id: str, review_note: str = '', allow_stale: bool = False,
-                      expected_current_version: str = '') -> dict:
+                      expected_current_version: str = '', *, release_note: str = '') -> dict:
     guard(home / '.skill-pilot', home)
     config, _ = _suggestion_connection(home, needs_team_made=True)
     payload = {'review_note': review_note, 'allow_stale': allow_stale}
     if expected_current_version:
         payload['expected_current_version'] = expected_current_version
+    if release_note != '':
+        payload['release_note'] = release_note
     return _request(config, _suggestion_route(suggestion_id) + '/accept', 'POST', payload)
+
+
+def suggestion_merge(home: Path, suggestion_id: str, folder: str, expected_current_version: str, *,
+                     review_note: str = '', release_note: str = '', confirmed: bool = False) -> dict:
+    if not isinstance(expected_current_version, str) or not re.fullmatch(r'[0-9a-f]{64}', expected_current_version):
+        raise ValueError('请用 --expected-version 填写核对过的完整线上版本编号。')
+    if confirmed:
+        guard(home / '.skill-pilot', home)
+    route = _suggestion_route(suggestion_id)
+    config, member = _suggestion_connection(home, needs_team_made=True)
+    release_note = team_hub.release_note_text(release_note)
+    detail = _request(config, route)
+    if detail['target_member_id'] != member['id']:
+        raise RequestError(403, '只有原作者能融合发布。')
+    if detail['status'] != 'pending':
+        raise RequestError(409, '这条建议已经处理过了。')
+    current, name = detail['current_version'], detail['skill_name']
+    if current != expected_current_version:
+        raise RequestError(409, '线上已经变版，请保留融合目录，重新导出并核对当前版本。',
+                           {'stale': True, 'current_version': current})
+    if not re.fullmatch(team_hub.NAME, name):
+        raise RequestError(502, FORMAT_ERROR)
+    if not detail.get('team_made'):
+        raise RequestError(409, '这个技能已关闭改进建议，可以退回。')
+
+    root = Path(folder).expanduser().resolve()
+    if not folder or not root.is_dir():
+        raise ValueError('请选择包含 SKILL.md 的融合目录。')
+    files, info = _files(root)
+    team_hub.check_nested_skill_collision(files)
+
+    def read_new(path):
+        row = files[path]
+        return _read_publication_file(row['sha256'], root, path, row['size'])
+
+    try:
+        if metadata(read_new('SKILL.md').decode('utf-8')).get('name') != name:
+            raise ValueError('技能文件里的名称和上架的名称不一致。')
+    except UnicodeDecodeError:
+        raise ValueError('SKILL.md 的文字编码不正确，请保存为 UTF-8 后重试。') from None
+    blocked = info['blocked']
+    if not confirmed:
+        old = {}
+        with tempfile.TemporaryDirectory(prefix='skill pilot merge ') as tmp:
+            published = package(config, member['id'], name, current, Path(tmp) / 'current', manifest_out=old)
+            _preserve_windows_modes(files, old)
+            comparison = team_hub.suggestion_diff(old, files, lambda path: (published / path).read_bytes(), read_new)
+        return {**comparison, 'blocked': blocked, 'current_version': current, 'version': team_hub.package_version(files),
+                'needs_confirmation': True,
+                **({'release_note': release_note} if release_note else {}),
+                'message': '有文件被拦下，请清理后重新预览。' if blocked else '请核对融合改动，确认后发布新版。'}
+
+    if blocked:
+        raise ValueError('融合目录有文件被拦下，请清理后重新预览。')
+    if os.name == 'nt':
+        _, baseline = _skill_package(config, member['id'], name, current)
+        _preserve_windows_modes(files, team_hub.skill_manifest(baseline))
+    version = team_hub.package_version(files)
+    if version == current:
+        raise RequestError(409, '融合目录与线上当前版本完全一致。')
+    by_digest = {f['sha256']: (root, path, f['size']) for path, f in files.items()}
+    payload = {'expected_current_version': current, 'files': files, 'review_note': review_note,
+               'release_note': release_note}
+    try:
+        result, _ = _upload_missing(config, route + '/merge', payload, by_digest, read=_read_publication_file, method='POST')
+    except RequestError as error:
+        if error.status == 404 and error.body.get('error') in (None, '没有这个分享站地址，请核对后重试。'):
+            raise ValueError('分享站暂不支持融合发布，请联系管理员更新分享站。') from None
+        raise
+    suggestion = result.get('suggestion')
+    if (not isinstance(suggestion, dict) or suggestion.get('status') != 'accepted' or
+            suggestion.get('published_version') != version or result.get('version') != version):
+        raise RequestError(502, '分享站回执未能确认融合结果，请重新查看这条建议。')
+    return result
 
 
 def suggestion_reject(home: Path, suggestion_id: str, review_note: str = '') -> dict:

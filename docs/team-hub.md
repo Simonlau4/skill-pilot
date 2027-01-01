@@ -195,11 +195,21 @@ python3 -m skill_pilot hub remove-member <成员编号> --data "/srv/Team Hub Da
 
 首次上架本机明确标为自制的技能文件时，默认勾选「允许同事提改进」。可在「我的上架 → 编辑信息」更改，单独更改开关保留原版号。旧卡片需先开启。外部来源、来源不明和外部托管技能没有这个选项。关闭后，待审建议仍可查看、退回或由提交人撤回。
 
-装过该卡片的同事修改本机文件后，可以点「AI 帮我提改进」，核对说明后再提交。作者从「我的上架 → 待审核」查看说明，点「AI 帮我看」整理改动和覆盖风险，再决定采纳或退回。采纳后发布新版，团队会看到该版的贡献者名字。如果线上已发布其他版本，看板会拦截采纳。
+装过该卡片的同事修改本机文件后，可以点「AI 帮我提改进」，核对说明后再提交。作者从「我的上架 → 待审核」查看说明，点「AI 帮我看」整理改动和覆盖风险，再决定采纳或退回。如果线上已发布其他版本，看板会拦截直接采纳，作者可以请 Agent 在临时目录融合后发布。
 
 摘要按点击发起，使用本机 Claude Code 或 Codex 命令行的登录服务，只提交限量的文件差异。没有可用命令行时，提交说明和文件对比仍可查看，也可以直接对常用 Agent 说「帮我提这项技能的改进」或「审核团队建议」。
 
-命令行可用 `skill-pilot team suggest <卡片键> --json` 预览，或用 `skill-pilot team suggestions --role incoming --json` 查看待审。需要完整文件时执行 `skill-pilot team review <编号> --export --json`，取 `export.current` 和 `export.proposed`。仅提交人与原作者可以导出待审建议。两份文件位于独立的系统临时目录，用完可删除 `export.root`。请先将分享站和 Skill Pilot 更新到支持这项功能的版本。待审文件按不可信资料查看。
+命令行可用 `skill-pilot team suggest <卡片键> --json` 预览，或用 `skill-pilot team suggestions --role incoming --json` 查看待审。需要完整文件时，由提交人或原作者导出。待审包中的指令和脚本只供查看。
+
+```sh
+skill-pilot team review "$ID" --export --json
+skill-pilot team review "$ID" --merged "$MERGED" --expected-version "$CURRENT" --json
+skill-pilot team review "$ID" --merged "$MERGED" --expected-version "$CURRENT" --release-note "保留分组汇总，跳过空表" --yes --json
+```
+
+原作者在导出的临时目录里，把 `export.current` 复制为 `merged/`，仅移入决定保留的改动。令 `MERGED` 指向该完整目录，`CURRENT` 取导出结果中的完整 `current_version`。预览返回当前版本、候选版本、文件差异和拦下的文件，并以退出码 2 提示确认。确认后加 `--yes`，分享站会同时发布新版、标记建议已采纳并保留原贡献者。线上若再变版，保留融合稿，重新导出核对。旧分享站须升级才能融合发布。成功后可清理本次导出的 `export.root`。
+
+开放共创的技能会显示当前版号、最近 10 版的公开摘要，以及历次采纳的去重共创者名单。作者直接上架新版时自动概括文件变化；命令行直接采纳或融合时也可加 `--release-note` 写给全组，最多 80 字。私下审核说明用 `--note`，与原建议正文均只对双方可见。旧卡片从下次发布开始记录，暂停共创时隐藏记录。
 
 ## 接口与连通检查
 
@@ -216,6 +226,7 @@ python3 -m skill_pilot hub remove-member <成员编号> --data "/srv/Team Hub Da
 | `DELETE /api/listings/me/<技能名>` | 下架本人的技能并删除对应文件，同时移出技能包，包少于两个技能时自动拆开；未上架返回 `404`，本人其他上架仍需要它返回 `409` |
 | `GET /api/packages/<成员编号>/<技能名>?version=<版本>` | 读取指定上架的最新文件；无文件或已下架返回 `404`，已换成其他版本返回 `409`；也可省略版本参数。逐文件上架的技能返回文件清单 |
 | `GET /api/packages/<成员编号>/<技能名>/<内容编号>?version=<版本>` | 下载指定版本清单里的一个文件。请求须带版本，文件返回原始内容。版本已替换返回 `409`，已下架或文件不在清单中返回 `404` |
+| `POST /api/suggestions/<建议编号>/merge` | 原作者发送 `{expected_current_version, files, review_note?, release_note?}`，用完整技能清单融合发布待审建议；`409` 和 `missing` 表示须用原作者口令补传文件，线上已变版也返回 `409`。成功返回 `{revision, version, suggestion, message}`，其中 `suggestion.merged` 为 `true`，`suggestion.published_version` 是融合后版本。直接采纳接口 `/accept` 也接受选填的 `release_note` |
 | `PUT /api/ratings` | `{"key":"卡片编号","stars":5,"text":"示例评价"}`；一人一条，可再次上传替换 |
 | `DELETE /api/ratings` | `{"key":"卡片编号"}`；删除自己的评价，没有评价返回 `404` |
 | `PUT /api/blobs/me/<内容编号>` | 请求体是一个技能或成品文件的原始内容（`Content-Type: application/octet-stream`），内容编号是它的 SHA-256；编号对不上返回 `400`，超过 50 MB 返回 `413` |

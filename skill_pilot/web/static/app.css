@@ -2543,6 +2543,8 @@ p.store-queue-state { margin: var(--sp-2) 0 0; }
 
 .store-recs li, .store-reviews li { padding: var(--sp-2) 0; border-bottom: 1px solid var(--line); }
 .store-recs li:last-child, .store-reviews li:last-child { border-bottom: 0; }
+.store-releases { margin-top: 0; padding: 0; list-style: none; font-size: var(--fs-small); }
+.store-releases li { padding: var(--sp-1) 0; overflow-wrap: anywhere; }
 .store-rec-head, .store-review-head { display: flex; align-items: center; gap: var(--sp-2); margin: 0; font-size: var(--fs-small); }
 .store-rec-head span, .store-review-head > span:last-child { color: var(--muted); margin-left: auto; }
 .store-rec-note { margin: var(--sp-1) 0 0; overflow-wrap: anywhere; }

@@ -160,16 +160,18 @@ def main():
                              help='只看收到的、发出的，或两者都看')
     suggestions.add_argument('--all', action='store_true', help='包括已处理的建议')
     suggestions.add_argument('--skill', default='', help='只看这个技能')
-    review = team_commands.add_parser('review', help='查看文件改动，接受、拒绝或撤回建议')
+    review = team_commands.add_parser('review', help='查看文件改动，采纳、融合发布、退回或撤回建议')
     review.add_argument('id', help='建议编号')
     action = review.add_mutually_exclusive_group()
     action.add_argument('--accept', action='store_true', help='接受建议并上架新版')
     action.add_argument('--reject', action='store_true', help='拒绝建议')
     action.add_argument('--withdraw', action='store_true', help='撤回自己发出、还没审核的建议')
     action.add_argument('--export', action='store_true', help='把当前版和建议原包导出到临时目录')
+    action.add_argument('--merged', metavar='目录', help='用融合后的完整技能目录发布新版')
     review.add_argument('--note', default='', help='给提交人的审核说明')
+    review.add_argument('--release-note', help='给全组看的变化，最多 80 字，不填自动概括')
     review.add_argument('--allow-stale', action='store_true', help='确认用建议中的文件替换已更新的线上版本')
-    review.add_argument('--expected-version', default='', help='确认覆盖时核对过的当前线上版本编号')
+    review.add_argument('--expected-version', default='', help='融合或覆盖时核对过的当前线上版本编号')
     team_deliverable = team_commands.add_parser('deliverable', help='把一份成品（网页文件夹）上架到分享站，只限团队成员查看')
     team_deliverable.add_argument('folder', help='成品文件夹，首页是 index.html')
     team_deliverable.add_argument('--id', required=True, help='成品编号：字母、数字、点、横线或下划线')
@@ -305,8 +307,8 @@ def main():
             parser.error('--list 只查看已撤下的技能，不能同时指定技能或 --yes。')
         if not args.list and not args.skills:
             parser.error('请指定要撤下的技能，或用 --list 查看已撤下的技能。')
-    def fail(error):
-        print(json.dumps({'error': str(error)}, ensure_ascii=False) if args.json else str(error))
+    def fail(error, **details):
+        print(json.dumps({'error': str(error), **details}, ensure_ascii=False) if args.json else str(error))
         raise SystemExit(1)
 
     def attempt(work):
@@ -469,13 +471,28 @@ def main():
                               **{k: result[k] for k in ('summary', 'files', 'blocked')}}
             elif args.team_command == 'suggestions':
                 result = team.suggestions_list(home, args.role, 'all' if args.all else 'pending', args.skill)
+            elif args.team_command == 'review' and args.merged is not None:
+                try:
+                    result = team.suggestion_merge(home, args.id, args.merged, args.expected_version, review_note=args.note,
+                                                   release_note=args.release_note or '', confirmed=args.yes)
+                except team.RequestError as error:
+                    if error.status == 409:
+                        fail(error, status=409, expected_current_version=args.expected_version,
+                             **{k: error.body[k] for k in ('stale', 'current_version') if k in error.body})
+                    raise
             elif args.team_command == 'review':
+                if args.release_note is not None:
+                    if not args.accept:
+                        raise ValueError('--release-note 只用于 --accept 或 --merged。')
+                    team.team_hub.release_note_text(args.release_note)
                 result = (team.suggestion_export(home, args.id) if args.export else
                           team.suggestion_detail(home, args.id))
                 if args.accept or args.reject or args.withdraw:
                     if not args.yes:
                         result.update(needs_confirmation=True,
                                       action='accept' if args.accept else 'reject' if args.reject else 'withdraw')
+                        if args.release_note:
+                            result['release_note'] = args.release_note.strip()
                     elif args.withdraw:
                         result = {**team.suggestion_withdraw(home, args.id), 'message': '已撤回这条改进建议。'}
                     elif args.accept:
@@ -487,7 +504,8 @@ def main():
                             expected = args.expected_version
                         else:
                             expected = args.expected_version or result['current_version']
-                        result = team.suggestion_accept(home, args.id, args.note, args.allow_stale, expected)
+                        result = team.suggestion_accept(home, args.id, args.note, args.allow_stale, expected,
+                                                        release_note=args.release_note or '')
                     else:
                         result = team.suggestion_reject(home, args.id, args.note)
             elif args.team_command == 'publish':
@@ -592,6 +610,8 @@ def main():
                     print('建议文件目录 ' + result['export']['proposed'])
                 if result.get('review_note'):
                     print('审核说明：' + result['review_note'])
+                if result.get('release_note'):
+                    print('给全组看的变化：' + result['release_note'])
                 if result.get('stale'):
                     print('线上版本已经更新。请核对下列改动，确定要覆盖新版时加 --allow-stale --expected-version ' +
                           result.get('current_version', '') + '。')
@@ -749,7 +769,7 @@ def main():
                         print(f'如果同意省略这些文件，请加 --yes --allow-omissions {code} 执行。')
                     elif getattr(args, 'allow_omissions', ''):
                         print('省略名单已变化。请重新核对，确认后只加 --yes。')
-                    else:
+                    elif not (args.team_command == 'review' and args.merged is not None and result.get('blocked')):
                         print('请核对后加 --yes 执行。')
                 raise SystemExit(2)
             if result.get('matches') is False or (args.team_command == 'publish' and not result['listings']):

@@ -6066,6 +6066,22 @@ function storeFactsHtml(card) {
   return `<p class="store-facts">${storeRatingHtml(card.rating)}${storeInstallsHtml(card)}<span>${escape(storeRecommenders(card))}</span>${card.group ? `<span>${escape(card.group)}</span>` : ''}</p>`;
 }
 
+function storeVersionText(card) {
+  const date = friendlyDate(card.published_at);
+  return `第 ${number(card.revision || 1)} 版${date ? ` · ${date}发布` : ''}`;
+}
+
+function storeReleasesHtml(card) {
+  if (!card.team_made) return '';
+  const contributors = [...new Set(card.contributors || [])].join('、') || card.listings?.[0]?.contributor_name;
+  const releases = [...(card.releases || [])].sort((a, b) => b.revision - a.revision).slice(0, 10);
+  return `<p class="row-note">${escape(storeVersionText(card))}</p>
+    ${contributors ? `<p class="row-note">共创者：${escape(contributors)}</p>` : ''}
+    ${releases.length ? `<details class="fold fold-inner"><summary>版本历史</summary>
+      <ul class="store-releases">${releases.map(release => `<li>第 ${number(release.revision)} 版 · ${escape(friendlyDate(release.at))} · ${escape(release.summary)}${release.contributor ? ` · ${escape(release.contributor)}参与改进` : ''}</li>`).join('')}</ul>
+    </details>` : '<p class="row-note">从下次发布开始记录</p>'}`;
+}
+
 function storeStatusTag(card) {
   const queued = storeQueueItem(card.key);
   if (queued?.status === 'waiting') return '<span class="tag tag-quiet">排队中</span>';
@@ -6154,7 +6170,7 @@ function storeCardHtml(card) {
     <span class="store-card-quote">${quote
       ? `“${escape(quote.note)}”<span class="by"> — ${escape(quote.member.name)}</span>`
       : `<span class="by">${escape(storeRecommenders(card))}</span>`}</span>
-    <span class="store-card-foot">${storeRatingHtml(card.rating)}${storeInstallsHtml(card)}${people}${card.group ? `<span>${escape(card.group)}</span>` : ''}${storeNeedsHtml(card)}${storeReplacesFlagHtml(card)}</span>
+    <span class="store-card-foot">${storeRatingHtml(card.rating)}${storeInstallsHtml(card)}${people}${card.group ? `<span>${escape(card.group)}</span>` : ''}${storeNeedsHtml(card)}${storeReplacesFlagHtml(card)}${card.team_made ? `<span>${escape(storeVersionText(card))}</span>` : ''}</span>
   </button>`;
 }
 
@@ -6195,7 +6211,7 @@ function storeRowHtml(card, options) {
   return `<div class="store-row${child ? ' is-pack-child' : ''}">
     <button class="store-row-main" type="button" data-store-open="${escape(card.key)}">
       <span class="store-row-name"><span class="t">${escape(storeTitle(card))}</span>${card.title ? `<span class="skill-id">${escape(card.name)}</span>` : ''}${storeNeedsHtml(card)}${storeReplacesFlagHtml(card)}</span>
-      <span class="store-row-sub">${sub}${pack ? `<span class="store-row-pack">属于「${escape(pack.title)}」</span>` : ''}</span>
+      <span class="store-row-sub">${card.team_made ? `${escape(storeVersionText(card))}${sub ? ' · ' : ''}` : ''}${sub}${pack ? `<span class="store-row-pack">属于「${escape(pack.title)}」</span>` : ''}</span>
     </button>
     <span class="store-row-rating">${storeRatingHtml(card.rating)}${storeInstallsHtml(card)}</span>
     <span class="store-row-by">${escape(mine ? `${friendlyDate(storeMyListing(card)?.created_at || storeMyListing(card)?.updated_at)}上架` : storeRecommenders(card))}</span>
@@ -6828,7 +6844,7 @@ function storeBoardRowHtml(card, rank, isLastRow = false) {
     <span class="store-board-num">${number(rank)}</span>
     <span class="store-board-main">
       <span class="store-board-name"><span class="t">${escape(storeTitle(card))}</span>${storeNeedsHtml(card)}</span>
-      <span class="store-board-sub">${escape(storeSummary(card) || storeRecommenders(card))}</span>
+      <span class="store-board-sub">${card.team_made ? `${escape(storeVersionText(card))} · ` : ''}${escape(storeSummary(card) || storeRecommenders(card))}</span>
     </span>
     <span class="store-board-end">
       ${storeStatusTag(card)}
@@ -9045,6 +9061,7 @@ function renderStoreDetail(fresh = false) {
     ${card.title ? `<p class="detail-id">${escape(card.name)}</p>` : ''}
     ${storeSummary(card) ? `<p class="detail-summary">${escape(storeSummary(card))}</p>` : ''}
     ${storeFactsHtml(card)}
+    ${storeReleasesHtml(card)}
     ${storeRequiredByHtml(card)}
     ${storeReplacesDetailHtml(card)}
     ${storeGetHtml(card)}
@@ -9052,7 +9069,7 @@ function renderStoreDetail(fresh = false) {
     <h3 class="sub-title">推荐人</h3>
     <ul class="store-recs">${card.listings.map(item => `<li>
       <p class="store-rec-head"><strong>${escape(item.member.name)}</strong><span>${escape(friendlyDate(item.created_at || item.updated_at))}上架</span></p>
-      ${item.revision ? `<p class="row-note">第 ${number(item.revision)} 版${item.contributor_name ? ` · ${escape(item.contributor_name)} 贡献` : ''}</p>` : ''}
+      ${!card.team_made && item.revision ? `<p class="row-note">第 ${number(item.revision)} 版</p>` : ''}
       ${item.note ? `<p class="store-rec-note">“${escape(item.note)}”</p>` : ''}
     </li>`).join('')}</ul>
     ${storeReviewsHtml(card)}
@@ -11381,7 +11398,7 @@ function renderReviewDialog() {
   const [tone, label] = suggestionStatusLabel(detail.status);
   const readOnly = state.table ? !state.table.write_allowed : !state.writeAllowed;
   const staleWarn = detail.status === 'pending' && detail.diff?.stale
-    ? `<div class="banner banner-warn">${icon('warning')} 线上已更新到第 ${number(detail.current_revision || 1)} 版，请核对差异或退回建议。</div>` : '';
+    ? `<div class="banner banner-warn">${icon('warning')} 线上已更新到第 ${number(detail.current_revision || 1)} 版。${detail.role === 'incoming' ? '可请你的 Agent 融合改动，或退回建议。' : ''}</div>` : '';
   const reviewNoteInfo = detail.status !== 'pending' && detail.review_note
     ? `<p class="row-note">审核说明：${escape(detail.review_note)}</p>` : '';
   let actionBlock = '';
@@ -11389,6 +11406,8 @@ function renderReviewDialog() {
     actionBlock = `<div class="suggest-review-actions">
       <label class="suggest-field"><span>审核说明（选填，退回时可说明原因）</span>
         <input id="store-review-note" type="text" class="input" maxlength="300" placeholder="例如：已合并并发布新版 / 暂不采纳，请补充说明"></label>
+      ${!detail.diff?.stale && detail.team_made !== false ? `<label class="suggest-field"><span>给全组看的变化（选填，不填自动概括）</span>
+        <input id="store-release-note" type="text" class="input" maxlength="80"${readOnly || st.busy ? ' disabled' : ''}></label>` : ''}
       ${detail.team_made === false ? '<p class="row-note">这个技能已关闭改进建议，可以退回。</p>' : ''}
       <div class="suggest-review-btns">
         <button class="btn" type="button" data-review-reject="${escape(detail.id)}"${readOnly || st.busy ? ' disabled' : ''}>退回</button>
@@ -11415,6 +11434,7 @@ function renderReviewDialog() {
     ${detail.status === 'pending' && detail.role === 'incoming' ? '<button class="btn btn-small" type="button" data-review-ai>AI 帮我看</button><p class="suggest-detail-msg" role="status" data-review-summary></p>' : ''}
     ${reviewNoteInfo}
     ${staleWarn}
+    ${detail.merged ? '<p class="row-note">原建议，发布时已融合。</p>' : ''}
     ${suggestFilesHtml(detail.diff?.summary, detail.diff?.files)}
     ${actionBlock}`;
 }
@@ -11467,6 +11487,7 @@ $('store-review-detail')?.addEventListener('click', async event => {
         result = await api('/api/team/suggestions/accept', {
           id: acceptBtn.dataset.reviewAccept,
           review_note: note,
+          release_note: $('store-release-note')?.value?.trim() || '',
           expected_current_version: detail?.diff?.current_version || '',
         });
       } else if (rejectBtn) {

@@ -142,10 +142,16 @@ class CoCreateWebTests(unittest.TestCase):
             self.assertEqual(self._call(alice_dash, 'POST', '/api/team/suggestions/reject', {'id': suggestion_id})[0], 403)
 
         # Alice accepts and publishes new version.
-        status, accepted = self._call(alice_dash, 'POST', '/api/team/suggestions/accept', {
-            'id': suggestion_id, 'review_note': '已采纳',
+        publication = {
+            'id': suggestion_id, 'review_note': '私下审核说明',
             'expected_current_version': detail['diff']['current_version'],
-        })
+        }
+        route = '/api/team/suggestions/accept'
+        for invalid_note in ('字' * 81, []):
+            with self.subTest(release_note=invalid_note):
+                status, invalid = self._call(alice_dash, 'POST', route, {**publication, 'release_note': invalid_note})
+                self.assertEqual(status, 409, invalid)
+        status, accepted = self._call(alice_dash, 'POST', route, {**publication, 'release_note': '调整正文表达'})
         self.assertEqual(status, 200, accepted)
         self.assertEqual(accepted['revision'], 2)
 
@@ -155,6 +161,23 @@ class CoCreateWebTests(unittest.TestCase):
         card = next(c for c in cat_after['cards'] if c['key'] == card_key)
         self.assertEqual(card['listings'][0]['note'], '原推荐语')
         self.assertEqual(card['listings'][0]['revision'], 2)
+
+        # A third teammate's dashboard receives only the public history and credits.
+        carol = self.hub.store.add_member('Carol')
+        carol_home = Path(self.temp.name) / 'carol home'
+        make_home(carol_home, self.hub_url, carol['token'])
+        carol_dash = self._start_dash(carol_home)
+        status, public = self._call(carol_dash, 'GET', '/api/team/catalog')
+        self.assertEqual(status, 200, public)
+        shared = next(c for c in public['cards'] if c['key'] == card_key)
+        self.assertEqual(shared['contributors'], ['Bob'])
+        self.assertEqual([(r['revision'], r['summary']) for r in shared['releases']],
+                         [(1, '首次发布'), (2, '调整正文表达')])
+        self.assertEqual(shared['releases'][-1]['contributor'], 'Bob')
+        self.assertEqual(shared['published_at'], shared['releases'][-1]['at'])
+        self.assertNotIn('私下审核说明', json.dumps(public, ensure_ascii=False))
+        self.assertNotIn('优化正文表达', json.dumps(public, ensure_ascii=False))
+        self.assertNotEqual(self._call(carol_dash, 'GET', '/api/team/suggestions/detail?id=' + suggestion_id)[0], 200)
 
         # Small skill stays visible on older dashboards (inline package, no blobs storage).
         conn = http.client.HTTPConnection(*self.hub.server_address, timeout=5)
@@ -253,6 +276,8 @@ console.log(JSON.stringify({{html}}));
         team.listings_apply(home, saved)
         after = next(c for c in team.catalog(home)['cards'] if c['key'] == key)
         self.assertFalse(after['listings'][0]['team_made'])
+        self.assertNotIn('releases', after)
+        self.assertNotIn('contributors', after)
         self.assertEqual((after['revision'], after['listings'][0]['version']),
                          (before['revision'], before['listings'][0]['version']))
 
