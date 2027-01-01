@@ -15260,6 +15260,48 @@ async function openStartupLink(teamReady) {
   }
 }
 
+const MAJOR_RELEASE_NOTICE = {
+  id: '2027-01-cocreate',
+  title: '重磅更新：团队技能共创上线',
+  highlights: [
+    ['自制技能默认开放共创', '同事改好后可以一键提建议，省去私聊来回传文件。'],
+    ['你的 Agent 讲清改动，帮你合并', '在对话或看板里就能看懂改了什么，多人同时改的内容也能合在一起，一键发布新版。'],
+    ['每次发布都有记录和署名', '自动记录每一版改了什么，全组都能看到谁参与了共创。'],
+  ],
+  invite: '也欢迎你来一起做 Skill Pilot。到 GitHub 提 Issue 反馈建议，或提交 PR 分享你的改进。',
+  github: 'https://github.com/Simonlau4/skill-pilot',
+};
+
+function showMajorReleaseNotice(teamReady) {
+  if (awaitingFirstOrganization() || document.querySelector('dialog[open], #detail-panel:not([hidden])')) return;
+  const notice = MAJOR_RELEASE_NOTICE;
+  const readKey = 'skill-pilot:major-release-read';
+  try {
+    if (localStorage.getItem(readKey) === notice.id) return;
+  } catch {
+    // 无法记住已读时跳过，避免每次打开都打扰。
+    return;
+  }
+
+  const dialog = $('major-release-dialog');
+  $('major-release-title').textContent = notice.title;
+  $('major-release-highlights').innerHTML = notice.highlights.map(([title, description]) =>
+    `<li><strong>${escape(title)}</strong><p>${escape(description)}</p></li>`).join('');
+  $('major-release-invite').textContent = notice.invite;
+  $('major-release-github').href = notice.github;
+
+  let pressedBackdrop = false;
+  dialog.addEventListener('pointerdown', event => { pressedBackdrop = event.target === dialog; });
+  dialog.addEventListener('click', event => {
+    if (pressedBackdrop && event.target === dialog) dialog.close();
+  });
+  dialog.addEventListener('close', () => {
+    try { localStorage.setItem(readKey, notice.id); } catch { /* 仍可正常关闭和切页。 */ }
+    if (dialog.returnValue === 'team') showPage('team', teamReady);
+  }, {once: true});
+  dialog.showModal();
+}
+
 async function start() {
   heartbeat();
   setInterval(heartbeat, 10000);
@@ -15297,6 +15339,7 @@ async function start() {
   // 打开看板和刷新页面都先到首页，不再看地址栏停在哪一页。
   showPage('home');
   await openStartupLink(teamReady).catch(() => toast({text: '链接没能打开，请稍后重试。'}));
+  showMajorReleaseNotice(teamReady);
 }
 
 start();

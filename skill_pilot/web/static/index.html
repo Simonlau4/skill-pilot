@@ -945,6 +945,26 @@
 <!-- 用户自己打过的标签，给详情和批量窗口的输入框提示用 -->
 <datalist id="used-tags"></datalist>
 
+<dialog id="major-release-dialog" class="dialog" aria-labelledby="major-release-title">
+  <form method="dialog" class="dialog-form">
+    <header class="major-release-head">
+      <h2 id="major-release-title"></h2>
+      <button class="btn btn-quiet btn-iconic" aria-label="关闭更新公告" value="dismiss">
+        <svg class="btn-icon" aria-hidden="true" focusable="false"><use href="#sp-close"/></svg>
+      </button>
+    </header>
+    <div class="dialog-body">
+      <ul id="major-release-highlights" class="major-release-highlights"></ul>
+      <p id="major-release-invite"></p>
+      <a id="major-release-github" class="btn btn-small" target="_blank" rel="noopener noreferrer">前往 GitHub</a>
+    </div>
+    <div class="dialog-actions">
+      <button class="btn" value="dismiss" autofocus>知道了</button>
+      <button class="btn btn-primary" value="team">去团队商店看看</button>
+    </div>
+  </form>
+</dialog>
+
 <dialog id="confirm-dialog" class="dialog" aria-labelledby="confirm-title">
   <form method="dialog" class="dialog-form">
     <h2 id="confirm-title">确认操作</h2>
